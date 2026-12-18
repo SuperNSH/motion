@@ -9,7 +9,7 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
-    Bloom, Camera, Light, LightKind, Material, Object, Scene, ToneMapping, check_clip_plane, check_transform,
+    Bloom, Camera, Dof, Light, LightKind, Material, Object, Scene, ToneMapping, check_clip_plane, check_transform,
     linear_to_srgb,
 };
 use crate::shade::Lighting;
@@ -52,6 +52,9 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
     }
+    if let Some(dof) = scene.dof {
+        dof.check()?;
+    }
     let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
     let lighting = Lighting::new(
         &scene.lights,
@@ -82,8 +85,13 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         samples: scene.antialias,
         fog: scene.fog,
     };
-    let tiles = paint(&drawing, &bins, (width, height), tiles_x, threads);
-    let radiance = compose(&tiles, (width, height));
+    let active_dof = scene.dof.filter(Dof::is_active);
+    let (tiles, depth_tiles) = paint(&drawing, &bins, (width, height), tiles_x, threads, active_dof.is_some());
+    let mut radiance = compose(&tiles, (width, height));
+    if let Some(dof) = active_dof {
+        let depth = compose_depth(&depth_tiles, (width, height));
+        radiance = apply_dof(&radiance, &depth, (width, height), &camera, dof, threads);
+    }
     let look = Look {
         tone: scene.tone_mapping,
         exposure: scene.exposure,
@@ -338,12 +346,20 @@ fn shadow_map(lights: &[Light], triangles: &[WTri], materials: &[Material], thre
     ))
 }
 
-fn paint(drawing: &Drawing, bins: &[Vec<u32>], size: (u32, u32), tiles_x: u32, threads: usize) -> Vec<Vec<[f32; 4]>> {
+fn paint(
+    drawing: &Drawing,
+    bins: &[Vec<u32>],
+    size: (u32, u32),
+    tiles_x: u32,
+    threads: usize,
+    keep_depth: bool,
+) -> (Vec<Vec<[f32; 4]>>, Vec<Vec<f32>>) {
     let tile_count = bins.len();
     let workers = threads.clamp(1, tile_count);
     let next = AtomicUsize::new(0);
     let samples = drawing.samples as usize;
     let mut tiles: Vec<Vec<[f32; 4]>> = vec![Vec::new(); tile_count];
+    let mut depth_tiles: Vec<Vec<f32>> = if keep_depth { vec![Vec::new(); tile_count] } else { Vec::new() };
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -359,7 +375,9 @@ fn paint(drawing: &Drawing, bins: &[Vec<u32>], size: (u32, u32), tiles_x: u32, t
                         }
                         let tile = tile_rect(index, tiles_x, size);
                         raster::draw_tile(drawing, tile, &bins[index], &mut depth, &mut color);
-                        done.push((index, resolve_tile(tile, &color, samples)));
+                        let resolved_depth =
+                            if keep_depth { resolve_tile_depth(tile, &depth, samples) } else { Vec::new() };
+                        done.push((index, resolve_tile(tile, &color, samples), resolved_depth));
                     }
                     done
                 })
@@ -367,12 +385,15 @@ fn paint(drawing: &Drawing, bins: &[Vec<u32>], size: (u32, u32), tiles_x: u32, t
             .collect();
         for handle in handles {
             let done = handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            for (index, pixels) in done {
+            for (index, pixels, tile_depth) in done {
                 tiles[index] = pixels;
+                if keep_depth {
+                    depth_tiles[index] = tile_depth;
+                }
             }
         }
     });
-    tiles
+    (tiles, depth_tiles)
 }
 
 fn tile_rect(index: usize, tiles_x: u32, size: (u32, u32)) -> Tile {
@@ -402,6 +423,132 @@ fn resolve_tile(tile: Tile, color: &[[f32; 4]], samples: usize) -> Vec<[f32; 4]>
         }
     }
     pixels
+}
+
+fn resolve_tile_depth(tile: Tile, depth: &[f32], samples: usize) -> Vec<f32> {
+    let stride = tile.width as usize * samples;
+    let mut out = Vec::with_capacity((tile.width * tile.height) as usize);
+    for py in 0..tile.height as usize {
+        for px in 0..tile.width as usize {
+            let mut closest = 1.0f32;
+            for sy in 0..samples {
+                for sx in 0..samples {
+                    let d = depth[(py * samples + sy) * stride + px * samples + sx];
+                    if d < closest {
+                        closest = d;
+                    }
+                }
+            }
+            out.push(closest.clamp(0.0, 1.0));
+        }
+    }
+    out
+}
+
+const DOF_TAPS: usize = 32;
+const DOF_GOLDEN_ANGLE: f32 = 2.399_963_2;
+
+fn dof_kernel() -> &'static [(f32, f32, f32); DOF_TAPS] {
+    static KERNEL: OnceLock<[(f32, f32, f32); DOF_TAPS]> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let r = ((i as f32 + 0.5) / DOF_TAPS as f32).sqrt();
+            let (s, c) = (i as f32 * DOF_GOLDEN_ANGLE).sin_cos();
+            (r * c, r * s, r)
+        })
+    })
+}
+
+fn linearize_depth(d: f32, near: f32, far: f32, ortho: bool) -> f32 {
+    let d = d.clamp(0.0, 1.0);
+    if ortho { near + d * (far - near) } else { (near * far) / (far - d * (far - near)).max(1e-6) }
+}
+
+fn compute_coc(linear_depth: f32, dof: Dof, max_blur_px: f32) -> f32 {
+    ((linear_depth - dof.focus_distance).abs() * dof.aperture / linear_depth.max(1e-4)).clamp(0.0, 1.0) * max_blur_px
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn sample_dof_tap(radiance: &[[f32; 4]], depth: &[f32], width: usize, height: usize, px: f32, py: f32) -> (Vec4, f32) {
+    let x = px - 0.5;
+    let y = py - 0.5;
+    let x0f = x.floor();
+    let y0f = y.floor();
+    let fx = x - x0f;
+    let fy = y - y0f;
+    let max_x = width as i64 - 1;
+    let max_y = height as i64 - 1;
+    let x0 = (x0f as i64).clamp(0, max_x) as usize;
+    let x1 = (x0f as i64 + 1).clamp(0, max_x) as usize;
+    let y0 = (y0f as i64).clamp(0, max_y) as usize;
+    let y1 = (y0f as i64 + 1).clamp(0, max_y) as usize;
+    let load = |ix: usize, iy: usize| Vec4::from_array(radiance[iy * width + ix]);
+    let top = load(x0, y0).lerp(load(x1, y0), fx);
+    let bottom = load(x0, y1).lerp(load(x1, y1), fx);
+    let min_depth =
+        depth[y0 * width + x0].min(depth[y0 * width + x1]).min(depth[y1 * width + x0]).min(depth[y1 * width + x1]);
+    (top.lerp(bottom, fy), min_depth)
+}
+
+fn apply_dof(
+    radiance: &[[f32; 4]],
+    depth: &[f32],
+    size: (u32, u32),
+    camera: &Camera,
+    dof: Dof,
+    threads: usize,
+) -> Vec<[f32; 4]> {
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let ortho = camera.ortho_height.is_some();
+    let max_blur_px = dof.max_blur * height as f32;
+    let kernel = dof_kernel();
+    let mut out = vec![[0.0f32; 4]; radiance.len()];
+    let rows = height.div_ceil(threads.clamp(1, height));
+    std::thread::scope(|scope| {
+        for (band, chunk) in out.chunks_mut(rows * width).enumerate() {
+            scope.spawn(move || {
+                for (offset, cell) in chunk.iter_mut().enumerate() {
+                    let index = band * rows * width + offset;
+                    let (x, y) = (index % width, index / width);
+                    let center_col = Vec4::from_array(radiance[index]);
+                    let center_z = linearize_depth(depth[index], camera.near, camera.far, ortho);
+                    let center_coc = compute_coc(center_z, dof, max_blur_px);
+                    if center_coc <= 1e-4 {
+                        *cell = center_col.to_array();
+                        continue;
+                    }
+                    let cx = x as f32 + 0.5;
+                    let cy = y as f32 + 0.5;
+                    let mut acc = center_col.max(Vec4::ZERO);
+                    let mut total_w = 1.0f32;
+                    for &(ox, oy, r) in kernel {
+                        let sx = cx + ox * center_coc;
+                        let sy = cy + oy * center_coc;
+                        let (sample_col, sample_d) = sample_dof_tap(radiance, depth, width, height, sx, sy);
+                        let sample_col = sample_col.max(Vec4::ZERO);
+                        let sample_z = linearize_depth(sample_d, camera.near, camera.far, ortho);
+                        let sample_coc = compute_coc(sample_z, dof, max_blur_px);
+                        let w = if sample_z < center_z {
+                            let depth_blend = smoothstep(0.0, 0.05 * center_z.max(1e-4), center_z - sample_z);
+                            let dist = r * center_coc;
+                            let fg_w = smoothstep(0.0, 1.0, sample_coc / dist.max(1.0));
+                            1.0 + (fg_w - 1.0) * depth_blend
+                        } else {
+                            1.0
+                        };
+                        acc += sample_col * w;
+                        total_w += w;
+                    }
+                    *cell = (acc / total_w).to_array();
+                }
+            });
+        }
+    });
+    out
 }
 
 struct Look {
@@ -535,6 +682,21 @@ fn compose(tiles: &[Vec<[f32; 4]>], size: (u32, u32)) -> Vec<[f32; 4]> {
         }
     }
     radiance
+}
+
+fn compose_depth(tiles: &[Vec<f32>], size: (u32, u32)) -> Vec<f32> {
+    let tiles_x = size.0.div_ceil(TILE);
+    let mut depth = vec![1.0f32; size.0 as usize * size.1 as usize];
+    for (index, pixels) in tiles.iter().enumerate() {
+        let tile = tile_rect(index, tiles_x, size);
+        for py in 0..tile.height {
+            for px in 0..tile.width {
+                let offset = (tile.y + py) as usize * size.0 as usize + (tile.x + px) as usize;
+                depth[offset] = pixels[(py * tile.width + px) as usize];
+            }
+        }
+    }
+    depth
 }
 
 fn aces(color: Vec3) -> Vec3 {

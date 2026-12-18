@@ -5,8 +5,8 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::gpu::{GpuRenderer, render_gpu};
 use nsh_motion_3d::{
-    AlphaMode, Blending, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object, Result,
-    Scene, Text3DOptions, Texture, ToneMapping, lathe_mesh, primitive, render, srgb_color, text_mesh,
+    AlphaMode, Blending, Bloom, Dof, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object,
+    Result, Scene, Text3DOptions, Texture, ToneMapping, lathe_mesh, primitive, render, srgb_color, text_mesh,
 };
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -896,5 +896,154 @@ fn texture_uv_offset_and_rotation_match_cpu_gpu_determinism_and_identity() -> Re
     let bad_scene = make_scene(bad_mat)?;
     assert!(render(&bad_scene, 32, 32, 1).is_err(), "CPU rejects non-finite UV offset");
     assert!(render_gpu(&device, &queue, &bad_scene, 32, 32).is_err(), "GPU rejects non-finite UV offset");
+    Ok(())
+}
+
+#[test]
+fn dof_matches_cpu_across_antialias_ortho_bloom_and_reuses_lane_cleanly() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let make_dof_scene = |antialias: u32,
+                          ortho_height: Option<f32>,
+                          dof: Option<Dof>,
+                          bloom: Option<Bloom>|
+     -> Result<Scene> {
+        let mut scene = Scene::default();
+        scene.environment = Environment::None;
+        scene.tone_mapping = ToneMapping::Linear;
+        scene.antialias = antialias;
+        scene.camera.position = Vec3::new(0.0, 0.0, 6.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.near = 0.5;
+        scene.camera.far = 30.0;
+        scene.camera.ortho_height = ortho_height;
+        scene.background = Some(Vec4::new(0.04, 0.05, 0.08, 1.0));
+        scene.lights = vec![light(LightKind::Ambient, Vec3::ZERO, 1.0, Vec3::ONE)];
+        let (near_size, near_x, far_size, far_x) =
+            if ortho_height.is_some() { (1.0, -1.2, 1.0, 1.2) } else { (0.9, -0.8, 3.6, 3.2) };
+        let mut near_mat = material(Vec4::new(1.0, 0.25, 0.2, 1.0), 0.0, 1.0);
+        near_mat.unlit = true;
+        let mut far_mat = material(Vec4::new(0.2, 0.7, 1.0, 1.0), 0.0, 1.0);
+        far_mat.unlit = true;
+        scene.objects = vec![
+            mesh("box", &[near_size, near_size, 0.2], Mat4::from_translation(Vec3::new(near_x, 0.0, 3.0)), near_mat)?,
+            mesh("box", &[far_size, far_size, 0.2], Mat4::from_translation(Vec3::new(far_x, 0.0, -6.0)), far_mat)?,
+        ];
+        scene.dof = dof;
+        scene.bloom = bloom;
+        Ok(scene)
+    };
+
+    let make_dof_const = |focus_distance: f32, aperture: f32, max_blur: f32| {
+        let mut d = Dof::default();
+        d.focus_distance = focus_distance;
+        d.aperture = aperture;
+        d.max_blur = max_blur;
+        d
+    };
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let near_dof = make_dof_const(2.9, 0.9, 0.05);
+    let far_dof = make_dof_const(11.9, 0.9, 0.05);
+
+    for antialias in [1, 2, 4] {
+        for dof in [near_dof, far_dof] {
+            let scene = make_dof_scene(antialias, None, Some(dof), None)?;
+            let cpu = render(&scene, 240, 180, 4)?;
+            let gpu = renderer.encode_and_submit(&scene, 240, 180)?.read(&device, &queue)?;
+            let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
+            eprintln!("dof aa={antialias} focus={}: {db:.2} dB, SSIM {similar:.5}", dof.focus_distance);
+            assert!(
+                db >= 40.0 && similar >= 0.99,
+                "dof aa={antialias} focus={} parity: {db:.2} dB, SSIM {similar:.5}",
+                dof.focus_distance
+            );
+        }
+    }
+
+    let ortho_scene = make_dof_scene(2, Some(4.0), Some(near_dof), None)?;
+    let ortho_cpu = render(&ortho_scene, 240, 180, 2)?;
+    let ortho_gpu = renderer.encode_and_submit(&ortho_scene, 240, 180)?.read(&device, &queue)?;
+    let (ortho_db, ortho_ssim) =
+        (psnr(&ortho_cpu.rgba, &ortho_gpu.rgba), ssim(&ortho_cpu.rgba, &ortho_gpu.rgba, 240, 180));
+    eprintln!("dof ortho parity: {ortho_db:.2} dB, SSIM {ortho_ssim:.5}");
+    assert!(ortho_db >= 40.0 && ortho_ssim >= 0.99, "ortho dof parity: {ortho_db:.2} dB, SSIM {ortho_ssim:.5}");
+
+    let mut bloom = Bloom::default();
+    bloom.threshold = 0.8;
+    bloom.intensity = 0.6;
+    bloom.radius = 0.03;
+    let mut bloom_scene = make_dof_scene(2, None, Some(near_dof), Some(bloom))?;
+    bloom_scene.background = None;
+    let mut emissive_mat = Material::default();
+    emissive_mat.color = Vec4::new(0.0, 0.0, 0.0, 1.0);
+    emissive_mat.roughness = 1.0;
+    emissive_mat.emissive = Vec3::new(4.0, 2.5, 0.5);
+    bloom_scene.objects.push(mesh("sphere", &[0.5], Mat4::from_translation(Vec3::new(1.5, 0.4, -4.0)), emissive_mat)?);
+    let bloom_cpu = render(&bloom_scene, 240, 180, 4)?;
+    let bloom_gpu = renderer.encode_and_submit(&bloom_scene, 240, 180)?.read(&device, &queue)?;
+    let premul = |rgba: &[u8]| -> Vec<u8> {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                let a = f32::from(p[3]) / 255.0;
+                [
+                    (f32::from(p[0]) * a).round() as u8,
+                    (f32::from(p[1]) * a).round() as u8,
+                    (f32::from(p[2]) * a).round() as u8,
+                    p[3],
+                ]
+            })
+            .collect()
+    };
+    let (bloom_db, bloom_ssim) = (
+        psnr(&premul(&bloom_cpu.rgba), &premul(&bloom_gpu.rgba)),
+        ssim(&premul(&bloom_cpu.rgba), &premul(&bloom_gpu.rgba), 240, 180),
+    );
+    eprintln!("dof + bloom (bg=None, premul) parity: {bloom_db:.2} dB, SSIM {bloom_ssim:.5}");
+    assert!(bloom_db >= 37.0 && bloom_ssim >= 0.99, "dof+bloom parity: {bloom_db:.2} dB, SSIM {bloom_ssim:.5}");
+
+    let mut bloom_bg_scene = bloom_scene.clone();
+    bloom_bg_scene.background = Some(Vec4::new(0.02, 0.03, 0.05, 1.0));
+    let bg_cpu = render(&bloom_bg_scene, 240, 180, 4)?;
+    let bg_gpu = renderer.encode_and_submit(&bloom_bg_scene, 240, 180)?.read(&device, &queue)?;
+    let (bg_db, bg_ssim) = (psnr(&bg_cpu.rgba, &bg_gpu.rgba), ssim(&bg_cpu.rgba, &bg_gpu.rgba, 240, 180));
+    eprintln!("dof + bloom (solid bg) parity: {bg_db:.2} dB, SSIM {bg_ssim:.5}");
+    assert!(bg_db >= 37.0 && bg_ssim >= 0.99, "dof+bloom solid bg parity: {bg_db:.2} dB, SSIM {bg_ssim:.5}");
+
+    let off = make_dof_scene(2, None, None, None)?;
+    let zero = make_dof_scene(2, None, Some(make_dof_const(2.9, 0.0, 0.05)), None)?;
+    let off_img = renderer.encode_and_submit(&off, 120, 90)?.read(&device, &queue)?;
+    let zero_img = renderer.encode_and_submit(&zero, 120, 90)?.read(&device, &queue)?;
+    assert_eq!(off_img.rgba, zero_img.rgba, "GPU aperture 0 matches None bit-identically");
+
+    let on = Arc::new(make_dof_scene(2, None, Some(near_dof), None)?);
+    let on_a = renderer.encode_and_submit(&on, 120, 90)?.read(&device, &queue)?;
+    let _off_mid = renderer.encode_and_submit(&off, 120, 90)?.read(&device, &queue)?;
+    let on_b = renderer.encode_and_submit(&on, 120, 90)?.read(&device, &queue)?;
+    assert_eq!(on_a.rgba, on_b.rgba, "toggling dof off and back on reuses lane cleanly");
+
+    let paint_hash = |renderer: &GpuRenderer, scene: &Scene| {
+        blake3::hash(
+            &renderer.encode_and_submit(scene, 120, 90).expect("encodes").read(&device, &queue).expect("read").rgba,
+        )
+    };
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (renderer, on) = (renderer.clone(), on.clone());
+                let paint_hash = &paint_hash;
+                scope.spawn(move || paint_hash(&renderer, &on))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("thread")).collect()
+    });
+    let expected_hash = blake3::hash(&on_a.rgba);
+    assert!(hashes.iter().all(|h| *h == expected_hash), "GPU DoF 1T == 4T deterministic");
+
+    let invalid = make_dof_scene(1, None, Some(make_dof_const(-1.0, 0.05, 0.02)), None)?;
+    let err = renderer.encode_and_submit(&invalid, 32, 32).expect_err("GPU rejects invalid dof");
+    assert!(err.message().contains("dof") && err.message().contains("Scene3D"), "{}", err.message());
     Ok(())
 }

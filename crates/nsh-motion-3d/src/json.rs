@@ -12,7 +12,7 @@ use crate::extrude;
 use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
-    Blending, Bloom, Camera, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, Scene, Texture,
+    Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, Scene, Texture,
     ToneMapping, check_clip_plane, check_transform, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
@@ -103,6 +103,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         },
         fog: fog(root.get("fog")).map_err(scene_error)?,
         bloom: bloom(root.get("bloom")).map_err(scene_error)?,
+        dof: dof(root.get("dof")).map_err(scene_error)?,
         ..Scene::default()
     };
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
@@ -1029,6 +1030,28 @@ fn bloom(value: Option<&Value>) -> Result<Option<Bloom>> {
         bloom.radius = unit(Some(value), "bloom radius")?;
     }
     Ok(Some(bloom))
+}
+
+fn dof(value: Option<&Value>) -> Result<Option<Dof>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let fields = object(value, "dof")?;
+    let mut dof = Dof::default();
+    if let Some(value) = fields.get("focusDistance").filter(|value| !value.is_null()) {
+        dof.focus_distance = positive(Some(value), "dof focusDistance")?;
+    }
+    if let Some(value) = fields.get("aperture").filter(|value| !value.is_null()) {
+        dof.aperture = positive_or_zero(Some(value), "dof aperture")?;
+    }
+    if let Some(value) = fields.get("maxBlur").filter(|value| !value.is_null()) {
+        let max_blur = number(Some(value), "dof maxBlur")?;
+        if !(0.0..=0.1).contains(&max_blur) {
+            return Err(Error::new(format!("dof maxBlur must be from 0 to 0.1, not {max_blur}")));
+        }
+        dof.max_blur = max_blur;
+    }
+    Ok(Some(dof))
 }
 
 fn antialias(value: Option<&Value>) -> Result<u32> {

@@ -15,8 +15,8 @@ use crate::render::{
     BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, face_normal, line_vertex, polyline_sides,
 };
 use crate::scene::{
-    AlphaMode, Blending, Environment, Fog, Instance, LightKind, Material, Mesh, Object, Scene, Texture, TextureFilter,
-    TextureWrap, ToneMapping, check_clip_plane, check_transform, linear_to_srgb,
+    AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, Material, Mesh, Object, Scene, Texture,
+    TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_transform, linear_to_srgb,
 };
 use crate::shade::project;
 
@@ -32,6 +32,7 @@ const DRAW_BYTES: u64 = 336;
 const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 5 + 80 * MAX_LIGHTS;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
+const DOF_BYTES: usize = 32;
 const TONE_BYTES: usize = 48 + 16 * 4;
 const MAX_TARGETS: usize = 8;
 const MAX_LANES: usize = 16;
@@ -41,8 +42,8 @@ const FIRST_PRUNE: usize = 32;
 type SamplerKey = (TextureWrap, TextureWrap, TextureFilter);
 type DrawGroupKey = ([usize; 5], [SamplerKey; 5]);
 type DrawGroupEntry = ([Option<Weak<Texture>>; 5], wgpu::BindGroup);
-type BloomGroupKey = (u32, u32, u32, u32, u32);
-type ToneGroupKey = (u32, u32, u32, Option<(u32, u32)>, bool);
+type BloomGroupKey = (u32, u32, u32, u32, u32, bool);
+type ToneGroupKey = (u32, u32, u32, Option<(u32, u32)>, bool, bool);
 
 pub const OUTPUT_USAGES: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
     .union(wgpu::TextureUsages::TEXTURE_BINDING)
@@ -124,10 +125,14 @@ pub struct GpuRenderer {
     tone_layout: wgpu::BindGroupLayout,
     tone_env_layout: wgpu::BindGroupLayout,
     bloom_layout: wgpu::BindGroupLayout,
+    dof_single_layout: wgpu::BindGroupLayout,
+    dof_msaa_layout: wgpu::BindGroupLayout,
     down_bright: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
     glow_format: wgpu::TextureFormat,
     bright_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
+    dof_single_pipeline: wgpu::RenderPipeline,
+    dof_msaa_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_instanced_pipeline: wgpu::RenderPipeline,
     shadow_clip_pipeline: wgpu::RenderPipeline,
@@ -214,6 +219,7 @@ struct Lane {
     shadow_map: Option<(u32, wgpu::TextureView)>,
     targets: FxHashMap<(u32, u32, u32), Targets>,
     glows: FxHashMap<(u32, u32), [wgpu::TextureView; 2]>,
+    dof_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
     down_rads: FxHashMap<(u32, u32), wgpu::TextureView>,
     bright_storages: FxHashMap<(u32, u32), wgpu::TextureView>,
     frame_buffer: Option<wgpu::Buffer>,
@@ -228,8 +234,10 @@ struct Lane {
     instance_buffer: Option<(wgpu::Buffer, u64)>,
     bloom_buffers: Option<[wgpu::Buffer; 3]>,
     down_bright_buffer: Option<wgpu::Buffer>,
+    dof_buffer: Option<wgpu::Buffer>,
     bloom_groups: FxHashMap<BloomGroupKey, [wgpu::BindGroup; 3]>,
-    down_bright_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
+    down_bright_groups: FxHashMap<(u32, u32, u32, bool), wgpu::BindGroup>,
+    dof_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     blur_storage_groups: FxHashMap<(u32, u32), [wgpu::BindGroup; 2]>,
     tone_buffer: Option<wgpu::Buffer>,
     tone_groups: FxHashMap<ToneGroupKey, wgpu::BindGroup>,
@@ -302,6 +310,7 @@ struct PreparedFrame {
     frame_write_len: usize,
     shadow_size: Option<u32>,
     env: Option<GpuEnv>,
+    dof: Option<[u8; DOF_BYTES]>,
     bloom: Option<PreparedBloom>,
     tone_bytes: [u8; TONE_BYTES],
     pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
@@ -410,6 +419,27 @@ impl GpuRenderer {
                 entry(2, fragment, filtering_sampler),
             ],
         });
+        let dof_layout_with = |binding: u32, multisampled: bool| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("nsh-motion-3d dof"),
+                entries: &[
+                    entry(0, fragment, uniform(false)),
+                    entry(1, fragment, filtered),
+                    entry(2, fragment, filtering_sampler),
+                    entry(
+                        binding,
+                        fragment,
+                        wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled,
+                        },
+                    ),
+                ],
+            })
+        };
+        let dof_single_layout = dof_layout_with(3, false);
+        let dof_msaa_layout = dof_layout_with(4, true);
         let glow_format = if device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
             wgpu::TextureFormat::Rg11b10Ufloat
         } else {
@@ -427,6 +457,10 @@ impl GpuRenderer {
             label: Some("nsh-motion-3d bloom"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("bloom.wgsl"))),
         });
+        let dof_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nsh-motion-3d dof"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("dof.wgsl"))),
+        });
         let layout = |groups: &[&wgpu::BindGroupLayout]| {
             let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().copied().map(Some).collect();
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -439,6 +473,8 @@ impl GpuRenderer {
         let shadow_layout = layout(&[&shadow_frame_layout, &draw_layout]);
         let tone_pipeline_layout = layout(&[&tone_layout, &tone_env_layout]);
         let bloom_pipeline_layout = layout(&[&bloom_layout]);
+        let dof_single_pipeline_layout = layout(&[&dof_single_layout]);
+        let dof_msaa_pipeline_layout = layout(&[&dof_msaa_layout]);
         let down_bright = (device.limits().max_storage_textures_per_shader_stage >= 2).then(|| {
             let compute = wgpu::ShaderStages::COMPUTE;
             let storage_rgba16 = wgpu::BindingType::StorageTexture {
@@ -500,6 +536,35 @@ impl GpuRenderer {
         };
         let bright_pipeline = bloom_pipeline("fs_bright");
         let blur_pipeline = bloom_pipeline("fs_blur");
+        let dof_pipeline = |pipeline_layout: &wgpu::PipelineLayout, entry_point: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("nsh-motion-3d dof"),
+                layout: Some(pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &dof_module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &dof_module,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: RADIANCE,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let dof_single_pipeline = dof_pipeline(&dof_single_pipeline_layout, "fs_single");
+        let dof_msaa_pipeline = dof_pipeline(&dof_msaa_pipeline_layout, "fs_msaa");
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("nsh-motion-3d shadow"),
             layout: Some(&shadow_layout),
@@ -699,10 +764,14 @@ impl GpuRenderer {
             tone_layout,
             tone_env_layout,
             bloom_layout,
+            dof_single_layout,
+            dof_msaa_layout,
             down_bright,
             glow_format,
             bright_pipeline,
             blur_pipeline,
+            dof_single_pipeline,
+            dof_msaa_pipeline,
             shadow_pipeline,
             shadow_instanced_pipeline,
             shadow_clip_pipeline,
@@ -810,6 +879,9 @@ impl GpuRenderer {
         }
         if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
             return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
+        }
+        if let Some(dof) = scene.dof {
+            dof.check()?;
         }
         let alignment =
             DRAW_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
@@ -1239,6 +1311,7 @@ impl GpuRenderer {
         let shadow = if scene.shadows && has_casters { shadow_view_boxes(scene, &shadow_boxes) } else { None };
         let shadow_size = shadow.as_ref().map(|s| s.size);
         let (frame_bytes, frame_write_len) = frame_uniform(scene, view_projection, shadow.as_ref())?;
+        let dof = scene.dof.filter(Dof::is_active).map(|dof| dof_uniform(dof, &camera, (height * factor) as f32));
         let bloom = scene.bloom.map(|bloom| {
             let half = width >= 512
                 && height >= 512
@@ -1270,6 +1343,7 @@ impl GpuRenderer {
             frame_write_len,
             shadow_size,
             env,
+            dof,
             bloom,
             tone_bytes,
             pipelines,
@@ -1374,11 +1448,13 @@ impl GpuRenderer {
         }
         let target_key = (width * factor, height * factor, samples);
         let Targets { radiance: radiance_view, multisampled, depth, .. } = lane.targets(&self.device, target_key);
+        let dof_active = prepared.dof.is_some();
         {
             let (view, resolve_target, store) = match &multisampled {
                 Some(view) => (view, Some(&radiance_view), wgpu::StoreOp::Discard),
                 None => (&radiance_view, None, wgpu::StoreOp::Store),
             };
+            let depth_store = if dof_active { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nsh-motion-3d scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1389,7 +1465,7 @@ impl GpuRenderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: depth_store }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -1424,7 +1500,36 @@ impl GpuRenderer {
             }
         }
         lane.frame_draw_groups = draw_groups;
-        let mut tone_radiance = radiance_view.clone();
+        let post_radiance = if let Some(dof_bytes) = &prepared.dof {
+            let dof_buf = lane.dof_buffer(&self.device).clone();
+            self.queue.write_buffer(&dof_buf, 0, dof_bytes);
+            let dof_view = lane.dof_radiance(&self.device, (width * factor, height * factor));
+            let dof_group = lane.dof_group(self, target_key, &radiance_view, &depth);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("nsh-motion-3d dof"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dof_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(if samples > 1 { &self.dof_msaa_pipeline } else { &self.dof_single_pipeline });
+            pass.set_bind_group(0, &dof_group, &[]);
+            pass.draw(0..3, 0..1);
+            dof_view
+        } else {
+            radiance_view.clone()
+        };
+        let mut tone_radiance = post_radiance.clone();
         let mut downsampled = false;
         let glow_size_and_view = prepared.bloom.as_ref().map(|bloom| {
             let [first, second] = lane.glows(&self.device, self.glow_format, bloom.glow_size);
@@ -1438,8 +1543,15 @@ impl GpuRenderer {
                 self.queue.write_buffer(&buffers[2], 0, &bloom.bytes[2]);
                 let down_rad = lane.down_rad(&self.device, (width, height));
                 let bright_storage = lane.bright_storage(&self.device, bloom.glow_size);
-                let down_group =
-                    lane.down_bright_group(self, down_layout, target_key, &radiance_view, &down_rad, &bright_storage);
+                let down_group = lane.down_bright_group(
+                    self,
+                    down_layout,
+                    target_key,
+                    dof_active,
+                    &post_radiance,
+                    &down_rad,
+                    &bright_storage,
+                );
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("nsh-motion-3d down bright"),
@@ -1480,7 +1592,8 @@ impl GpuRenderer {
                 for (buffer, bytes) in buffers.iter().zip(&bloom.bytes) {
                     self.queue.write_buffer(buffer, 0, bytes);
                 }
-                let groups = lane.bloom_groups(self, target_key, bloom.glow_size, &radiance_view, &first, &second);
+                let groups =
+                    lane.bloom_groups(self, target_key, bloom.glow_size, dof_active, &post_radiance, &first, &second);
                 let passes = [
                     (&self.bright_pipeline, &groups[0], &first),
                     (&self.blur_pipeline, &groups[1], &second),
@@ -1518,7 +1631,8 @@ impl GpuRenderer {
                 Some((size, view)) => (Some(size), view),
                 None => (None, self.no_glow.clone()),
             };
-            let tone_group = lane.tone_group(self, target_key, glow_key, downsampled, &tone_radiance, &glow_view);
+            let tone_group =
+                lane.tone_group(self, target_key, glow_key, downsampled, dof_active, &tone_radiance, &glow_view);
             let tone_env = prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nsh-motion-3d tone"),
@@ -1763,16 +1877,83 @@ impl Lane {
         })
     }
 
+    fn dof_radiance(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
+        if self.dof_radiances.len() >= MAX_TARGETS && !self.dof_radiances.contains_key(&(width, height)) {
+            self.dof_radiances.clear();
+            self.dof_groups.clear();
+            self.bloom_groups.clear();
+            self.down_bright_groups.clear();
+            self.tone_groups.clear();
+        }
+        self.dof_radiances
+            .entry((width, height))
+            .or_insert_with(|| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("nsh-motion-3d dof radiance"),
+                        size: extent(width, height),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: RADIANCE,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            })
+            .clone()
+    }
+
+    fn dof_buffer(&mut self, device: &wgpu::Device) -> &wgpu::Buffer {
+        self.dof_buffer.get_or_insert_with(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nsh-motion-3d dof"),
+                size: DOF_BYTES as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })
+    }
+
+    fn dof_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        target_key: (u32, u32, u32),
+        radiance: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        if let Some(group) = self.dof_groups.get(&target_key) {
+            return group.clone();
+        }
+        let buffer = self.dof_buffer(&renderer.device).clone();
+        let (layout, depth_binding) =
+            if target_key.2 > 1 { (&renderer.dof_msaa_layout, 4) } else { (&renderer.dof_single_layout, 3) };
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nsh-motion-3d dof"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+                wgpu::BindGroupEntry { binding: depth_binding, resource: wgpu::BindingResource::TextureView(depth) },
+            ],
+        });
+        self.dof_groups.insert(target_key, group.clone());
+        group
+    }
+
     fn down_bright_group(
         &mut self,
         renderer: &GpuRenderer,
         layout: &wgpu::BindGroupLayout,
         target_key: (u32, u32, u32),
+        dof_active: bool,
         radiance: &wgpu::TextureView,
         down_rad: &wgpu::TextureView,
         bright_storage: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        if let Some(group) = self.down_bright_groups.get(&target_key) {
+        let key = (target_key.0, target_key.1, target_key.2, dof_active);
+        if let Some(group) = self.down_bright_groups.get(&key) {
             return group.clone();
         }
         let buffer = self.down_bright_buffer(&renderer.device).clone();
@@ -1787,7 +1968,7 @@ impl Lane {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(bright_storage) },
             ],
         });
-        self.down_bright_groups.insert(target_key, group.clone());
+        self.down_bright_groups.insert(key, group.clone());
         group
     }
 
@@ -1860,10 +2041,11 @@ impl Lane {
             ),
             multisampled: (samples > 1)
                 .then(|| color("nsh-motion-3d multisampled radiance", samples, wgpu::TextureUsages::RENDER_ATTACHMENT)),
-            depth: depth_target(device, "nsh-motion-3d depth", width, height, samples, false),
+            depth: depth_target(device, "nsh-motion-3d depth", width, height, samples, true),
         };
         if self.targets.len() >= MAX_TARGETS {
             self.targets.clear();
+            self.dof_groups.clear();
             self.bloom_groups.clear();
             self.down_bright_groups.clear();
             self.tone_groups.clear();
@@ -2070,11 +2252,12 @@ impl Lane {
         renderer: &GpuRenderer,
         target_key: (u32, u32, u32),
         glow_size: (u32, u32),
+        dof_active: bool,
         radiance: &wgpu::TextureView,
         first: &wgpu::TextureView,
         second: &wgpu::TextureView,
     ) -> [wgpu::BindGroup; 3] {
-        let key = (target_key.0, target_key.1, target_key.2, glow_size.0, glow_size.1);
+        let key = (target_key.0, target_key.1, target_key.2, glow_size.0, glow_size.1, dof_active);
         if let Some(groups) = self.bloom_groups.get(&key) {
             return groups.clone();
         }
@@ -2115,10 +2298,11 @@ impl Lane {
         target_key: (u32, u32, u32),
         glow_key: Option<(u32, u32)>,
         downsampled: bool,
+        dof_active: bool,
         radiance: &wgpu::TextureView,
         glow: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        let key = (target_key.0, target_key.1, target_key.2, glow_key, downsampled);
+        let key = (target_key.0, target_key.1, target_key.2, glow_key, downsampled, dof_active);
         if let Some(group) = self.tone_groups.get(&key) {
             return group.clone();
         }
@@ -3335,6 +3519,15 @@ fn frame_uniform(
     frame.f32s(&params);
     let write_len = (lights_offset + count as usize * 80).next_multiple_of(4);
     Ok((out, write_len))
+}
+
+fn dof_uniform(dof: Dof, camera: &crate::scene::Camera, viewport_height: f32) -> [u8; DOF_BYTES] {
+    let mut out = [0u8; DOF_BYTES];
+    let mut w = SliceBytes::new(&mut out);
+    let ortho = if camera.ortho_height.is_some() { 1.0 } else { 0.0 };
+    w.f32s(&[dof.focus_distance, dof.aperture, dof.max_blur * viewport_height, camera.near]);
+    w.f32s(&[camera.far, ortho, 0.0, 0.0]);
+    out
 }
 
 fn tone_uniform(scene: &Scene, factor: u32, bloom: Option<f32>, size: (u32, u32)) -> [u8; TONE_BYTES] {
