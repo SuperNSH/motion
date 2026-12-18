@@ -304,17 +304,19 @@ the install line.
   (text amber, shapes violet, badges green, images mint, sequences teal): a clip drags to move, its edges trim, the Razor tool or
   Split splits at the playhead, transition strips (amber in, cyan out) and per-property keyframe diamonds show on the
   clip. The sidebar has Style (text and presets, fonts, weight, style, transform, decoration and max width, shape,
-  fill, or the stroke a line or arrow draws with, radius, padding, shadow, transform, timing, an image's file and
-  fit, then blend, blur and backdrop blur), Motion (keyframes per property with easings, in and out transitions,
-  every control disabled for a locked layer), Layers (topmost first: reorder, lock, hide, align) and Project
-  (composition, frame metadata, sidecar path and status, Save, Copy TSX, Export MP4, a TSX preview, preview
+  fill, or the stroke a line or arrow draws with, radius, padding, shadow, transform, timing, an image's file, fit,
+  radius and stroke, then blend, blur and backdrop blur), Motion (keyframes per property with easings, in and out
+  transitions, every control disabled for a locked layer), Layers (topmost first: reorder, lock, hide, align) and
+  Project (composition, frame metadata, sidecar path and status, Save, Copy TSX, Export MP4, a TSX preview, preview
   toggles). A gradient fill is the one field the window shows but does not edit: it reads as a gradient with its
   angle and stops, and "Use a colour instead" or any swatch replaces it. Layers and markers are saved to
   `<entry>.studio.json` beside the entry, the file `render --studio` reads, under the same limits as the browser
   Studio's (1024 layers, 512 keyframes per property, keyframes inside the clip, 2 MiB); a sidecar the browser Studio
   wrote opens as it is (images, gradients, blend, blur, backdrop blur, text style, markers) and Save keeps every
   field. While a sidecar fails to load, Save and Export MP4 are off and the status line says so, so the file that
-  could not be read is never written over; Copy TSX still works. Export MP4 runs `nsh-motion render --studio --renderer gpu` into
+  could not be read is never written over; Copy TSX still works. A sidecar past 2 MiB, counted in UTF-8 bytes, fails
+  to load the same way, and Save refuses an edit that would push the sidecar past it: nothing is written, and the
+  status line says so. Export MP4 runs `nsh-motion render --studio --renderer gpu` into
   `out/<composition>.mp4` beside the entry. The stage, that painter and the copied TSX draw a layer the same way (a
   badge grown to its text, one clip formula per transition edge on both edges of a clip, a line's or arrow's caps
   flush with the box under a clip transition, an image clipped to its box and border, a gradient's angle and stops,

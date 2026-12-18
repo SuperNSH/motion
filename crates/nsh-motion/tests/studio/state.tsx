@@ -4,7 +4,7 @@ import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "../../../.
 
 import "../../../../tsx/preview.ts";
 import { setPreviewView } from "../../../../tsx/host";
-import { createStudioStore, exportStudioMp4, outputSuggestions, resetMp4Status, type StudioStore } from "../../../../tsx/native-studio-store";
+import { createStudioStore, exportStudioMp4, outputSuggestions, type StudioStore } from "../../../../tsx/native-studio-store";
 import { previewState } from "../../../../tsx/preview.ts";
 import { playheadLabel } from "../../../../tsx/playback";
 
@@ -90,7 +90,6 @@ function Harness() {
         {button("Export mp4", () => {
           void exportStudioMp4(store, "/tmp/nsp-state-harness.mp4").catch(() => {});
         })}
-        {button("Reset mp4 status", () => resetMp4Status(store))}
       </View>
     </View>
   );

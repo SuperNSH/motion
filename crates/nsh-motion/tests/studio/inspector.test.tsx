@@ -69,7 +69,7 @@ test("the inspector edits a text layer's text, preset, size, position, timing, o
   await app.clear("id:inspector-text");
   await app.type("id:inspector-text", "Hello studio");
   expect([app.value("id:inspector-text"), styleField(app, "1", "text")]).toEqual(["Hello studio", "Hello studio"]);
-  await dragSlider(app, "id:inspector-font-size", "Font size", 0.5);
+  await dragSlider(app, "id:inspector-font-size", "Size", 0.5);
   expect(Number(text(app, "id:font-size-value"))).toBeGreaterThan(30);
   expect(Number(styleField(app, "1", "size"))).toBe(Number(text(app, "id:font-size-value")));
   await app.press("label:Subtitle preset");
@@ -90,12 +90,12 @@ test("the inspector edits a text layer's text, preset, size, position, timing, o
   await dragSlider(app, "id:inspector-x", "X", 0.4);
   expect(Number(text(app, "id:x-value"))).toBeGreaterThanOrEqual(150);
   expect(numbers(app, "1")[2]).toBe(Number(text(app, "id:x-value")));
-  await dragSlider(app, "id:inspector-start", "Start f", 0.5);
+  await dragSlider(app, "id:inspector-start", "Start", 0.5);
   const start = Number(text(app, "id:start-value"));
   expect(start).toBeGreaterThanOrEqual(28);
   expect(start).toBeLessThanOrEqual(31);
   expect([numbers(app, "1")[0], numbers(app, "1")[1]]).toEqual([start, 60 - start]);
-  await dragSlider(app, "id:inspector-duration", "Duration f", -1);
+  await dragSlider(app, "id:inspector-duration", "Duration", -1);
   expect([text(app, "id:duration-value"), numbers(app, "1")[1]]).toEqual(["1", 1]);
   await dragSlider(app, "id:inspector-opacity", "Opacity %", -1);
   expect([text(app, "id:opacity-value"), numbers(app, "1")[8]]).toEqual(["0", 0]);
@@ -125,7 +125,7 @@ test("shape chips, fill, stroke, radius, badge padding, shadow, rotation, scale,
   await dragSlider(app, "id:inspector-stroke", "Stroke width", 0.5);
   expect(Number(text(app, "id:stroke-value"))).toBeGreaterThanOrEqual(19);
   expect(styleField(app, "1", "strokeW")).toBe(text(app, "id:stroke-value"));
-  await dragSlider(app, "id:inspector-radius", "Corner radius", -1);
+  await dragSlider(app, "id:inspector-radius", "Radius", -1);
   expect(text(app, "id:radius-value")).toBe("0");
   await app.press("label:Color #f5b541");
   expect(styleField(app, "1", "fill")).toBe("#f5b541");
@@ -234,9 +234,9 @@ test("the Motion tab toggles, eases and deletes keyframes and sets transitions",
   expect([has(app, "1", "kf:x=1,y=0"), app.count("label:Delete keyframe x at 0")]).toEqual([true, 0]);
   expect(has(app, "1", "in:null")).toBe(true);
   await app.press("label:Transition in slideUp");
-  expect([has(app, "1", "in:slideUp 12 easeOut"), selected(app, "Transition in slideUp"), app.count("label:In length")]).toEqual([true, true, 1]);
+  expect([has(app, "1", "in:slideUp 12 easeOut"), selected(app, "Transition in slideUp"), app.count("label:In duration")]).toEqual([true, true, 1]);
   expect(text(app, "id:in-duration-value")).toBe("12");
-  await dragSlider(app, "id:inspector-in-duration", "In length", 0.5);
+  await dragSlider(app, "id:inspector-in-duration", "In duration", 0.5);
   const duration = Number(text(app, "id:in-duration-value"));
   expect(duration).toBeGreaterThanOrEqual(40);
   await app.press("label:In easing spring");
@@ -244,7 +244,7 @@ test("the Motion tab toggles, eases and deletes keyframes and sets transitions",
   await app.press("label:Transition out fade");
   expect(has(app, "1", "out:fade 12 easeOut")).toBe(true);
   await app.press("label:No transition in");
-  expect([has(app, "1", "in:null"), app.count("label:In length")]).toEqual([true, 0]);
+  expect([has(app, "1", "in:null"), app.count("label:In duration")]).toEqual([true, 0]);
   await app.press("label:Transition in slideUp");
   await shot(app, "animate-transitions");
 });
@@ -455,7 +455,7 @@ test("the Duration field bakes a transition the shorter clip would re-time", asy
   await app.press("label:Transition in fade");
   expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
   await app.press("label:Style tab");
-  await dragSlider(app, "id:inspector-duration", "Duration f", -1);
+  await dragSlider(app, "id:inspector-duration", "Duration", -1);
   expect([text(app, "id:duration-value"), has(app, "1", "in:null"), has(app, "1", "rotation=0,opacity=1")]).toEqual(["1", true, true]);
   await app.press("label:Undo");
   expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
@@ -486,6 +486,33 @@ test("while the sidecar fails to load, Save and Export MP4 are off and Copy TSX 
   await app.waitUntil(() => text(app, "id:harness-broken-load") === "", { timeout: 5000 });
   await app.press("label:Project tab");
   expect([app.enabled("id:project-save"), app.enabled("id:project-copy"), app.shows("text:Not loaded")]).toEqual([true, true, false]);
+});
+
+test("a sidecar that fails to load after the Project tab opened turns Save and Export off on that tab, keeps Copy TSX on and shows the sentence", async () => {
+  const app = await sidebar();
+  await app.press("label:Set export paths");
+  await app.press("label:Hold a broken sidecar read");
+  expect([text(app, "id:harness-held-load"), app.count("id:project-save")]).toEqual(["idle", 0]);
+  await app.press("label:Project tab");
+  expect([app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy"), app.shows("text:Not loaded")]).toEqual([true, true, true, false]);
+  await app.press("label:Settle the held sidecar read");
+  await app.waitUntil(() => text(app, "id:harness-held-load") === "error", { timeout: 5000 });
+  expect(text(app, "id:harness-held-load-error")).toBe('main: layers[0].kind must be text, shape, badge or image, got "sticker"');
+  expect([app.accessibility("label:Project tab")?.selected, app.count("id:project-save"), app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy")]).toEqual([true, 1, false, false, true]);
+  expect([app.shows("text:Not loaded"), app.shows('text:Not loaded: main: layers[0].kind must be text, shape, badge or image, got "sticker". The file was left unchanged; Save and Export are off until it loads.')]).toEqual([true, true]);
+});
+
+// why: the page's own label texts (exact.html: f-fontSize, f-from, f-duration, f-radius, f-transitionInDuration and f-transitionOutDuration), which the window uses verbatim.
+test("the inspector's field labels read the browser page's words", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  expect([app.count("label:Size"), app.count("label:Start"), app.count("label:Duration"), app.count("label:Font size"), app.count("label:Start f"), app.count("label:Duration f")]).toEqual([1, 1, 1, 0, 0, 0]);
+  await app.press("label:Add shape layer");
+  expect([app.count("label:Radius"), app.count("label:Corner radius")]).toEqual([1, 0]);
+  await app.press("label:Motion tab");
+  await app.press("label:Transition in fade");
+  await app.press("label:Transition out fade");
+  expect([app.count("label:In duration"), app.count("label:Out duration"), app.count("label:In length"), app.count("label:Out length")]).toEqual([1, 1, 0, 0]);
 });
 
 const styleHas = (app: App, id: string, needle: string): boolean => text(app, `id:harness-style-${id}`).includes(needle);
@@ -527,6 +554,25 @@ test("the Style tab edits blend, blur and backdrop blur as the sidecar keeps the
   expect(styleHas(app, "image-1", "fit:scale-down")).toBe(true);
   await app.press("label:Lock layer");
   expect([app.enabled("id:inspector-src"), app.enabled("label:Fit cover")]).toEqual([false, false]);
+});
+
+test("an image's Style tab shows its file, fit, radius, stroke colour with a None state and stroke width, edits each as one undo step, locks them with the layer, and has no fill switch or colour swatches", async () => {
+  const app = await sidebar();
+  await selectSupersetLayer(app, "image-1", "Logo");
+  expect([app.count("id:inspector-src"), app.count("label:Fit cover"), text(app, "id:radius-value"), text(app, "id:stroke-value"), app.count("label:Stroke none"), app.count("label:Stroke #34d399")]).toEqual([1, 1, "6", "2", 1, 1]);
+  expect([app.count("label:Shape filled"), app.count("label:Color #34d399"), app.count("label:Color #ffffff"), app.texts().includes("Shape"), app.texts().includes("#FFFFFF")], "no fill switch, no colour swatches and no colour caption").toEqual([0, 0, 0, false, false]);
+  expect([selected(app, "Stroke none"), selected(app, "Stroke #ffffff"), app.shows("text:#FFFFFF40")], "the stroke readout names the stored colour").toEqual([false, false, true]);
+  const undo = Number(text(app, "id:harness-undo"));
+  await dragSlider(app, "id:inspector-radius", "Radius", 0.5);
+  expect([Number(text(app, "id:radius-value")) > 6, styleField(app, "image-1", "radius") === text(app, "id:radius-value"), text(app, "id:harness-undo")]).toEqual([true, true, String(undo + 1)]);
+  await app.press("label:Stroke #34d399");
+  expect([styleField(app, "image-1", "stroke"), selected(app, "Stroke #34d399"), app.shows("text:#34D399"), text(app, "id:harness-undo")]).toEqual(["#34d399", true, true, String(undo + 2)]);
+  await dragSlider(app, "id:inspector-stroke", "Stroke width", 0.5);
+  expect([Number(text(app, "id:stroke-value")) > 2, styleField(app, "image-1", "strokeW") === text(app, "id:stroke-value"), text(app, "id:harness-undo")]).toEqual([true, true, String(undo + 3)]);
+  await app.press("label:Stroke none");
+  expect([styleField(app, "image-1", "stroke"), selected(app, "Stroke none"), selected(app, "Stroke #34d399"), text(app, "id:harness-undo")]).toEqual(["null", true, false, String(undo + 4)]);
+  await app.press("label:Lock layer");
+  expect([app.enabled("id:inspector-src"), app.enabled("label:Fit cover"), app.enabled("id:inspector-radius"), app.enabled("label:Stroke none"), app.enabled("label:Stroke #34d399"), app.enabled("id:inspector-stroke")]).toEqual([false, false, false, false, false, false]);
 });
 
 test("the Style tab edits a text's style, transform, decoration and max width", async () => {
@@ -585,9 +631,9 @@ test("the transition length field spans MAX_TRANSITION", async () => {
   await app.press("label:Long transition in");
   await app.press("label:Motion tab");
   expect([text(app, "id:in-duration-value"), has(app, "1", "in:fade 180 easeOut")]).toEqual(["180", true]);
-  await dragSlider(app, "id:inspector-in-duration", "In length", 0.5);
+  await dragSlider(app, "id:inspector-in-duration", "In duration", 0.5);
   expect([text(app, "id:in-duration-value"), has(app, "1", "in:fade 240 easeOut")]).toEqual(["240", true]);
-  await dragSlider(app, "id:inspector-in-duration", "In length", -1);
+  await dragSlider(app, "id:inspector-in-duration", "In duration", -1);
   expect([text(app, "id:in-duration-value"), has(app, "1", "in:fade 1 easeOut")]).toEqual(["1", true]);
 });
 
@@ -605,12 +651,12 @@ test("Export MP4 saves the sidecar first, refuses to spawn after a failed save a
   const failed = text(app, "id:project-mp4");
   expect(failed.startsWith("Export failed: ") && failed.length > "Export failed: ".length + 3, failed).toBe(true);
   expect(app.spanStyle(`text:${failed}`).color).toBe("#fb7185ff");
-  await app.press("label:Reset mp4 status");
+  const failedStatus = text(app, "id:harness-mp4");
   await app.press("label:Fail saves");
   await app.press("id:project-export");
   await app.waitUntil(() => text(app, "id:project-export-error") !== "", { timeout: 5000 });
   expect([text(app, "id:project-export-error"), app.spanStyle("text:Export needs the sidecar: disk full").color]).toEqual(["Export needs the sidecar: disk full", "#fb7185ff"]);
-  expect([app.count("id:project-mp4"), text(app, "id:harness-mp4"), text(app, "id:harness-save-status")]).toEqual([0, "idle|", "error"]);
+  expect([app.count("id:project-mp4"), text(app, "id:harness-mp4"), text(app, "id:harness-save-status")]).toEqual([1, failedStatus, "error"]);
 });
 
 test("a long export failure shows at least its first 160 characters", async () => {
@@ -636,7 +682,7 @@ test("one drag of an inspector slider is one undo step", async () => {
   await app.press("label:Motion tab");
   await app.press("label:Transition in slideUp");
   const before = Number(text(app, "id:harness-undo"));
-  await dragSlider(app, "id:inspector-in-duration", "In length", 0.5);
+  await dragSlider(app, "id:inspector-in-duration", "In duration", 0.5);
   expect(Number(text(app, "id:in-duration-value"))).toBeGreaterThanOrEqual(40);
   expect(Number(text(app, "id:harness-undo"))).toBe(before + 1);
   await app.press("label:Undo");

@@ -6,6 +6,7 @@ import {
   initialStudioState,
   reduceStudio,
   serializeStudioSidecarText,
+  sidecarTooLarge,
   type StudioAction,
   type StudioComp,
   type StudioLayer,
@@ -293,7 +294,15 @@ export async function saveStudioSidecar(store: StudioStore): Promise<void> {
   io.saveStatus.set("saving");
   io.saveError.set(null);
   try {
-    await io.write(path, serializeStudioSidecarText(untracked(store.state)));
+    const text = serializeStudioSidecarText(untracked(store.state));
+    // why: the browser Studio posts a sidecar body of at most 2 MiB, so a larger file could be read but never edited there again.
+    const tooLarge = sidecarTooLarge(text);
+    if (tooLarge !== null) {
+      io.saveError.set(tooLarge);
+      io.saveStatus.set("error");
+      return;
+    }
+    await io.write(path, text);
     store.dispatch({ type: "MARK_SAVED" });
     io.saveStatus.set("saved");
   } catch (error) {
@@ -363,13 +372,6 @@ export function exportStudioMp4(store: StudioStore, outputPath: string): Promise
       }
     })();
   });
-}
-
-export function resetMp4Status(store: StudioStore): void {
-  const io = internals.get(store);
-  if (io === undefined) return;
-  io.mp4Status.set("idle");
-  io.mp4Message.set(null);
 }
 
 export function outputSuggestions(store: StudioStore): string[] {

@@ -348,8 +348,8 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
       </ChipRow>
       <SwitchRow label="Lock" switchLabel={l().locked ? "Unlock layer" : "Lock layer"} checked={() => l().locked} onChange={(locked) => tap(store, () => setLocked(locked))} />
       <Section title="Timing">
-        <Field {...drag} id="start" label="Start f" min={0} max={total() - 1} step={1} value={() => l().from} onChange={(from) => patch({ from: Math.round(from) })}  disabled={locked()} />
-        <Field {...drag} id="duration" label="Duration f" min={1} max={total() - l().from} step={1} value={() => l().duration} onChange={(duration) => patch({ duration: Math.round(duration) })}  disabled={locked()} />
+        <Field {...drag} id="start" label="Start" min={0} max={total() - 1} step={1} value={() => l().from} onChange={(from) => patch({ from: Math.round(from) })}  disabled={locked()} />
+        <Field {...drag} id="duration" label="Duration" min={1} max={total() - l().from} step={1} value={() => l().duration} onChange={(duration) => patch({ duration: Math.round(duration) })}  disabled={locked()} />
       </Section>
       <If when={styled()}>
         {() => (
@@ -385,7 +385,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
                 </StudioButton>
               ))}
             </ChipRow>
-            <Field {...drag} id="font-size" label="Font size" min={6} max={Math.round(size().height / 3)} step={1} value={() => l().text?.fontSize ?? 12} onChange={(fontSize) => patch({ text: { fontSize: Math.round(fontSize) } })}  disabled={locked()} />
+            <Field {...drag} id="font-size" label="Size" min={6} max={Math.round(size().height / 3)} step={1} value={() => l().text?.fontSize ?? 12} onChange={(fontSize) => patch({ text: { fontSize: Math.round(fontSize) } })}  disabled={locked()} />
             <ChipRow>
               {WEIGHTS.map((weight) => (
                 <StudioButton disabled={() => locked()} label={`Weight ${weight}`} selected={() => l().text?.fontWeight === weight} onPress={() => tap(store, () => patch({ text: { fontWeight: weight } }))}>
@@ -425,7 +425,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
           </Section>
         )}
       </If>
-      <If when={boxed()}>
+      <If when={boxed() && l().kind !== "image"}>
         {() => (
           <Section title="Shape">
             <If when={l().kind === "shape"}>
@@ -457,7 +457,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             </If>
             <Field {...drag} id="stroke" label="Stroke width" min={0} max={MAX_STROKE_WIDTH} step={1} value={() => l().box?.strokeWidth ?? 0} onChange={(strokeWidth) => patch({ box: { strokeWidth: Math.round(strokeWidth) } })}  disabled={locked()} />
             <If when={rounded()}>
-              {() => <Field {...drag} id="radius" label="Corner radius" min={0} max={Math.round(Math.min(l().width, l().height) / 2)} step={1} value={() => l().box?.radius ?? 0} onChange={(radius) => patch({ box: { radius: Math.round(radius) } })}  disabled={locked()} />}
+              {() => <Field {...drag} id="radius" label="Radius" min={0} max={Math.round(Math.min(l().width, l().height) / 2)} step={1} value={() => l().box?.radius ?? 0} onChange={(radius) => patch({ box: { radius: Math.round(radius) } })}  disabled={locked()} />}
             </If>
           </Section>
         )}
@@ -490,27 +490,35 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
               onSubmit={submit}
             />
             <ChoiceRow name="Fit" options={FITS} captions={FIT_CAPTIONS} current={() => l().fit} disabled={locked} choose={(fit) => tap(store, () => patch({ fit }))} />
+            <Field {...drag} id="radius" label="Radius" min={0} max={Math.round(Math.min(l().width, l().height) / 2)} step={1} value={() => l().box?.radius ?? 0} onChange={(radius) => patch({ box: { radius: Math.round(radius) } })} disabled={locked()} />
+            <Row style={{ justifyContent: "space-between" }}>
+              <Text style={{ color: INK.text, fontSize: 12 }}>Stroke</Text>
+              <StudioButton label="Stroke none" selected={() => l().box?.stroke === null} disabled={locked} onPress={() => tap(store, () => patch({ box: { stroke: null } }))}>
+                None
+              </StudioButton>
+            </Row>
+            <ChipRow>
+              {SWATCHES.map((swatch) => (
+                <Swatch label={`Stroke ${swatch}`} color={swatch} selected={() => l().box?.stroke === swatch} disabled={locked} onPress={() => tap(store, () => patch({ box: { stroke: swatch } }))} />
+              ))}
+            </ChipRow>
+            <Text style={{ color: INK.muted, fontSize: 11, ...TABULAR }}>{(l().box?.stroke ?? "none").toUpperCase()}</Text>
+            <Field {...drag} id="stroke" label="Stroke width" min={0} max={MAX_STROKE_WIDTH} step={1} value={() => l().box?.strokeWidth ?? 0} onChange={(strokeWidth) => patch({ box: { strokeWidth: Math.round(strokeWidth) } })} disabled={locked()} />
           </Section>
         )}
       </If>
-      <Section title="Color">
-        <ChipRow>
-          {SWATCHES.map((swatch) => (
-            <View
-              accessibilityLabel={`Color ${swatch}`}
-              accessibilityState={{ disabled: locked() || undefined }}
-              role="button"
-              onPress={() => {
-                tap(store, () => {
-                  if (!locked()) applyColor(swatch);
-                });
-              }}
-              style={{ width: 20, height: 20, borderRadius: 10, backgroundColor: swatch, borderWidth: 2, borderColor: color() === swatch ? INK.text : INK.border, cursor: "pointer" }}
-            />
-          ))}
-        </ChipRow>
-        <Text style={{ color: INK.muted, fontSize: 11, ...TABULAR }}>{color().toUpperCase()}</Text>
-      </Section>
+      <If when={l().kind !== "image"}>
+        {() => (
+          <Section title="Color">
+            <ChipRow>
+              {SWATCHES.map((swatch) => (
+                <Swatch label={`Color ${swatch}`} color={swatch} selected={() => color() === swatch} disabled={locked} onPress={() => tap(store, () => applyColor(swatch))} />
+              ))}
+            </ChipRow>
+            <Text style={{ color: INK.muted, fontSize: 11, ...TABULAR }}>{color().toUpperCase()}</Text>
+          </Section>
+        )}
+      </If>
       <Section title="Shadow">
         <SwitchRow label="Enabled" switchLabel="Layer shadow" checked={() => l().shadow !== null} onChange={(on) => tap(store, () => toggleShadow(on))} disabled={locked()} />
         <If when={l().shadow !== null}>
@@ -678,7 +686,7 @@ function TransitionCard(props: { store: StudioStore; layer: () => StudioLayer; e
       <If when={current() !== null}>
         {() => (
           <>
-            <Field {...dragGesture(store)} id={`${edge}-duration`} label={`${title} length`} min={1} max={MAX_TRANSITION} step={1} value={() => current()?.duration ?? DEFAULT_TRANSITION} onChange={(duration) => change({ duration: Math.round(duration) })} disabled={locked()} />
+            <Field {...dragGesture(store)} id={`${edge}-duration`} label={`${title} duration`} min={1} max={MAX_TRANSITION} step={1} value={() => current()?.duration ?? DEFAULT_TRANSITION} onChange={(duration) => change({ duration: Math.round(duration) })} disabled={locked()} />
             <ChipRow>
               {EASINGS.map((easing) => (
                 <StudioButton label={`${title} easing ${easing}`} selected={() => current()?.easing === easing} disabled={locked} onPress={() => tap(store, () => change({ easing }))}>
@@ -796,7 +804,6 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
     if (store.saveStatus() === "saved" || store.loadStatus() === "loaded") return { text: "Saved", color: INK.emerald };
     return { text: "No sidecar yet", color: INK.faint };
   };
-  const unloadable = store.loadStatus() === "error";
   const copy = () => {
     const text = tsx();
     void copyStudioTsx(store).then((result) => props.copyStatus.set(result === "failed" ? "Clipboard refused" : `Copied ${text.length} chars`));
@@ -845,7 +852,7 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
           {() => <Text style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>{saveError()}</Text>}
         </If>
         <ChipRow>
-          <StudioButton testID="project-save" label="Save the sidecar" disabled={() => unloadable} onPress={() => void saveStudioSidecar(store)}>
+          <StudioButton testID="project-save" label="Save the sidecar" disabled={() => store.loadStatus() === "error"} onPress={() => void saveStudioSidecar(store)}>
             Save
           </StudioButton>
           <StudioButton testID="project-copy" label="Copy the overlay as TSX" onPress={copy}>
@@ -905,5 +912,19 @@ function SwitchRow(props: { label: string; switchLabel?: string; checked: () => 
       <Text style={{ color: INK.text, fontSize: 12, flexShrink: 1, numberOfLines: 1 }}>{props.label}</Text>
       <StudioSwitch label={props.switchLabel ?? props.label} checked={props.checked} onChange={props.onChange} disabled={props.disabled ?? false} />
     </Row>
+  );
+}
+
+function Swatch(props: { label: string; color: string; selected: () => boolean; disabled: () => boolean; onPress: () => void }) {
+  return (
+    <View
+      accessibilityLabel={props.label}
+      accessibilityState={{ selected: props.selected(), disabled: props.disabled() || undefined }}
+      role="button"
+      onPress={() => {
+        if (!props.disabled()) props.onPress();
+      }}
+      style={{ width: 20, height: 20, borderRadius: 10, backgroundColor: props.color, borderWidth: 2, borderColor: props.selected() ? INK.text : INK.border, cursor: "pointer" }}
+    />
   );
 }

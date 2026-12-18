@@ -152,7 +152,7 @@ function runShortcut(store: StudioStore, keystroke: string): void {
 }
 
 export function useStudioShortcuts(store: StudioStore): void {
-  for (const keystroke of Object.keys(SHORTCUTS)) {
+  for (const keystroke of boundShortcuts()) {
     if (keystroke !== "escape") keymap.bind(keystroke, () => runShortcut(store, keystroke), { when: "notEditing" });
   }
   effect(() => (shortcutsOpen() ? undefined : keymap.bind("escape", () => runShortcut(store, "escape"), { when: "notEditing" })));
