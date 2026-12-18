@@ -683,3 +683,69 @@ fn reactive_ssao_darkens_creases_across_frames_with_parity_and_determinism() {
         assert!(err.contains("Scene3D") && err.contains("ssao"), "expected Scene3D + ssao in {err}");
     }
 }
+
+#[test]
+fn reactive_points3d_animates_with_cpu_gpu_parity_and_determinism() {
+    let still_points = |props: Option<serde_json::Value>, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("points.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/points.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.props = props;
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (w, f0) = still_points(None, 0, Renderer::Cpu).expect("CPU frame 0");
+    let (_, f3) = still_points(None, 3, Renderer::Cpu).expect("CPU frame 3");
+    assert_ne!(f0, f3, "reactive Points3D positions and colors animate across frames");
+    let f0_left = pixel_at(w, &f0, 44, 60);
+    let f0_right = pixel_at(w, &f0, 116, 60);
+    assert!(f0_left[0] > 180 && f0_left[1] < 80, "frame 0 left particle is red: {f0_left:?}");
+    assert!(f0_right[1] > 180 && f0_right[0] < 80, "frame 0 right particle is green: {f0_right:?}");
+
+    let f3_left = pixel_at(w, &f3, 44, 60);
+    let f3_right = pixel_at(w, &f3, 116, 60);
+    assert!(f3_left[0] > 140 && f3_left[1] > 140 && f3_left[2] < 80, "frame 3 left particle is yellow: {f3_left:?}");
+    assert!(f3_right[2] > 140 && f3_right[0] < 80, "frame 3 right particle is blue: {f3_right:?}");
+
+    if cfg!(target_os = "macos") {
+        for frame in [0, 3] {
+            let (_, cpu) = still_points(None, frame, Renderer::Cpu).expect("CPU frame");
+            let (_, gpu) = still_points(None, frame, Renderer::Gpu).expect("GPU frame");
+            let db = psnr(&cpu, &gpu);
+            eprintln!("tsx Points3D frame {frame} GPU vs CPU: {db:.2} dB");
+            assert!(db >= 38.0, "TSX Points3D frame {frame} GPU matches CPU: {db:.2} dB");
+        }
+    }
+
+    let video_with_renderer = |renderer: Renderer, workers: usize| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let hashes = dir.path().join("hashes.txt");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/points.tsx");
+        let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+        job.composition = Some("points-cloud".to_owned());
+        job.concurrency = Some(workers);
+        job.renderer = renderer;
+        job.frame_hashes = Some(hashes.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        nsh_motion::render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(&hashes).expect("the hash file")
+    };
+    let cpu_one = video_with_renderer(Renderer::Cpu, 1);
+    assert_eq!(cpu_one.lines().count(), 4);
+    assert_eq!(cpu_one, video_with_renderer(Renderer::Cpu, 4), "points.tsx CPU 1T == 4T");
+    if cfg!(target_os = "macos") {
+        let gpu_one = video_with_renderer(Renderer::Gpu, 1);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(gpu_one, video_with_renderer(Renderer::Gpu, 4), "points.tsx GPU 1T == 4T");
+    }
+
+    for bad in ["colors-len", "sizes-len", "neg-size", "nan-pos"] {
+        let err = still_points(Some(json!({ "bad": bad })), 0, Renderer::Cpu)
+            .expect_err("invalid Points3D prop should fail")
+            .to_string();
+        assert!(err.contains("Points3D"), "expected Points3D in error for {bad}, got: {err}");
+    }
+}

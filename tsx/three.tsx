@@ -81,7 +81,7 @@ export type LightDesc3D = {
 };
 
 export type ObjectDesc3D = ShadowFlags3D & {
-  kind: "mesh" | "model" | "custom" | "lathe" | "ring" | "polygon" | "tube" | "extrude" | "line" | "text";
+  kind: "mesh" | "model" | "custom" | "lathe" | "ring" | "polygon" | "tube" | "extrude" | "line" | "points" | "text";
   component?: string;
   geometry?: Geometry;
   args?: number[];
@@ -97,6 +97,7 @@ export type ObjectDesc3D = ShadowFlags3D & {
   normals?: Vec3[];
   uvs?: Vec2[];
   colors?: ColorInput3D[];
+  sizes?: number[];
   segments?: number;
   phiStart?: number;
   phiLength?: number;
@@ -111,6 +112,10 @@ export type ObjectDesc3D = ShadowFlags3D & {
   bevelSegments?: number;
   width?: number;
   color?: ColorInput3D;
+  opacity?: number;
+  sizeAttenuation?: boolean;
+  blending?: Blending3D;
+  map?: TextureSource3D;
   text?: string;
   size?: number;
   lineHeight?: number;
@@ -306,6 +311,21 @@ export type Line3DProps = {
   points: Value<Vec3[]>;
   width?: number;
   color?: string;
+  position?: Vec3Input;
+  rotation?: Vec3Input;
+  scale?: Scale3D;
+};
+
+export type Points3DProps = {
+  positions: Value<Vec3[]>;
+  colors?: Value<ColorInput3D[]>;
+  sizes?: Value<number[]>;
+  size?: Value<number>;
+  color?: Value<ColorInput3D>;
+  opacity?: Value<number>;
+  sizeAttenuation?: boolean;
+  blending?: Blending3D;
+  map?: TextureSource3D;
   position?: Vec3Input;
   rotation?: Vec3Input;
   scale?: Scale3D;
@@ -695,7 +715,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     return out;
   });
   const objects = (desc.objects ?? []).map((obj) => {
-    const label = obj.component ?? "Mesh";
+    const label = obj.component ?? (obj.kind === "points" ? "Points3D" : "Mesh");
     const mat =
       obj.matrix !== undefined
         ? obj.matrix.map((v) => finite(label, "matrix", v))
@@ -733,6 +753,14 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (obj.normals !== undefined) out.normals = obj.normals;
     if (obj.uvs !== undefined) out.uvs = obj.uvs;
     if (obj.colors !== undefined) out.colors = colorListJson(label, "colors", obj.colors);
+    if (obj.sizes !== undefined) {
+      if (!Array.isArray(obj.sizes)) throw new Error(`${label}: sizes must be an array of numbers`);
+      out.sizes = obj.sizes.map((s) => {
+        const value = finite(label, "sizes", s);
+        if (value < 0) throw new Error(`${label}: sizes must be 0 or above, got ${value}`);
+        return value;
+      });
+    }
     if (obj.segments !== undefined) out.segments = integer(label, "segments", obj.segments);
     if (obj.phiStart !== undefined) out.phiStart = finite(label, "phiStart", obj.phiStart);
     if (obj.phiLength !== undefined) out.phiLength = positive(label, "phiLength", obj.phiLength);
@@ -747,6 +775,10 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (obj.bevelSegments !== undefined) out.bevelSegments = integer(label, "bevelSegments", obj.bevelSegments);
     if (obj.width !== undefined) out.width = positive(label, "width", obj.width);
     if (obj.color !== undefined) out.color = colorInputJson(label, obj.color);
+    if (obj.opacity !== undefined) out.opacity = finite(label, "opacity", obj.opacity);
+    if (obj.sizeAttenuation !== undefined) out.sizeAttenuation = Boolean(obj.sizeAttenuation);
+    if (obj.blending !== undefined) out.blending = obj.blending;
+    if (obj.map !== undefined) out.map = textureSourceJson(label, "map", obj.map);
     if (obj.text !== undefined) out.text = obj.text;
     if (obj.size !== undefined) out.size = positive(label, "size", obj.size);
     if (obj.lineHeight !== undefined) out.lineHeight = positive(label, "lineHeight", obj.lineHeight);
@@ -1320,6 +1352,68 @@ export function Line3D(props: Line3DProps): null {
         points: points.flatMap((point) => vec3(component, "point", point)),
         width: positive(component, "width", props.width ?? 0.05),
         color: colorJson(component, props.color ?? "#ffffff"),
+        matrix: multiply(world, localMatrix(component, props)),
+      }),
+    );
+  });
+  cleanup(remove);
+  return null;
+}
+
+export function Points3D(props: Points3DProps): null {
+  const component = "Points3D";
+  const parent = requireParent(component, Scene3DContext());
+  const remove = parent.add((world, _lights, objects) => {
+    const rawPositions = read(props.positions);
+    if (!Array.isArray(rawPositions)) throw new Error(`${component}: positions must be an array`);
+    const positions = rawPositions.flatMap((point) => vec3(component, "positions", point));
+    const count = rawPositions.length;
+    const rawColors = props.colors === undefined ? undefined : read(props.colors);
+    const colors = rawColors === undefined || rawColors === null ? null : colorListJson(component, "colors", rawColors);
+    if (colors !== null && colors.length > 0 && colors.length !== count) {
+      throw new Error(`${component}: colors length ${colors.length} must match positions length ${count}`);
+    }
+    const rawSizes = props.sizes === undefined ? undefined : read(props.sizes);
+    let sizes: number[] | null = null;
+    if (rawSizes !== undefined && rawSizes !== null) {
+      if (!Array.isArray(rawSizes)) throw new Error(`${component}: sizes must be an array of numbers`);
+      sizes = rawSizes.map((s) => {
+        const value = finite(component, "sizes", s);
+        if (value < 0) throw new Error(`${component}: sizes must be 0 or above, got ${value}`);
+        return value;
+      });
+      if (sizes.length > 0 && sizes.length !== count) {
+        throw new Error(`${component}: sizes length ${sizes.length} must match positions length ${count}`);
+      }
+    }
+    const size = props.size === undefined ? 0.1 : positive(component, "size", read(props.size));
+    const color = props.color === undefined ? [1, 1, 1, 1] : colorInputJson(component, read(props.color));
+    const opacity = props.opacity === undefined ? 1 : finite(component, "opacity", read(props.opacity));
+    if (opacity < 0 || opacity > 1) {
+      throw new Error(`${component}: opacity must be from 0 to 1, got ${opacity}`);
+    }
+    const sizeAttenuation = props.sizeAttenuation ?? true;
+    if (typeof sizeAttenuation !== "boolean") {
+      throw new Error(`${component}: sizeAttenuation must be true or false, got ${String(sizeAttenuation)}`);
+    }
+    const blending = props.blending ?? "normal";
+    if (blending !== "normal" && blending !== "additive") {
+      throw new Error(`${component}: blending must be normal or additive, not ${String(blending)}`);
+    }
+    const map = textureSourceJson(component, "map", props.map);
+    objects.push(
+      JSON.stringify({
+        kind: "points",
+        component,
+        positions,
+        colors,
+        sizes,
+        size,
+        color,
+        opacity,
+        sizeAttenuation,
+        blending,
+        map,
         matrix: multiply(world, localMatrix(component, props)),
       }),
     );

@@ -404,6 +404,7 @@ pub struct Material {
     pub cast_shadow: bool,
     pub receive_shadow: bool,
     pub clip_plane: Option<Vec4>,
+    pub(crate) point_disc: bool,
 }
 
 impl Default for Material {
@@ -431,13 +432,14 @@ impl Default for Material {
             cast_shadow: true,
             receive_shadow: true,
             clip_plane: None,
+            point_disc: false,
         }
     }
 }
 
 impl Material {
     pub fn is_transparent(&self) -> bool {
-        if self.shadow_catcher.is_some() || self.blending == Blending::Additive {
+        if self.shadow_catcher.is_some() || self.blending == Blending::Additive || self.point_disc {
             return true;
         }
         match self.alpha_mode {
@@ -480,6 +482,51 @@ pub fn check_transform(matrix: &Mat4) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn check_points(
+    positions: &[Vec3],
+    colors: &[Vec4],
+    sizes: &[f32],
+    size: f32,
+    color: Vec4,
+    texture: Option<&Texture>,
+    matrix: &Mat4,
+) -> Result<()> {
+    check_transform(matrix).map_err(|error| Error::new(format!("Points3D: {}", error.message())))?;
+    if !(size.is_finite() && size > 0.0) {
+        return Err(Error::new(format!("Points3D: size must be a finite number above 0, not {size}")));
+    }
+    if !color.is_finite() {
+        return Err(Error::new("Points3D: color must be finite numbers"));
+    }
+    if positions.iter().any(|point| !point.is_finite()) {
+        return Err(Error::new("Points3D: positions must be finite numbers"));
+    }
+    if !colors.is_empty() && colors.len() != positions.len() {
+        return Err(Error::new(format!(
+            "Points3D: colors length {} must match positions length {}",
+            colors.len(),
+            positions.len()
+        )));
+    }
+    if colors.iter().any(|c| !c.is_finite()) {
+        return Err(Error::new("Points3D: colors must be finite numbers"));
+    }
+    if !sizes.is_empty() && sizes.len() != positions.len() {
+        return Err(Error::new(format!(
+            "Points3D: sizes length {} must match positions length {}",
+            sizes.len(),
+            positions.len()
+        )));
+    }
+    if sizes.iter().any(|s| !(s.is_finite() && *s >= 0.0)) {
+        return Err(Error::new("Points3D: sizes must be finite numbers 0 or above"));
+    }
+    if let Some(tex) = texture {
+        tex.check("Points3D map")?;
+    }
+    Ok(())
+}
+
 pub fn check_clip_plane(plane: Vec4) -> Result<Vec4> {
     if !plane.is_finite() {
         return Err(Error::new("material clipPlane must be finite numbers"));
@@ -517,9 +564,34 @@ impl Default for Instance {
 
 #[derive(Clone, Debug)]
 pub enum Object {
-    Mesh { mesh: Arc<Mesh>, matrix: Mat4, material: Material },
-    InstancedMesh { mesh: Arc<Mesh>, matrix: Mat4, material: Material, instances: Vec<Instance> },
-    Line { points: Vec<Vec3>, width: f32, color: Vec4, matrix: Mat4 },
+    Mesh {
+        mesh: Arc<Mesh>,
+        matrix: Mat4,
+        material: Material,
+    },
+    InstancedMesh {
+        mesh: Arc<Mesh>,
+        matrix: Mat4,
+        material: Material,
+        instances: Vec<Instance>,
+    },
+    Line {
+        points: Vec<Vec3>,
+        width: f32,
+        color: Vec4,
+        matrix: Mat4,
+    },
+    Points {
+        positions: Vec<Vec3>,
+        colors: Vec<Vec4>,
+        sizes: Vec<f32>,
+        size: f32,
+        color: Vec4,
+        size_attenuation: bool,
+        blending: Blending,
+        texture: Option<Arc<Texture>>,
+        matrix: Mat4,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

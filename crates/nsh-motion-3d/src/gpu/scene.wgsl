@@ -1021,6 +1021,11 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
     }
     var albedo = draw.color.xyz * input.color.xyz;
     var alpha = draw.color.w * input.color.w;
+    if (draw.flags.w & 2048u) != 0u {
+        let d = length(safe_uv - vec2f(0.5));
+        let t = clamp((0.5 - d) / (0.5 - 0.32), 0.0, 1.0);
+        alpha *= t * t * (3.0 - 2.0 * t);
+    }
     if (draw.flags.w & 1u) != 0u {
         let uv = transform_uv(safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
         let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);

@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `nsh-motion-3d` & `nsh-motion`: `<Points3D>` (`Object::Points`, JSON `"kind": "points"`, `Points3DProps` / `ObjectDesc3D`) renders camera-facing unlit billboard particle clouds across CPU and GPU with soft circular radial falloff or `map` sprite textures, per-point `colors` and `sizes`, `sizeAttenuation` (world-unit perspective vs viewport pixels), `normal` and `additive` blending, depth testing against opaque geometry without depth writes, and deterministic back-to-front camera-depth sorting with stable point-index tie-breaking.
 - `nsh-motion-3d` & `nsh-motion`: `Scene` adds deterministic screen-space ambient occlusion (`Ssao { radius, intensity, bias }`, `Scene3DProps.ssao?: Ssao3D | boolean | null`, reactive in TSX) using edge-aware depth normal reconstruction, a 16-tap rotated hemisphere kernel with range weighting, and a 3x3 depth-aware bilateral blur on both CPU and GPU (`gpu/ssao.wgsl`), supporting perspective and orthographic cameras while keeping `None`/`intensity: 0` bit-identical.
 
 - `nsh-motion-3d` & `nsh-motion`: `Texture` (`offset`, `rotation` in radians, `with_offset`, `with_rotation`), `TextureSource3D` (`{ src | svg | scene, repeat?, offset?, rotation? }`), `svgTexture`, and `sceneTexture` support UV `offset` and `rotation` across all five PBR map slots (`map`, `emissiveMap`, `normalMap`, `roughnessMap`/`metalRoughMap`, `aoMap`) on both the CPU rasterizer and GPU renderer (`rot(uv * repeat) + offset` around `(0, 0)`, identity bit-identical when omitted, finite validation in TSX/JSON/Rust).

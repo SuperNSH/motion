@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::{
-    AlphaMode, Assets, Environment, FontBook, Image, Light, LightKind, Material, ModelPart, Object, Result, Scene,
-    Text3DOptions, TextAlign, Texture, TextureFilter, TextureWrap, ToneMapping, load_gltf, parse_scene, primitive,
-    render, text_mesh,
+    AlphaMode, Assets, Blending, Environment, FontBook, Image, Light, LightKind, Material, ModelPart, Object, Result,
+    Scene, Text3DOptions, TextAlign, Texture, TextureFilter, TextureWrap, ToneMapping, load_gltf, parse_scene,
+    primitive, render, text_mesh,
 };
 
 fn pixel(image: &Image, x: u32, y: u32) -> [u8; 4] {
@@ -389,4 +389,211 @@ fn invalid_clip_plane_fails_naming_clip_plane() {
     }]);
     let err = render(&scene, 16, 16, 1).expect_err("NaN clip_plane should fail");
     assert!(err.message().contains("clipPlane"), "expected clipPlane in error: {}", err.message());
+}
+
+#[test]
+fn points_render_soft_circular_billboards_with_perspective_attenuation_and_uniform_mode() -> Result<()> {
+    let mut scene = lit_scene(vec![Object::Points {
+        positions: vec![Vec3::new(-0.8, 0.0, 2.0), Vec3::new(0.8, 0.0, -2.0)],
+        colors: Vec::new(),
+        sizes: Vec::new(),
+        size: 0.6,
+        color: Vec4::new(1.0, 0.4, 0.1, 1.0),
+        size_attenuation: true,
+        blending: Blending::Normal,
+        texture: None,
+        matrix: Mat4::IDENTITY,
+    }]);
+    scene.antialias = 2;
+    let img = render(&scene, 160, 120, 1)?;
+    let left_lit = (0..80).filter(|&x| pixel(&img, x, 60)[3] > 200).count();
+    let right_lit = (80..160).filter(|&x| pixel(&img, x, 60)[3] > 200).count();
+    assert!(
+        left_lit > right_lit * 2 && right_lit >= 4,
+        "closer point at z=2 ({left_lit} px) should be >2x wider than identical point at z=-2 ({right_lit} px)"
+    );
+    let soft_row = (0..120).filter(|&y| pixel(&img, 48, y)[3] > 0 && pixel(&img, 48, y)[3] < 250).count();
+    assert!(soft_row > 0, "soft circular falloff produces intermediate alpha along edge");
+
+    let mut no_atten = lit_scene(vec![Object::Points {
+        positions: vec![Vec3::new(-0.8, 0.0, 2.0), Vec3::new(0.8, 0.0, -2.0)],
+        colors: Vec::new(),
+        sizes: Vec::new(),
+        size: 20.0,
+        color: Vec4::ONE,
+        size_attenuation: false,
+        blending: Blending::Normal,
+        texture: None,
+        matrix: Mat4::IDENTITY,
+    }]);
+    no_atten.antialias = 1;
+    let fixed_img = render(&no_atten, 160, 120, 1)?;
+    let fixed_left = (0..80).filter(|&x| pixel(&fixed_img, x, 60)[3] > 200).count();
+    let fixed_right = (80..160).filter(|&x| pixel(&fixed_img, x, 60)[3] > 200).count();
+    assert!(
+        (fixed_left as isize - fixed_right as isize).abs() <= 1 && fixed_left >= 10,
+        "size_attenuation=false renders uniform screen size ({fixed_left} vs {fixed_right})"
+    );
+    Ok(())
+}
+
+#[test]
+fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_textures() -> Result<()> {
+    let normal_scene = lit_scene(vec![Object::Points {
+        positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+        colors: vec![Vec4::new(0.0, 0.0, 1.0, 1.0), Vec4::new(0.4, 0.1, 0.0, 0.5)],
+        sizes: vec![0.4, 0.9],
+        size: 0.2,
+        color: Vec4::ONE,
+        size_attenuation: true,
+        blending: Blending::Normal,
+        texture: None,
+        matrix: Mat4::IDENTITY,
+    }]);
+    let normal_img = render(&normal_scene, 64, 64, 1)?;
+    let center = pixel(&normal_img, 32, 32);
+    assert!(center[0] > 80 && center[2] > 80, "front semi-transparent red blends over back blue: {center:?}");
+
+    let additive_scene = lit_scene(vec![Object::Points {
+        positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+        colors: vec![Vec4::new(0.5, 0.1, 0.0, 1.0), Vec4::new(0.5, 0.1, 0.0, 1.0)],
+        sizes: vec![0.8, 0.8],
+        size: 0.2,
+        color: Vec4::ONE,
+        size_attenuation: true,
+        blending: Blending::Additive,
+        texture: None,
+        matrix: Mat4::IDENTITY,
+    }]);
+    let add_img = render(&additive_scene, 64, 64, 1)?;
+    let single_scene = lit_scene(vec![Object::Points {
+        positions: vec![Vec3::new(0.0, 0.0, 0.0)],
+        colors: vec![Vec4::new(0.5, 0.1, 0.0, 1.0)],
+        sizes: vec![0.8],
+        size: 0.2,
+        color: Vec4::ONE,
+        size_attenuation: true,
+        blending: Blending::Additive,
+        texture: None,
+        matrix: Mat4::IDENTITY,
+    }]);
+    let single_img = render(&single_scene, 64, 64, 1)?;
+    assert!(
+        pixel(&add_img, 32, 32)[0] > pixel(&single_img, 32, 32)[0] + 40,
+        "additive blending sums overlapping points brighter: {:?} vs {:?}",
+        pixel(&add_img, 32, 32),
+        pixel(&single_img, 32, 32)
+    );
+
+    let occluded_scene = lit_scene(vec![
+        cube_at(0.0, 1.5, Vec4::new(0.0, 0.0, 1.0, 1.0))?,
+        Object::Points {
+            positions: vec![Vec3::new(-0.35, 0.0, -1.5), Vec3::new(0.35, 0.0, 1.5)],
+            colors: vec![Vec4::new(1.0, 0.0, 0.0, 1.0), Vec4::new(0.0, 1.0, 0.0, 1.0)],
+            sizes: Vec::new(),
+            size: 0.5,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+    ]);
+    let occ_img = render(&occluded_scene, 80, 80, 1)?;
+    let left_occ = pixel(&occ_img, 34, 40);
+    let right_front = pixel(&occ_img, 48, 40);
+    assert!(left_occ[2] > 200 && left_occ[0] < 20, "point behind cube is occluded: {left_occ:?}");
+    assert!(right_front[1] > 200 && right_front[2] < 20, "point in front draws over cube: {right_front:?}");
+
+    let tex = Arc::new(Texture::from_srgb_rgba8(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255])?.with_sampler(
+        TextureWrap::ClampToEdge,
+        TextureWrap::ClampToEdge,
+        TextureFilter::Nearest,
+    ));
+    let tex_scene = lit_scene(vec![Object::Points {
+        positions: vec![Vec3::ZERO],
+        colors: Vec::new(),
+        sizes: Vec::new(),
+        size: 1.5,
+        color: Vec4::ONE,
+        size_attenuation: true,
+        blending: Blending::Normal,
+        texture: Some(tex),
+        matrix: Mat4::IDENTITY,
+    }]);
+    let tex_img = render(&tex_scene, 64, 64, 1)?;
+    assert!(pixel(&tex_img, 24, 32)[0] > 200 && pixel(&tex_img, 24, 32)[1] < 20);
+    assert!(pixel(&tex_img, 40, 32)[1] > 200 && pixel(&tex_img, 40, 32)[0] < 20);
+    Ok(())
+}
+
+#[test]
+fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<()> {
+    let invalid = [
+        Object::Points {
+            positions: vec![Vec3::ZERO, Vec3::X],
+            colors: vec![Vec4::ONE],
+            sizes: Vec::new(),
+            size: 0.1,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Points {
+            positions: vec![Vec3::ZERO, Vec3::X],
+            colors: Vec::new(),
+            sizes: vec![0.1],
+            size: 0.1,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Points {
+            positions: vec![Vec3::ZERO],
+            colors: Vec::new(),
+            sizes: Vec::new(),
+            size: -0.1,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Points {
+            positions: vec![Vec3::new(f32::NAN, 0.0, 0.0)],
+            colors: Vec::new(),
+            sizes: Vec::new(),
+            size: 0.1,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+    ];
+    for obj in invalid {
+        let err = render(&lit_scene(vec![obj]), 32, 32, 1).expect_err("invalid points should fail");
+        assert!(err.message().contains("Points3D"), "error must name Points3D: {}", err.message());
+    }
+
+    let mut det_scene = lit_scene(vec![Object::Points {
+        positions: (0..24)
+            .map(|i| Vec3::new((i % 6) as f32 * 0.3 - 0.75, (i / 6) as f32 * 0.3 - 0.45, (i % 5) as f32 * 0.2))
+            .collect(),
+        colors: (0..24).map(|i| Vec4::new((i as f32) / 24.0, 0.4, 1.0 - (i as f32) / 24.0, 0.75)).collect(),
+        sizes: (0..24).map(|i| 0.25 + (i % 3) as f32 * 0.1).collect(),
+        size: 0.3,
+        color: Vec4::ONE,
+        size_attenuation: true,
+        blending: Blending::Normal,
+        texture: None,
+        matrix: Mat4::from_rotation_y(0.35),
+    }]);
+    det_scene.antialias = 2;
+    assert_eq!(render(&det_scene, 96, 72, 1)?.rgba, render(&det_scene, 96, 72, 4)?.rgba);
+    Ok(())
 }

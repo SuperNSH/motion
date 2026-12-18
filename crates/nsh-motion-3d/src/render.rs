@@ -10,8 +10,8 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
-    Bloom, Camera, Light, LightKind, Material, Object, Scene, Ssao, ToneMapping, check_clip_plane, check_transform,
-    linear_to_srgb,
+    AlphaMode, Blending, Bloom, Camera, Light, LightKind, Material, Object, Scene, Ssao, Texture, ToneMapping,
+    check_clip_plane, check_points, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{DEFAULT_SIZE as DEFAULT_SHADOW_SIZE, ShadowMap};
@@ -48,7 +48,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     let mut materials = Vec::new();
     let mut triangles = Vec::new();
     for object in &scene.objects {
-        ingest(object, camera.position, &mut materials, &mut triangles)?;
+        ingest(object, &camera, height as f32, &mut materials, &mut triangles)?;
     }
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
@@ -204,12 +204,19 @@ fn ingest_mesh(
             let normal = face_normal(vertices[0].world, vertices[1].world, vertices[2].world);
             vertices.iter_mut().for_each(|vertex| vertex.normal = normal);
         }
-        triangles.push(WTri { vertices, material: material_index, casts_shadow });
+        triangles.push(WTri { vertices, material: material_index, casts_shadow, sort_key: None });
     }
     Ok(())
 }
 
-fn ingest(object: &Object, eye: Vec3, materials: &mut Vec<Material>, triangles: &mut Vec<WTri>) -> Result<()> {
+fn ingest(
+    object: &Object,
+    camera: &Camera,
+    viewport_height: f32,
+    materials: &mut Vec<Material>,
+    triangles: &mut Vec<WTri>,
+) -> Result<()> {
+    let eye = camera.position;
     match object {
         Object::Mesh { mesh, matrix, material } => {
             material.check()?;
@@ -265,16 +272,105 @@ fn ingest(object: &Object, eye: Vec3, materials: &mut Vec<Material>, triangles: 
                     vertices: [corners[0], corners[1], corners[2]],
                     material: material_index,
                     casts_shadow: false,
+                    sort_key: None,
                 });
                 triangles.push(WTri {
                     vertices: [corners[0], corners[2], corners[3]],
                     material: material_index,
                     casts_shadow: false,
+                    sort_key: None,
                 });
             }
         }
+        Object::Points { positions, colors, sizes, size, color, size_attenuation, blending, texture, matrix } => {
+            check_points(positions, colors, sizes, *size, *color, texture.as_deref(), matrix)?;
+            if positions.is_empty() {
+                return Ok(());
+            }
+            let material_index = materials.len() as u32;
+            materials.push(points_material(*color, *blending, texture));
+            point_quads(
+                camera,
+                viewport_height,
+                positions,
+                colors,
+                sizes,
+                *size,
+                *size_attenuation,
+                matrix,
+                |vertices, sort_key| {
+                    triangles.push(WTri {
+                        vertices,
+                        material: material_index,
+                        casts_shadow: false,
+                        sort_key: Some(sort_key),
+                    });
+                },
+            );
+        }
     }
     Ok(())
+}
+
+pub(crate) fn points_material(color: Vec4, blending: Blending, texture: &Option<Arc<Texture>>) -> Material {
+    Material {
+        color,
+        roughness: 1.0,
+        double_sided: true,
+        unlit: true,
+        blending,
+        alpha_mode: AlphaMode::Blend,
+        texture: texture.clone(),
+        point_disc: texture.is_none(),
+        ..Material::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_quads(
+    camera: &Camera,
+    viewport_height: f32,
+    positions: &[Vec3],
+    colors: &[Vec4],
+    sizes: &[f32],
+    size: f32,
+    size_attenuation: bool,
+    matrix: &Mat4,
+    mut push_tri: impl FnMut([WVertex; 3], f32),
+) {
+    let (forward, right, up) = camera_basis(camera);
+    let half_tan = (camera.fov_y_degrees.to_radians() * 0.5).tan();
+    let ortho_scale = camera.ortho_height.map(|h| h / viewport_height);
+    let normal = -forward;
+    for (index, &local_pos) in positions.iter().enumerate() {
+        let point_size = sizes.get(index).copied().unwrap_or(size);
+        if point_size <= 0.0 {
+            continue;
+        }
+        let world_center = matrix.transform_point3(local_pos);
+        let cam_depth = (world_center - camera.position).dot(forward);
+        let half = if size_attenuation {
+            point_size * 0.5
+        } else if let Some(scale) = ortho_scale {
+            0.5 * point_size * scale
+        } else {
+            if cam_depth <= 0.0 {
+                continue;
+            }
+            point_size * cam_depth * half_tan / viewport_height
+        };
+        let rx = right * half;
+        let uy = up * half;
+        let vertex_color = colors.get(index).copied().unwrap_or(Vec4::ONE);
+        let make = |offset: Vec3, uv: Vec2| WVertex { world: world_center + offset, normal, uv, color: vertex_color };
+        let bl = make(-rx - uy, Vec2::new(0.0, 1.0));
+        let br = make(rx - uy, Vec2::new(1.0, 1.0));
+        let tr = make(rx + uy, Vec2::new(1.0, 0.0));
+        let tl = make(-rx + uy, Vec2::new(0.0, 0.0));
+        let sort_key = cam_depth.abs() * cam_depth;
+        push_tri([bl, br, tr], sort_key);
+        push_tri([bl, tr, tl], sort_key);
+    }
 }
 
 const MITRE_MIN_COS: f32 = 0.2;
