@@ -275,20 +275,6 @@ fn video_hashes_with_renderer(fixture: &str, composition: &str, workers: usize, 
     std::fs::read_to_string(&hashes).expect("the hash file")
 }
 
-fn video_hashes_with_renderer(fixture: &str, composition: &str, workers: usize, renderer: Renderer) -> String {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let hashes = dir.path().join("hashes.txt");
-    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(fixture);
-    let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
-    job.composition = Some(composition.to_owned());
-    job.concurrency = Some(workers);
-    job.renderer = renderer;
-    job.frame_hashes = Some(hashes.clone());
-    job.hardware = nsh_media::Hardware::Software;
-    nsh_motion::render(&job, |_| {}).expect("renders");
-    std::fs::read_to_string(&hashes).expect("the hash file")
-}
-
 #[test]
 fn nested_four_level_svg_and_sub_scene_matches_cpu_and_gpu_and_stays_deterministic() {
     let (_w, cpu) = still_with_renderer("nested.tsx", Renderer::Cpu).expect("CPU renders nested");
