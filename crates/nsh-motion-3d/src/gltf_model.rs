@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use glam::{Mat4, Vec2, Vec3, Vec4};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::error::{Error, Result};
 use crate::json::ModelPart;
@@ -20,23 +20,427 @@ pub fn load_from_path(path: &Path) -> Result<Vec<ModelPart>> {
 }
 
 pub fn load_with_base(bytes: &[u8], base: Option<&Path>) -> Result<Vec<ModelPart>> {
-    let gltf = gltf::Gltf::from_slice(bytes)
-        .map_err(|error| Error::new(format!("a model is not a readable glTF file: {error}")))?;
-    let buffers = gltf::import_buffers(&gltf.document, base, gltf.blob)
-        .map_err(|error| Error::new(format!("a model buffer could not be read: {error}")))?;
-    let roots: Vec<gltf::Node> = match gltf.document.default_scene().or_else(|| gltf.document.scenes().next()) {
-        Some(scene) => scene.nodes().collect(),
-        None => gltf.document.nodes().collect(),
-    };
+    let (gltf, buffers) = open(bytes, base)?;
     let mut cache = TextureCache { buffers: &buffers, base, decoded: HashMap::new(), sampled: HashMap::new() };
     let mut parts = Vec::new();
-    for node in roots {
+    for node in scene_roots(&gltf.document) {
         visit(&node, Mat4::IDENTITY, &buffers, &mut cache, &mut parts)?;
     }
     if parts.is_empty() {
         return Err(Error::new("a model has no triangle meshes"));
     }
     Ok(parts)
+}
+
+/// Parses a glTF model with its node hierarchy, skins and clips; `load` is the path for still models.
+pub fn load_asset(bytes: &[u8]) -> Result<ModelAsset> {
+    let (gltf, buffers) = open(bytes, None)?;
+    let mut cache = TextureCache { buffers: &buffers, base: None, decoded: HashMap::new(), sampled: HashMap::new() };
+    let nodes: Vec<gltf::Node> = gltf.document.nodes().collect();
+    let mut parent: Vec<Option<usize>> = vec![None; nodes.len()];
+    for node in &nodes {
+        for child in node.children() {
+            // why: glTF lets a node be listed under several parents; the last one owns it, as in three.js
+            parent[child.index()] = Some(node.index());
+        }
+    }
+    let order = hierarchy_order(&parent)?;
+    let nodes: Vec<AssetNode> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| AssetNode { parent: parent[index], rest: rest_trs(node) })
+        .collect();
+    let mut parts = Vec::new();
+    for node in scene_roots(&gltf.document) {
+        collect_parts(&node, &buffers, &mut cache, &mut parts)?;
+    }
+    if parts.is_empty() {
+        return Err(Error::new("a model has no triangle meshes"));
+    }
+    let skins: Vec<Skeleton> = gltf.document.skins().map(|skin| skeleton(skin, &buffers)).collect::<Result<_>>()?;
+    for part in &parts {
+        if let Some(skin) = &part.skin {
+            let count = skins[skin.skeleton].joints.len();
+            if let Some(joint) = skin.joints.iter().flatten().find(|&&joint| joint as usize >= count) {
+                return Err(Error::new(format!("a model skin has {count} joints, but a vertex names joint {joint}")));
+            }
+        }
+    }
+    let clips = gltf.document.animations().map(|animation| parse_clip(animation, &buffers)).collect::<Result<_>>()?;
+    Ok(ModelAsset { nodes, order, parts, skins, clips })
+}
+
+fn open(bytes: &[u8], base: Option<&Path>) -> Result<(gltf::Gltf, Vec<gltf::buffer::Data>)> {
+    let mut gltf = gltf::Gltf::from_slice(bytes)
+        .map_err(|error| Error::new(format!("a model is not a readable glTF file: {error}")))?;
+    let buffers = gltf::import_buffers(&gltf.document, base, gltf.blob.take())
+        .map_err(|error| Error::new(format!("a model buffer could not be read: {error}")))?;
+    Ok((gltf, buffers))
+}
+
+fn scene_roots(document: &gltf::Document) -> Vec<gltf::Node<'_>> {
+    match document.default_scene().or_else(|| document.scenes().next()) {
+        Some(scene) => scene.nodes().collect(),
+        None => document.nodes().collect(),
+    }
+}
+
+/// A parsed glTF model that can be posed at any time of any of its clips.
+pub struct ModelAsset {
+    nodes: Vec<AssetNode>,
+    order: Vec<usize>,
+    parts: Vec<AssetPart>,
+    skins: Vec<Skeleton>,
+    clips: Vec<AnimationClip>,
+}
+
+/// Names a clip of a [`ModelAsset`] by its glTF `name` or by its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipSelector<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+
+struct AnimationClip {
+    name: Option<String>,
+    duration: f32,
+    channels: Vec<Channel>,
+}
+
+struct AssetNode {
+    parent: Option<usize>,
+    rest: Trs,
+}
+
+#[derive(Clone, Copy)]
+struct Trs {
+    translation: Vec3,
+    rotation: Quat,
+    scale: Vec3,
+}
+
+impl Trs {
+    fn matrix(self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+    }
+}
+
+struct AssetPart {
+    mesh: Arc<Mesh>,
+    material: Material,
+    node: usize,
+    skin: Option<SkinWeights>,
+}
+
+struct SkinWeights {
+    skeleton: usize,
+    joints: Vec<[u16; 4]>,
+    weights: Vec<Vec4>,
+}
+
+struct Skeleton {
+    joints: Vec<usize>,
+    inverse_bind: Vec<Mat4>,
+}
+
+enum Property {
+    Translation,
+    Rotation,
+    Scale,
+}
+
+struct Channel {
+    node: usize,
+    times: Vec<f32>,
+    keys: Keys,
+}
+
+enum Keys {
+    Translation {
+        step: bool,
+        values: Vec<Vec3>,
+    },
+    Rotation {
+        step: bool,
+        values: Vec<Quat>,
+    },
+    Scale {
+        step: bool,
+        values: Vec<Vec3>,
+    },
+    /// Per key: the in-tangent, the value and the out-tangent.
+    Spline {
+        property: Property,
+        values: Vec<Vec3>,
+    },
+}
+
+impl ModelAsset {
+    /// The parts at `time_seconds` of `clip` (`None` is the rest pose). A looping clip wraps its time into
+    /// `[0, duration)`; a clamped one holds its first and last keyframes.
+    pub fn evaluate(
+        &self,
+        selector: Option<ClipSelector<'_>>,
+        time_seconds: f32,
+        looping: bool,
+    ) -> Result<Vec<ModelPart>> {
+        if !time_seconds.is_finite() {
+            return Err(Error::new(format!("a model animation time must be finite, not {time_seconds}")));
+        }
+        let mut pose: Vec<Trs> = self.nodes.iter().map(|node| node.rest).collect();
+        if let Some(selector) = selector {
+            let clip = self.clip(selector)?;
+            let time = if looping && clip.duration > 0.0 {
+                time_seconds.rem_euclid(clip.duration)
+            } else {
+                time_seconds.clamp(0.0, clip.duration)
+            };
+            for channel in &clip.channels {
+                channel.sample(time, &mut pose[channel.node]);
+            }
+        }
+        let mut world = vec![Mat4::ZERO; self.nodes.len()];
+        for &node in &self.order {
+            world[node] = self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent]) * pose[node].matrix();
+        }
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for part in &self.parts {
+            let matrix = world[part.node];
+            let mesh = match &part.skin {
+                None => part.mesh.clone(),
+                // why: glTF ignores a skinned mesh node's transform, so the joints are brought back into its space
+                // here and the renderer applies that transform again on top
+                Some(skin) => Arc::new(skin_mesh(&part.mesh, skin, &self.skins[skin.skeleton], &world, matrix)),
+            };
+            parts.push(ModelPart { mesh, material: part.material.clone(), matrix });
+        }
+        Ok(parts)
+    }
+
+    fn clip(&self, selector: ClipSelector<'_>) -> Result<&AnimationClip> {
+        match selector {
+            ClipSelector::Name(name) => {
+                self.clips.iter().find(|clip| clip.name.as_deref() == Some(name)).ok_or_else(|| {
+                    let mut message = format!("a model has no animation named \"{name}\"");
+                    if !self.clips.is_empty() {
+                        let names: Vec<String> = self
+                            .clips
+                            .iter()
+                            .enumerate()
+                            .map(|(index, clip)| clip.name.clone().unwrap_or_else(|| format!("#{index}")))
+                            .collect();
+                        message.push_str(&format!("; its animations are {}", names.join(", ")));
+                    }
+                    Error::new(message)
+                })
+            }
+            ClipSelector::Index(index) => self.clips.get(index).ok_or_else(|| {
+                Error::new(format!("a model has {} animations, not one at index {index}", self.clips.len()))
+            }),
+        }
+    }
+}
+
+impl Channel {
+    fn sample(&self, time: f32, trs: &mut Trs) {
+        let next = self.times.partition_point(|&key| key <= time);
+        let (left, right, t) = match next {
+            0 => (0, 0, 0.0),
+            index if index >= self.times.len() => (self.times.len() - 1, self.times.len() - 1, 0.0),
+            index => {
+                let (left, right) = (index - 1, index);
+                (left, right, (time - self.times[left]) / (self.times[right] - self.times[left]))
+            }
+        };
+        match &self.keys {
+            Keys::Translation { step, values } => {
+                trs.translation = blend(*step, values[left], values[right], t);
+            }
+            Keys::Rotation { step, values } => {
+                trs.rotation = if *step { values[left] } else { values[left].slerp(values[right], t) };
+            }
+            Keys::Scale { step, values } => {
+                trs.scale = blend(*step, values[left], values[right], t);
+            }
+            Keys::Spline { property, values } => {
+                let value = hermite(values, left, right, t, self.times[right] - self.times[left]);
+                match property {
+                    Property::Translation => trs.translation = value,
+                    Property::Rotation => {
+                        // why: cubic spline rotations store x, y and z only; w is the positive remainder
+                        trs.rotation =
+                            Quat::from_xyzw(value.x, value.y, value.z, (1.0 - value.dot(value)).max(0.0).sqrt());
+                    }
+                    Property::Scale => trs.scale = value,
+                }
+            }
+        }
+    }
+}
+
+fn blend(step: bool, from: Vec3, to: Vec3, t: f32) -> Vec3 {
+    if step { from } else { from.lerp(to, t) }
+}
+
+fn hermite(values: &[Vec3], left: usize, right: usize, t: f32, span: f32) -> Vec3 {
+    let (start, out_tangent) = (values[3 * left + 1], values[3 * left + 2]);
+    let (in_tangent, end) = (values[3 * right], values[3 * right + 1]);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    (2.0 * t3 - 3.0 * t2 + 1.0) * start
+        + (t3 - 2.0 * t2 + t) * (span * out_tangent)
+        + (-2.0 * t3 + 3.0 * t2) * end
+        + (t3 - t2) * (span * in_tangent)
+}
+
+fn skin_mesh(source: &Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Mat4], mesh_world: Mat4) -> Mesh {
+    let inverse_mesh = mesh_world.inverse();
+    let joints: Vec<Mat4> = skeleton
+        .joints
+        .iter()
+        .zip(&skeleton.inverse_bind)
+        .map(|(&joint, bind)| inverse_mesh * world[joint] * bind)
+        .collect();
+    let mut skinned = Mesh {
+        positions: Vec::with_capacity(source.positions.len()),
+        normals: Vec::with_capacity(source.normals.len()),
+        uvs: source.uvs.clone(),
+        colors: source.colors.clone(),
+        indices: source.indices.clone(),
+    };
+    for (vertex, (&position, &normal)) in source.positions.iter().zip(&source.normals).enumerate() {
+        let [a, b, c, d] = skin.joints[vertex].map(|joint| joints[joint as usize]);
+        let weights = skin.weights[vertex];
+        let matrix = a * weights.x + b * weights.y + c * weights.z + d * weights.w;
+        skinned.positions.push(matrix.transform_point3(position));
+        skinned.normals.push((Mat3::from_mat4(matrix) * normal).normalize_or(Vec3::Y));
+    }
+    skinned
+}
+
+fn rest_trs(node: &gltf::Node) -> Trs {
+    let (translation, rotation, scale) = node.transform().decomposed();
+    Trs {
+        translation: Vec3::from_array(translation),
+        rotation: Quat::from_array(rotation),
+        scale: Vec3::from_array(scale),
+    }
+}
+
+fn hierarchy_order(parent: &[Option<usize>]) -> Result<Vec<usize>> {
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); parent.len()];
+    for (node, parent) in parent.iter().enumerate() {
+        if let Some(parent) = parent {
+            children[*parent].push(node);
+        }
+    }
+    let mut order = Vec::with_capacity(parent.len());
+    let mut stack: Vec<usize> = (0..parent.len()).rev().filter(|&node| parent[node].is_none()).collect();
+    while let Some(node) = stack.pop() {
+        order.push(node);
+        stack.extend(children[node].iter().rev());
+    }
+    if order.len() != parent.len() {
+        return Err(Error::new("a model's node hierarchy has a cycle"));
+    }
+    Ok(order)
+}
+
+fn skeleton(skin: gltf::Skin, buffers: &[gltf::buffer::Data]) -> Result<Skeleton> {
+    let joints: Vec<usize> = skin.joints().map(|joint| joint.index()).collect();
+    let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(|data| &data.0[..]);
+    let inverse_bind: Vec<Mat4> = match skin.reader(get_buffer_data).read_inverse_bind_matrices() {
+        Some(matrices) => matrices.map(|matrix| Mat4::from_cols_array_2d(&matrix)).collect(),
+        None => vec![Mat4::IDENTITY; joints.len()],
+    };
+    if inverse_bind.len() != joints.len() {
+        return Err(Error::new(format!(
+            "a model skin has {} joints and {} inverse bind matrices",
+            joints.len(),
+            inverse_bind.len()
+        )));
+    }
+    Ok(Skeleton { joints, inverse_bind })
+}
+
+fn parse_clip(animation: gltf::Animation, buffers: &[gltf::buffer::Data]) -> Result<AnimationClip> {
+    let name = animation.name().map(str::to_owned);
+    let label = || name.clone().unwrap_or_else(|| format!("#{}", animation.index()));
+    let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(|data| &data.0[..]);
+    let mut channels = Vec::new();
+    let mut duration: f32 = 0.0;
+    for channel in animation.channels() {
+        let property = match channel.target().property() {
+            gltf::animation::Property::Translation => Property::Translation,
+            gltf::animation::Property::Rotation => Property::Rotation,
+            gltf::animation::Property::Scale => Property::Scale,
+            gltf::animation::Property::MorphTargetWeights => continue,
+        };
+        let sampler = channel.sampler();
+        let Some(times) = gltf::accessor::Iter::<f32>::new(sampler.input(), get_buffer_data) else {
+            continue;
+        };
+        let times: Vec<f32> = times.collect();
+        if times.is_empty() {
+            continue;
+        }
+        if times.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(Error::new(format!("a model animation {} has keyframe times out of order", label())));
+        }
+        duration = duration.max(times[times.len() - 1]);
+        let keys = match sampler.interpolation() {
+            gltf::animation::Interpolation::CubicSpline => Keys::Spline {
+                property,
+                values: values::<[f32; 3], _>(sampler.output(), get_buffer_data, 3 * times.len(), &label())?
+                    .into_iter()
+                    .map(Vec3::from_array)
+                    .collect(),
+            },
+            interpolation => {
+                let step = interpolation == gltf::animation::Interpolation::Step;
+                let vec3s = || {
+                    values::<[f32; 3], _>(sampler.output(), get_buffer_data, times.len(), &label())
+                        .map(|found| found.into_iter().map(Vec3::from_array).collect())
+                };
+                match property {
+                    Property::Rotation => Keys::Rotation {
+                        step,
+                        values: values::<[f32; 4], _>(sampler.output(), get_buffer_data, times.len(), &label())?
+                            .into_iter()
+                            .map(Quat::from_array)
+                            .map(Quat::normalize)
+                            .collect(),
+                    },
+                    Property::Translation => Keys::Translation { step, values: vec3s()? },
+                    Property::Scale => Keys::Scale { step, values: vec3s()? },
+                }
+            }
+        };
+        channels.push(Channel { node: channel.target().node().index(), times, keys });
+    }
+    Ok(AnimationClip { name, duration, channels })
+}
+
+fn values<'a, 's, T: gltf::accessor::Item, F>(
+    accessor: gltf::Accessor<'a>,
+    get_buffer_data: F,
+    expected: usize,
+    label: &str,
+) -> Result<Vec<T>>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    let Some(items) = gltf::accessor::Iter::<T>::new(accessor, get_buffer_data) else {
+        return Err(Error::new(format!("a model animation {label} has a sampler without values")));
+    };
+    let items: Vec<T> = items.collect();
+    if items.len() != expected {
+        return Err(Error::new(format!(
+            "a model animation {label} has {} values where {expected} are needed",
+            items.len()
+        )));
+    }
+    Ok(items)
 }
 
 type SamplerKey = (usize, bool, u8, u8, u8);
@@ -182,17 +586,48 @@ fn visit(
     let matrix = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
     if let Some(mesh) = node.mesh() {
         for primitive in mesh.primitives() {
-            if primitive.mode() != gltf::mesh::Mode::Triangles {
-                return Err(Error::new("a model uses a primitive that is not a triangle list"));
-            }
-            let (material, tex_coord) = primitive_material(&primitive, cache)?;
-            parts.push(ModelPart { mesh: Arc::new(primitive_mesh(&primitive, buffers, tex_coord)?), material, matrix });
+            let (mesh, material) = load_primitive(&primitive, buffers, cache)?;
+            parts.push(ModelPart { mesh, material, matrix });
         }
     }
     for child in node.children() {
         visit(&child, matrix, buffers, cache, parts)?;
     }
     Ok(())
+}
+
+fn collect_parts(
+    node: &gltf::Node,
+    buffers: &[gltf::buffer::Data],
+    cache: &mut TextureCache<'_>,
+    parts: &mut Vec<AssetPart>,
+) -> Result<()> {
+    if let Some(mesh) = node.mesh() {
+        for primitive in mesh.primitives() {
+            let (mesh, material) = load_primitive(&primitive, buffers, cache)?;
+            let skin = match node.skin() {
+                Some(skin) => skin_weights(&primitive, skin.index(), buffers)?,
+                None => None,
+            };
+            parts.push(AssetPart { mesh, material, node: node.index(), skin });
+        }
+    }
+    for child in node.children() {
+        collect_parts(&child, buffers, cache, parts)?;
+    }
+    Ok(())
+}
+
+fn load_primitive(
+    primitive: &gltf::Primitive,
+    buffers: &[gltf::buffer::Data],
+    cache: &mut TextureCache<'_>,
+) -> Result<(Arc<Mesh>, Material)> {
+    if primitive.mode() != gltf::mesh::Mode::Triangles {
+        return Err(Error::new("a model uses a primitive that is not a triangle list"));
+    }
+    let (material, tex_coord) = primitive_material(primitive, cache)?;
+    Ok((Arc::new(primitive_mesh(primitive, buffers, tex_coord)?), material))
 }
 
 fn primitive_mesh(primitive: &gltf::Primitive, buffers: &[gltf::buffer::Data], tex_coord: u32) -> Result<Mesh> {
@@ -219,6 +654,33 @@ fn primitive_mesh(primitive: &gltf::Primitive, buffers: &[gltf::buffer::Data], t
     };
     mesh.check()?;
     Ok(mesh)
+}
+
+fn skin_weights(
+    primitive: &gltf::Primitive,
+    skeleton: usize,
+    buffers: &[gltf::buffer::Data],
+) -> Result<Option<SkinWeights>> {
+    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(|data| &data.0[..]));
+    let (Some(joints), Some(weights)) = (reader.read_joints(0), reader.read_weights(0)) else {
+        return Ok(None);
+    };
+    let joints: Vec<[u16; 4]> = joints.into_u16().collect();
+    let weights: Vec<Vec4> = weights.into_f32().map(Vec4::from_array).map(normalized_weights).collect();
+    if joints.len() != weights.len() {
+        return Err(Error::new(format!(
+            "a model primitive has {} joint sets and {} weight sets",
+            joints.len(),
+            weights.len()
+        )));
+    }
+    Ok(Some(SkinWeights { skeleton, joints, weights }))
+}
+
+fn normalized_weights(weights: Vec4) -> Vec4 {
+    let sum = weights.x + weights.y + weights.z + weights.w;
+    // why: exporters round weights, so they are renormalized like three.js does; an unweighted vertex follows joint 0
+    if sum > 0.0 { weights / sum } else { Vec4::new(1.0, 0.0, 0.0, 0.0) }
 }
 
 fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>) -> Result<(Material, u32)> {
@@ -324,6 +786,8 @@ fn flat_shaded(source: &Mesh) -> Result<Mesh> {
 mod tests {
     use std::io::Cursor;
     use std::path::PathBuf;
+
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::render;
@@ -452,8 +916,8 @@ mod tests {
         out
     }
 
-    fn render_parts(parts: Vec<ModelPart>) -> crate::render::Image {
-        let scene = Scene {
+    fn scene_of(parts: Vec<ModelPart>) -> Scene {
+        Scene {
             camera: Camera { position: Vec3::new(0.0, 0.0, 2.5), ..Camera::default() },
             environment: Environment::None,
             tone_mapping: crate::scene::ToneMapping::Linear,
@@ -464,8 +928,11 @@ mod tests {
                 .map(|part| Object::Mesh { mesh: part.mesh, matrix: part.matrix, material: part.material })
                 .collect(),
             ..Scene::default()
-        };
-        render::render(&scene, 64, 64, 1).expect("renders")
+        }
+    }
+
+    fn render_parts(parts: Vec<ModelPart>) -> crate::render::Image {
+        render::render(&scene_of(parts), 64, 64, 1).expect("renders")
     }
 
     fn at(image: &crate::render::Image, x: u32, y: u32) -> [u8; 4] {
@@ -666,5 +1133,435 @@ mod tests {
         assert!(material.normal_map.as_ref().is_some_and(|t| t.linear), "normalTexture is linear");
         assert!(material.ao_map.as_ref().is_some_and(|t| t.linear), "occlusionTexture is linear");
         Ok(())
+    }
+
+    struct Bin {
+        bytes: Vec<u8>,
+        views: Vec<Value>,
+        accessors: Vec<Value>,
+    }
+
+    impl Bin {
+        fn new() -> Self {
+            Self { bytes: Vec::new(), views: Vec::new(), accessors: Vec::new() }
+        }
+
+        fn push(&mut self, component_type: u64, kind: &str, count: usize, raw: &[u8]) -> usize {
+            while !self.bytes.len().is_multiple_of(4) {
+                self.bytes.push(0);
+            }
+            self.views.push(json!({"buffer": 0, "byteOffset": self.bytes.len(), "byteLength": raw.len()}));
+            self.bytes.extend_from_slice(raw);
+            self.accessors.push(json!({
+                "bufferView": self.views.len() - 1,
+                "componentType": component_type,
+                "count": count,
+                "type": kind
+            }));
+            self.accessors.len() - 1
+        }
+
+        fn f32(&mut self, kind: &str, values: &[f32]) -> usize {
+            let components = match kind {
+                "SCALAR" => 1,
+                "VEC3" => 3,
+                "VEC4" => 4,
+                "MAT4" => 16,
+                _ => unreachable!("a fixture accessor type"),
+            };
+            let raw: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+            self.push(5126, kind, values.len() / components, &raw)
+        }
+
+        fn positions(&mut self, values: &[f32]) -> usize {
+            let accessor = self.f32("VEC3", values);
+            let bounds = |pick: fn(f32, f32) -> f32| {
+                (0..3)
+                    .map(|axis| values.iter().skip(axis).step_by(3).copied().reduce(pick).expect("a position"))
+                    .collect::<Vec<f32>>()
+            };
+            self.accessors[accessor]["min"] = json!(bounds(f32::min));
+            self.accessors[accessor]["max"] = json!(bounds(f32::max));
+            accessor
+        }
+
+        fn u16(&mut self, kind: &str, values: &[u16]) -> usize {
+            let components = if kind == "VEC4" { 4 } else { 1 };
+            let raw: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+            self.push(5123, kind, values.len() / components, &raw)
+        }
+
+        fn glb(&self, mut document: Value) -> Vec<u8> {
+            document["accessors"] = json!(self.accessors);
+            document["bufferViews"] = json!(self.views);
+            document["buffers"] = json!([{"byteLength": self.bytes.len()}]);
+            build_glb(&document.to_string(), &self.bytes)
+        }
+    }
+
+    const QUAD_POSITIONS: [f32; 12] = [-0.5, 0.5, 0.0, 0.5, 0.5, 0.0, 0.5, -0.5, 0.0, -0.5, -0.5, 0.0];
+    fn red_material() -> Value {
+        json!({"pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.0, 0.0, 1.0]}})
+    }
+
+    fn quad(bin: &mut Bin, positions: &[f32], extra: &[(&str, usize)]) -> Value {
+        let positions = bin.positions(positions);
+        let indices = bin.u16("SCALAR", &[0, 2, 1, 0, 3, 2]);
+        let mut attributes = json!({"POSITION": positions});
+        for (name, accessor) in extra {
+            attributes[*name] = json!(accessor);
+        }
+        json!({"primitives": [{"attributes": attributes, "indices": indices, "material": 0, "mode": 4}]})
+    }
+
+    /// A quad on `node 0`, a child of `node 1`, with the clips "Bounce" (a linear translation and rotation and a
+    /// step scale) and "Spline" (a cubic spline translation).
+    fn bounce_model(parent_x: f32) -> Vec<u8> {
+        let mut bin = Bin::new();
+        let three_keys = bin.f32("SCALAR", &[0.0, 1.0, 2.0]);
+        let two_keys = bin.f32("SCALAR", &[0.0, 1.0]);
+        let translations = bin.f32("VEC3", &[0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0]);
+        let (sin, cos) = (45.0f32.to_radians().sin(), 45.0f32.to_radians().cos());
+        let rotations = bin.f32("VEC4", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, sin, cos]);
+        let scales = bin.f32("VEC3", &[1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+        let spline = bin
+            .f32("VEC3", &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        let mesh = quad(&mut bin, &QUAD_POSITIONS, &[]);
+        bin.glb(json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [1]}],
+            "nodes": [{"mesh": 0}, {"translation": [parent_x, 0.0, 0.0], "children": [0]}],
+            "meshes": [mesh],
+            "materials": [red_material()],
+            "animations": [
+                {
+                    "name": "Bounce",
+                    "samplers": [
+                        {"input": three_keys, "interpolation": "LINEAR", "output": translations},
+                        {"input": two_keys, "interpolation": "LINEAR", "output": rotations},
+                        {"input": two_keys, "interpolation": "STEP", "output": scales}
+                    ],
+                    "channels": [
+                        {"sampler": 0, "target": {"node": 0, "path": "translation"}},
+                        {"sampler": 1, "target": {"node": 0, "path": "rotation"}},
+                        {"sampler": 2, "target": {"node": 0, "path": "scale"}}
+                    ]
+                },
+                {
+                    "name": "Spline",
+                    "samplers": [{"input": two_keys, "interpolation": "CUBICSPLINE", "output": spline}],
+                    "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]
+                }
+            ]
+        }))
+    }
+
+    #[test]
+    fn node_animation_interpolates_translation_rotation_and_scale_by_name_and_index() -> Result<()> {
+        let asset = load_asset(&bounce_model(10.0))?;
+        let at = |selector, time| asset.evaluate(Some(selector), time, false).map(|parts| parts[0].matrix);
+        let half = at(ClipSelector::Name("Bounce"), 0.5)?;
+        assert_eq!(half.transform_point3(Vec3::ZERO), Vec3::new(10.0, 1.0, 0.0), "half way up, under the parent");
+        let y = half.transform_vector3(Vec3::Y);
+        let diagonal = Vec3::new(-std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.0);
+        assert!((y - diagonal).length() < 1e-5, "half way through a 90° turn about Z: {y}");
+        assert!((half.transform_vector3(Vec3::X).length() - 1.0).abs() < 1e-6, "a step scale holds 1 before its key");
+
+        let end = at(ClipSelector::Name("Bounce"), 1.0)?;
+        assert_eq!(end.transform_point3(Vec3::ZERO), Vec3::new(10.0, 2.0, 0.0));
+        assert!((end.transform_vector3(Vec3::Y).normalize() - -Vec3::X).length() < 1e-5, "90° about Z turns Y onto -X");
+        assert!((end.transform_vector3(Vec3::X).length() - 2.0).abs() < 1e-6, "the step scale is 2 at its key");
+
+        assert_eq!(at(ClipSelector::Index(0), 1.5)?, at(ClipSelector::Name("Bounce"), 1.5)?, "index 0 is Bounce");
+        assert_eq!(at(ClipSelector::Index(0), -3.0)?, at(ClipSelector::Name("Bounce"), 0.0)?, "before the first key");
+        assert_eq!(at(ClipSelector::Index(0), 9.0)?, at(ClipSelector::Name("Bounce"), 2.0)?, "after the last key");
+        let rest = asset.evaluate(None, 9.0, true)?;
+        assert_eq!(rest[0].matrix, Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)), "no clip is the rest pose");
+        let posed = asset.evaluate(Some(ClipSelector::Index(0)), 0.5, false)?;
+        assert!(Arc::ptr_eq(&rest[0].mesh, &posed[0].mesh), "a rigid part keeps its parsed mesh");
+        Ok(())
+    }
+
+    #[test]
+    fn looping_wraps_time_and_clamping_holds_the_end_keys() -> Result<()> {
+        let asset = load_asset(&bounce_model(10.0))?;
+        let at = |time: f32, looping: bool| {
+            asset.evaluate(Some(ClipSelector::Name("Bounce")), time, looping).map(|parts| parts[0].matrix)
+        };
+        assert_eq!(at(2.5, true)?, at(0.5, true)?, "a looping clip wraps 2.5 s of a 2 s clip to 0.5 s");
+        assert_eq!(at(-0.5, true)?, at(1.5, true)?, "a negative time wraps to the end of the loop");
+        assert_eq!(at(2.0, true)?, at(0.0, true)?, "the end of the loop is its start");
+        assert_eq!(at(2.5, false)?, at(2.0, false)?, "a clamped clip holds its last key");
+        assert_eq!(at(-0.5, false)?, at(0.0, false)?, "a clamped clip holds its first key");
+        assert_eq!(at(2.5, false)?.transform_point3(Vec3::ZERO), Vec3::new(10.0, 0.0, 0.0));
+        assert_eq!(at(1.5, true)?.transform_point3(Vec3::ZERO).y, 1.0);
+        assert!(error_of(asset.evaluate(Some(ClipSelector::Name("Bounce")), f32::NAN, true)).contains("finite"));
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_slerp_takes_the_shortest_arc_and_a_cubic_spline_bends_through_its_tangents() -> Result<()> {
+        let mut bin = Bin::new();
+        let times = bin.f32("SCALAR", &[0.0, 1.0]);
+        let (sin, cos) = (85.0f32.to_radians().sin(), 85.0f32.to_radians().cos());
+        let turn = bin.f32("VEC4", &[0.0, 0.0, sin, cos, 0.0, 0.0, -sin, cos]);
+        let mesh = quad(&mut bin, &QUAD_POSITIONS, &[]);
+        let glb = bin.glb(json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [mesh],
+            "materials": [red_material()],
+            "animations": [{"samplers": [{"input": times, "interpolation": "LINEAR", "output": turn}],
+                            "channels": [{"sampler": 0, "target": {"node": 0, "path": "rotation"}}]}]
+        }));
+        let asset = load_asset(&glb)?;
+        let x = asset.evaluate(Some(ClipSelector::Index(0)), 0.5, false)?[0].matrix.transform_vector3(Vec3::X);
+        assert!((x - -Vec3::X).length() < 1e-4, "170° to -170° about Z slerps through 180°, not 0°: {x}");
+
+        let asset = load_asset(&bounce_model(0.0))?;
+        let by_index = asset.evaluate(Some(ClipSelector::Index(1)), 0.5, false)?;
+        let by_name = asset.evaluate(Some(ClipSelector::Name("Spline")), 0.5, false)?;
+        assert_eq!(by_index[0].matrix, by_name[0].matrix, "index 1 is the Spline clip");
+        let point = by_index[0].matrix.transform_point3(Vec3::ZERO);
+        assert!(
+            (point.y - 0.875).abs() < 1e-5 && point.x == 0.0,
+            "half way: 0.5·(p0 + p1) + span/8·(out0 − in1) = 0.875: {point}"
+        );
+        let start = asset.evaluate(Some(ClipSelector::Index(1)), 0.0, false)?[0].matrix;
+        assert_eq!(start.transform_point3(Vec3::ZERO), Vec3::ZERO, "a spline passes through its keys");
+        Ok(())
+    }
+
+    const STRIP_POSITIONS: [f32; 12] = [-0.25, 1.0, 0.0, 0.25, 1.0, 0.0, 0.25, 0.0, 0.0, -0.25, 0.0, 0.0];
+
+    /// A quad skinned to a two-joint chain beside it in the scene: the top vertices are half `joint 0` and half
+    /// `joint 1`, the bottom ones follow `joint 0`; the clip "Swing" turns `joint 1` 45° about Z.
+    fn skinned_model(mesh_x: f32) -> Vec<u8> {
+        let mut bin = Bin::new();
+        let normals = bin.f32("VEC3", &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let joints = bin.u16("VEC4", &[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let weights =
+            bin.f32("VEC4", &[0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let bind = bin.f32(
+            "MAT4",
+            &[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0,
+            ],
+        );
+        let times = bin.f32("SCALAR", &[0.0, 1.0]);
+        let (sin, cos) = (22.5f32.to_radians().sin(), 22.5f32.to_radians().cos());
+        let swing = bin.f32("VEC4", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, sin, cos]);
+        let mesh =
+            quad(&mut bin, &STRIP_POSITIONS, &[("NORMAL", normals), ("JOINTS_0", joints), ("WEIGHTS_0", weights)]);
+        bin.glb(json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1]}],
+            "nodes": [
+                {"mesh": 0, "skin": 0, "translation": [mesh_x, 0.0, 0.0]},
+                {"children": [2]},
+                {"translation": [0.0, 1.0, 0.0]}
+            ],
+            "meshes": [mesh],
+            "skins": [{"joints": [1, 2], "inverseBindMatrices": bind}],
+            "materials": [red_material()],
+            "animations": [{"name": "Swing", "samplers": [{"input": times, "interpolation": "LINEAR", "output": swing}],
+                            "channels": [{"sampler": 0, "target": {"node": 2, "path": "rotation"}}]}]
+        }))
+    }
+
+    fn error_of<T>(result: Result<T>) -> String {
+        result.err().expect("an error").message().to_owned()
+    }
+
+    fn near(a: Vec3, b: Vec3, what: &str) {
+        assert!((a - b).length() < 1e-5, "{what}: {a} vs {b}");
+    }
+
+    #[test]
+    fn skinned_mesh_blends_joint_matrices_for_positions_and_normals() -> Result<()> {
+        let asset = load_asset(&skinned_model(10.0))?;
+        let bind = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.0, true)?;
+        assert_eq!(
+            bind[0].matrix,
+            Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+            "a skinned part keeps its node's transform"
+        );
+        for (posed, source) in bind[0].mesh.positions.iter().zip(STRIP_POSITIONS.as_chunks::<3>().0) {
+            near(
+                *posed + Vec3::new(10.0, 0.0, 0.0),
+                Vec3::from_array(*source),
+                "the bind pose leaves every vertex where it was",
+            );
+        }
+        for normal in &bind[0].mesh.normals {
+            near(*normal, Vec3::X, "the bind pose leaves every normal where it was");
+        }
+
+        let half = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.5, true)?;
+        let world =
+            |parts: &[ModelPart], vertex: usize| parts[0].matrix.transform_point3(parts[0].mesh.positions[vertex]);
+        near(world(&half, 2), Vec3::new(0.25, 0.0, 0.0), "a vertex on joint 0 alone does not move");
+        let (sin, cos) = (22.5f32.to_radians().sin(), 22.5f32.to_radians().cos());
+        let right = (Vec3::new(0.25, 1.0, 0.0) + Vec3::new(0.25 * cos, 1.0 + 0.25 * sin, 0.0)) * 0.5;
+        near(world(&half, 1), right, "a vertex half on each joint takes the average of both");
+        let left = (Vec3::new(-0.25, 1.0, 0.0) + Vec3::new(-0.25 * cos, 1.0 - 0.25 * sin, 0.0)) * 0.5;
+        near(world(&half, 0), left, "and so does its twin");
+        near(half[0].mesh.normals[2], Vec3::X, "a joint 0 normal does not move");
+        let (sin, cos) = (11.25f32.to_radians().sin(), 11.25f32.to_radians().cos());
+        near(half[0].mesh.normals[1], Vec3::new(cos, sin, 0.0), "a blended normal is renormalized");
+        assert_eq!(half[0].mesh.indices, bind[0].mesh.indices);
+        assert_eq!(half[0].mesh.triangle_count(), 2);
+
+        let moved = load_asset(&skinned_model(0.0))?.evaluate(Some(ClipSelector::Index(0)), 0.5, true)?;
+        assert_eq!(moved[0].matrix, Mat4::IDENTITY, "without a node transform the part sits at the origin");
+        for vertex in 0..4 {
+            near(world(&half, vertex), world(&moved, vertex), "the mesh node's transform is ignored for skinning");
+        }
+        let again = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.5, true)?;
+        assert_eq!(
+            again[0].mesh.positions, half[0].mesh.positions,
+            "an evaluation is a pure function of the clip and time"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_clips_node_cycles_and_broken_clips_are_errors() -> Result<()> {
+        let asset = load_asset(&bounce_model(0.0))?;
+        let error = |selector| error_of(asset.evaluate(Some(selector), 0.0, true));
+        let message = error(ClipSelector::Name("Nope"));
+        assert!(message.contains("\"Nope\"") && message.contains("Bounce, Spline"), "{message}");
+        assert!(error(ClipSelector::Index(2)).contains("2 animations, not one at index 2"));
+
+        let mut bin = Bin::new();
+        let mesh = quad(&mut bin, &QUAD_POSITIONS, &[]);
+        let head = json!({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "meshes": [mesh], "materials": [red_material()]});
+        let mut still = head.clone();
+        still["nodes"] = json!([{"mesh": 0}]);
+        still["animations"] = json!([]);
+        let still = load_asset(&bin.glb(still))?;
+        assert!(error_of(still.evaluate(Some(ClipSelector::Index(0)), 0.0, true)).contains("0 animations"));
+        assert!(
+            error_of(still.evaluate(Some(ClipSelector::Name("X")), 0.0, true)).contains("no animation named \"X\"")
+        );
+
+        let mut cyclic = head.clone();
+        cyclic["nodes"] = json!([{"mesh": 0, "children": [1]}, {"children": [0]}]);
+        cyclic["animations"] = json!([]);
+        let message = error_of(load_asset(&bin.glb(cyclic)));
+        assert!(message.contains("cycle"), "{message}");
+
+        let times = bin.f32("SCALAR", &[0.0, 1.0]);
+        let one_value = bin.f32("VEC3", &[0.0, 0.0, 0.0]);
+        let backwards = bin.f32("SCALAR", &[1.0, 0.0]);
+        let values = bin.f32("VEC3", &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        for (input, output, expected) in
+            [(times, one_value, "1 values where 2 are needed"), (backwards, values, "keyframe times out of order")]
+        {
+            let mut broken = head.clone();
+            broken["nodes"] = json!([{"mesh": 0}]);
+            broken["animations"] = json!([{"name": "Bounce",
+                "samplers": [{"input": input, "interpolation": "LINEAR", "output": output}],
+                "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]}]);
+            let message = error_of(load_asset(&bin.glb(broken)));
+            assert!(message.contains("Bounce") && message.contains(expected), "{message}");
+        }
+        Ok(())
+    }
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let squared: f64 = a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum();
+        let mse = squared / a.len() as f64;
+        if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() }
+    }
+
+    fn animated_scenes() -> Result<Vec<Scene>> {
+        let rigid = load_asset(&bounce_model(0.0))?;
+        let skinned = load_asset(&skinned_model(0.0))?;
+        Ok([
+            rigid.evaluate(Some(ClipSelector::Name("Bounce")), 0.0, true)?,
+            rigid.evaluate(Some(ClipSelector::Name("Bounce")), 0.5, true)?,
+            rigid.evaluate(Some(ClipSelector::Name("Bounce")), 1.0, true)?,
+            skinned.evaluate(Some(ClipSelector::Index(0)), 0.0, true)?,
+            skinned.evaluate(Some(ClipSelector::Index(0)), 0.5, true)?,
+        ]
+        .map(scene_of)
+        .to_vec())
+    }
+
+    #[test]
+    fn an_animated_model_renders_the_same_bytes_from_any_thread_count() -> Result<()> {
+        let frames: Vec<Vec<u8>> = animated_scenes()?
+            .iter()
+            .map(|scene| {
+                let one = render::render(scene, 96, 96, 1)?;
+                let four = render::render(scene, 96, 96, 4)?;
+                assert_eq!(one.rgba, four.rgba);
+                assert!(one.rgba.as_chunks::<4>().0.iter().any(|texel| texel[3] == 255), "the quad paints something");
+                Ok(one.rgba)
+            })
+            .collect::<Result<_>>()?;
+        assert_ne!(frames[0], frames[2], "the pose changes between frames");
+        assert_ne!(frames[3], frames[4], "the skin deforms between frames");
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn an_animated_model_renders_the_same_on_the_gpu_from_any_thread_count() -> Result<()> {
+        let Some((device, queue)) = gpu_device() else {
+            return Ok(());
+        };
+        let scenes = Arc::new(animated_scenes()?);
+        for scene in scenes.iter() {
+            let cpu = render::render(scene, 96, 96, 2)?;
+            let gpu = crate::gpu::render_gpu(&device, &queue, scene, 96, 96)?.read(&device, &queue)?;
+            assert!(cpu.rgba.as_chunks::<4>().0.iter().any(|texel| texel[3] == 255), "the quad paints something");
+            let db = psnr(&cpu.rgba, &gpu.rgba);
+            assert!(db >= 35.0, "the GPU picture matches the CPU picture: {db:.2} dB");
+        }
+        let renderer = Arc::new(crate::gpu::GpuRenderer::new(&device, &queue)?);
+        let paint = |renderer: &crate::gpu::GpuRenderer, scene: &Scene| {
+            let image = renderer.encode_and_submit(scene, 96, 96).expect("encodes");
+            blake3::hash(&image.read(&device, &queue).expect("a readback").rgba)
+        };
+        let one = paint(&renderer, &scenes[4]);
+        let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|index| {
+                    let (renderer, scene) = (renderer.clone(), &scenes[3 + index % 2]);
+                    let paint = &paint;
+                    scope.spawn(move || paint(&renderer, scene))
+                })
+                .collect();
+            handles.into_iter().map(|handle| handle.join().expect("a thread")).collect()
+        });
+        assert_eq!(hashes[1], one, "a skinned pose paints the same bytes from any thread");
+        assert_ne!(hashes[0], hashes[1], "the two poses differ");
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
+    fn gpu_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+        let Some(adapter) = adapter else {
+            if cfg!(target_os = "macos") {
+                panic!("a Mac has a Metal adapter");
+            }
+            eprintln!("skipped: no GPU adapter on this machine");
+            return None;
+        };
+        let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+        let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+        Some(pollster::block_on(adapter.request_device(&descriptor)).expect("the adapter opens a device"))
     }
 }

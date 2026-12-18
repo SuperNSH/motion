@@ -17,7 +17,10 @@ pub use cache::{MeshCache, MeshKey, contours_key};
 pub use error::{Error, Result};
 pub use extrude::{extrusion, extrusion_beveled};
 pub use geometry::{lathe_mesh, polygon, primitive, ring, surface, tube};
-pub use gltf_model::{load as load_gltf, load_from_path as load_gltf_from_path, load_with_base as load_gltf_with_base};
+pub use gltf_model::{
+    ClipSelector, ModelAsset, load as load_gltf, load_asset as load_gltf_asset, load_from_path as load_gltf_from_path,
+    load_with_base as load_gltf_with_base,
+};
 pub use json::{Assets, ModelPart, SvgEmbed, parse_scene};
 pub use render::{Image, render};
 pub use scene::{
