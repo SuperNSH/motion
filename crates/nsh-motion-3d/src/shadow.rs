@@ -14,6 +14,57 @@ const FAR_MARGIN: f32 = 1.05;
 const MIN_FOV: f32 = 1.0_f32.to_radians();
 const MAX_FOV: f32 = 178.0_f32.to_radians();
 const CUBE_FACES: [Vec3; 6] = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
+const PCSS_MAX_RADIUS: f32 = 24.0;
+const PCSS_MIN_RADIUS: f32 = 2.0;
+const PCSS_RADIUS_FRACTION: f32 = 0.03125;
+const PCSS_BLOCKER_TAPS: [(f32, f32); 16] = [
+    (0.176_776_7, 0.0),
+    (-0.225_772_2, 0.206_825_8),
+    (0.034_558_1, -0.393_771_2),
+    (0.284_571_2, 0.371_172_8),
+    (-0.522_223_2, -0.092_373_9),
+    (0.494_695_4, -0.314_684_7),
+    (-0.165_465_9, 0.615_525),
+    (-0.315_561_5, -0.607_594_4),
+    (0.684_642_2, 0.250_030_2),
+    (-0.712_256_1, 0.294_009),
+    (0.343_354_5, -0.733_728_6),
+    (0.253_730_2, 0.808_932),
+    (-0.764_745_9, -0.443_185_9),
+    (0.897_134, -0.197_232_4),
+    (-0.547_506_9, 0.778_772_2),
+    (-0.126_486_8, -0.976_089_7),
+];
+const PCSS_PCF_TAPS: [(f32, f32); 24] = [
+    (0.144_337_6, 0.0),
+    (-0.184_342_2, 0.168_872_6),
+    (0.028_216_5, -0.321_512_8),
+    (0.232_351_4, 0.303_061_3),
+    (-0.426_393_4, -0.075_423_0),
+    (0.403_917_1, -0.256_939),
+    (-0.135_102_4, 0.502_574_1),
+    (-0.257_654_9, -0.496_098_8),
+    (0.559_008, 0.204_148_8),
+    (-0.581_554_7, 0.240_057_3),
+    (0.280_347_8, -0.599_086_9),
+    (0.207_169_9, 0.660_490_2),
+    (-0.624_412_4, -0.361_859_8),
+    (0.732_506_8, -0.161_039_6),
+    (-0.447_037_5, 0.635_864_9),
+    (-0.103_276, -0.796_973_9),
+    (0.634_013_5, 0.534_347_2),
+    (-0.853_183_4, 0.035_281_8),
+    (0.622_331_8, -0.619_303_2),
+    (-0.041_636_4, 0.900_425_7),
+    (-0.592_150_7, -0.709_594_4),
+    (0.938_032_1, 0.126_210_9),
+    (-0.794_792_7, 0.552_996),
+    (0.217_183_1, -0.965_400_5),
+];
+
+pub(crate) fn pcss_max_radius(size: f32) -> f32 {
+    (size * PCSS_RADIUS_FRACTION).clamp(PCSS_MIN_RADIUS, PCSS_MAX_RADIUS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum DepthBias {
@@ -40,8 +91,10 @@ pub(crate) struct Plan {
     pub texel: f32,
     pub softness: f32,
     pub strength: f32,
+    pub shadow_radius: f32,
     pub depth_bias: DepthBias,
     pub cube_center: Option<Vec3>,
+    pub light_position: Option<Vec3>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -132,14 +185,17 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
                 (views.collect(), 2.0 / size as f32, DepthBias::perspective(near, far, radius), Some(light.position))
             }
         };
+        let light_position = (shape != Shape::Directional).then_some(light.position);
         plans.push(Plan {
             view_projections,
             size,
             texel,
             softness: light.shadow_softness.max(0.0),
             strength: light.shadow_strength.clamp(0.0, 1.0),
+            shadow_radius: if light.shadow_radius.is_finite() { light.shadow_radius.max(0.0) } else { 0.0 },
             depth_bias,
             cube_center,
+            light_position,
         });
     }
     Ok(plans)
@@ -266,9 +322,21 @@ impl LightShadow {
     }
 
     pub(crate) fn factor(&self, position: Vec3, normal: Vec3) -> f32 {
-        let (index, texel) = match self.plan.cube_center {
-            None => (0, self.plan.texel),
-            Some(center) => (cube_face(position - center), self.plan.texel * position.distance(center)),
+        let pcss_radius = self.plan.shadow_radius;
+        let index = match self.plan.cube_center {
+            None => 0,
+            Some(center) => cube_face(position - center),
+        };
+        let texel = if pcss_radius > 0.0 {
+            match self.plan.light_position {
+                None => self.plan.texel,
+                Some(origin) => self.plan.texel * position.distance(origin),
+            }
+        } else {
+            match self.plan.cube_center {
+                None => self.plan.texel,
+                Some(center) => self.plan.texel * position.distance(center),
+            }
         };
         let layer = &self.layers[index];
         let offset = position + normal * texel * 1.5 * self.plan.softness.max(1.0);
@@ -285,6 +353,50 @@ impl LightShadow {
             return 1.0;
         }
         let bias = self.plan.depth_bias.value(z);
+        if pcss_radius > 0.0 {
+            let z_compare = z - bias;
+            let max_radius = pcss_max_radius(size);
+            let min_radius = (0.5 * self.plan.softness.max(1.0)).min(max_radius);
+            let min_search = min_radius.max(1.5).min(max_radius);
+            let search_radius = match self.plan.depth_bias {
+                DepthBias::Orthographic => (pcss_radius * 2.0 / texel).clamp(min_search, max_radius),
+                DepthBias::Perspective { .. } => (pcss_radius / texel).clamp(min_search, max_radius),
+            };
+            let max_texel = layer.size as i32 - 1;
+            let mut blocker_sum = 0.0;
+            let mut blocker_count = 0u32;
+            for &(ox, oy) in &PCSS_BLOCKER_TAPS {
+                let sx = ((u + ox * search_radius).floor() as i32).clamp(0, max_texel) as usize;
+                let sy = ((v + oy * search_radius).floor() as i32).clamp(0, max_texel) as usize;
+                let sample_z = layer.depth[sy * layer.size + sx];
+                if sample_z < z_compare {
+                    blocker_sum += sample_z;
+                    blocker_count += 1;
+                }
+            }
+            let raw = if blocker_count == 0 {
+                1.0
+            } else {
+                let avg_blocker = blocker_sum / blocker_count as f32;
+                let penumbra_texels = match self.plan.depth_bias {
+                    DepthBias::Orthographic => pcss_radius * (z_compare - avg_blocker).max(0.0) * 2.0 * size,
+                    DepthBias::Perspective { offset: bias_offset, .. } => {
+                        let gap_ratio = ((z_compare - avg_blocker) / (bias_offset - z_compare)).max(0.0);
+                        (pcss_radius * gap_ratio) / texel
+                    }
+                };
+                let filter_radius = penumbra_texels.clamp(min_radius, max_radius);
+                let hi = size - 0.5;
+                let mut lit = 0.0;
+                for &(ox, oy) in &PCSS_PCF_TAPS {
+                    let su = (u + ox * filter_radius).clamp(0.5, hi);
+                    let sv = (v + oy * filter_radius).clamp(0.5, hi);
+                    lit += compare_bilinear(layer, su, sv, z, bias);
+                }
+                lit / PCSS_PCF_TAPS.len() as f32
+            };
+            return 1.0 - self.plan.strength * (1.0 - raw);
+        }
         let px = u - 0.5;
         let py = v - 0.5;
         let x0 = px.floor();
@@ -491,5 +603,87 @@ mod tests {
         assert_eq!(cube_face(Vec3::new(1.0, -1.0, 2.0)), 4);
         assert_eq!(cube_face(Vec3::new(-1.0, -1.0, -2.0)), 5);
         assert_eq!(cube_face(Vec3::new(1.0, 1.0, -1.0)), 0, "ties resolve to the lower face");
+    }
+
+    fn occluder_at(y: f32) -> [([Vec3; 3], Option<Vec4>); 2] {
+        [
+            ([Vec3::new(-1.0, y, -1.0), Vec3::new(0.0, y, -1.0), Vec3::new(0.0, y, 1.0)], None),
+            ([Vec3::new(-1.0, y, -1.0), Vec3::new(0.0, y, 1.0), Vec3::new(-1.0, y, 1.0)], None),
+        ]
+    }
+
+    fn penumbra_width(map: &LightShadow, span_world: f32) -> usize {
+        let steps = 256;
+        (0..steps)
+            .filter(|&i| {
+                let x = (i as f32 / (steps - 1) as f32 - 0.5) * span_world;
+                let value = map.factor(Vec3::new(x, 0.0, 0.0), Vec3::Y);
+                value > 0.05 && value < 0.95
+            })
+            .count()
+    }
+
+    #[test]
+    fn pcss_cast_sharper_contact_shadow_than_elevated_shadow_and_zero_matches_baseline() {
+        let base_plan = plan(&[sun()], Vec3::ZERO, 4.0).expect("plan").remove(0);
+        let zero_light = Light { shadow_radius: 0.0, ..sun() };
+        let zero_plan = plan(&[zero_light], Vec3::ZERO, 4.0).expect("plan").remove(0);
+        let pcss_light = Light { shadow_radius: 0.12, ..sun() };
+        let pcss_plan_near = plan(&[pcss_light], Vec3::ZERO, 4.0).expect("plan").remove(0);
+        let pcss_plan_far = plan(&[pcss_light], Vec3::ZERO, 4.0).expect("plan").remove(0);
+
+        let base_map = LightShadow::rasterize(base_plan, &occluder_at(1.5), 1);
+        let zero_map = LightShadow::rasterize(zero_plan, &occluder_at(1.5), 1);
+        let near_map = LightShadow::rasterize(pcss_plan_near, &occluder_at(0.1), 1);
+        let far_map = LightShadow::rasterize(pcss_plan_far, &occluder_at(2.0), 1);
+
+        for i in 0..64 {
+            let x = (i as f32 - 32.0) * 0.005;
+            assert_eq!(
+                base_map.factor(Vec3::new(x, 0.0, 0.0), Vec3::Y).to_bits(),
+                zero_map.factor(Vec3::new(x, 0.0, 0.0), Vec3::Y).to_bits(),
+                "shadow_radius 0 matches omitted bit-identically"
+            );
+        }
+
+        let near_width = penumbra_width(&near_map, 0.6);
+        let far_width = penumbra_width(&far_map, 0.6);
+        assert!(
+            far_width > near_width * 2,
+            "elevated occluder casts wider penumbra than contact occluder: near={near_width} far={far_width}"
+        );
+    }
+
+    #[test]
+    fn pcss_works_for_perspective_spot_and_point_lights() {
+        let spot_light = Light { shadow_radius: 0.25, ..spot() };
+        let spot_near =
+            LightShadow::rasterize(plan(&[spot_light], Vec3::ZERO, 4.0).expect("plan").remove(0), &occluder_at(0.15), 1);
+        let spot_far =
+            LightShadow::rasterize(plan(&[spot_light], Vec3::ZERO, 4.0).expect("plan").remove(0), &occluder_at(2.0), 1);
+        let spot_near_w = penumbra_width(&spot_near, 0.8);
+        let spot_far_w = penumbra_width(&spot_far, 0.8);
+        assert!(
+            spot_far_w > spot_near_w * 2,
+            "spot elevated penumbra wider than near: near={spot_near_w} far={spot_far_w}"
+        );
+
+        let point_light = Light { shadow_radius: 0.2, position: Vec3::new(0.0, 3.0, 0.0), ..point() };
+        let point_near = LightShadow::rasterize(
+            plan(&[point_light], Vec3::ZERO, 4.0).expect("plan").remove(0),
+            &occluder_at(0.15),
+            1,
+        );
+        let point_far = LightShadow::rasterize(
+            plan(&[point_light], Vec3::ZERO, 4.0).expect("plan").remove(0),
+            &occluder_at(1.6),
+            1,
+        );
+        let point_near_w = penumbra_width(&point_near, 0.8);
+        let point_far_w = penumbra_width(&point_far, 0.8);
+        assert!(
+            point_far_w > point_near_w * 2,
+            "point elevated penumbra wider than near: near={point_near_w} far={point_far_w}"
+        );
     }
 }

@@ -481,8 +481,55 @@ fn irradiance_div_pi(n: vec3f) -> vec3f {
         + frame.sh[5].xyz * (n.y * n.z);
 }
 
+const PCSS_BLOCKER_TAPS: array<vec2f, 16> = array<vec2f, 16>(
+    vec2f(0.1767767, 0.0),
+    vec2f(-0.2257722, 0.2068258),
+    vec2f(0.0345581, -0.3937712),
+    vec2f(0.2845712, 0.3711728),
+    vec2f(-0.5222232, -0.0923739),
+    vec2f(0.4946954, -0.3146847),
+    vec2f(-0.1654659, 0.6155250),
+    vec2f(-0.3155615, -0.6075944),
+    vec2f(0.6846422, 0.2500302),
+    vec2f(-0.7122561, 0.2940090),
+    vec2f(0.3433545, -0.7337286),
+    vec2f(0.2537302, 0.8089320),
+    vec2f(-0.7647459, -0.4431859),
+    vec2f(0.8971340, -0.1972324),
+    vec2f(-0.5475069, 0.7787722),
+    vec2f(-0.1264868, -0.9760897),
+);
+
+const PCSS_PCF_TAPS: array<vec2f, 24> = array<vec2f, 24>(
+    vec2f(0.1443376, 0.0),
+    vec2f(-0.1843422, 0.1688726),
+    vec2f(0.0282165, -0.3215128),
+    vec2f(0.2323514, 0.3030613),
+    vec2f(-0.4263934, -0.0754230),
+    vec2f(0.4039171, -0.2569390),
+    vec2f(-0.1351024, 0.5025741),
+    vec2f(-0.2576549, -0.4960988),
+    vec2f(0.5590080, 0.2041488),
+    vec2f(-0.5815547, 0.2400573),
+    vec2f(0.2803478, -0.5990869),
+    vec2f(0.2071699, 0.6604902),
+    vec2f(-0.6244124, -0.3618598),
+    vec2f(0.7325068, -0.1610396),
+    vec2f(-0.4470375, 0.6358649),
+    vec2f(-0.1032760, -0.7969739),
+    vec2f(0.6340135, 0.5343472),
+    vec2f(-0.8531834, 0.0352818),
+    vec2f(0.6223318, -0.6193032),
+    vec2f(-0.0416364, 0.9004257),
+    vec2f(-0.5921507, -0.7095944),
+    vec2f(0.9380321, 0.1262109),
+    vec2f(-0.7947927, 0.5529960),
+    vec2f(0.2171831, -0.9654005),
+);
+
 fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
     let local = light.kind.x > 0.5;
+    let radius = light.kind.z;
     var index = i32(light.shadow.x);
     var texel = frame.shadows[index].params.x;
     let softness = light.shadow.z;
@@ -524,6 +571,51 @@ fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
         - select(SHADOW_BIAS, params.w * (params.z - ndc.z) * (params.z - ndc.z), local);
     let inv_size = params.y;
     let hi = size - 0.5;
+    let layer_index = u32(index);
+    if radius > 0.0 {
+        let max_radius = clamp(size * 0.03125, 2.0, 24.0);
+        let min_radius = min(0.5 * max(softness, 1.0), max_radius);
+        let min_search = min(max(min_radius, 1.5), max_radius);
+        let search_radius = clamp(
+            select(radius * 2.0 / texel, radius / texel, local),
+            min_search,
+            max_radius,
+        );
+        let max_texel = i32(size) - 1i;
+        var blocker_sum = 0.0;
+        var blocker_count = 0u;
+        for (var i = 0u; i < 16u; i++) {
+            let tap = PCSS_BLOCKER_TAPS[i];
+            let sx = clamp(i32(floor(u + tap.x * search_radius)), 0i, max_texel);
+            let sy = clamp(i32(floor(v + tap.y * search_radius)), 0i, max_texel);
+            let sample_z = textureLoad(shadow_map, vec2i(sx, sy), index, 0i);
+            if sample_z < depth {
+                blocker_sum += sample_z;
+                blocker_count += 1u;
+            }
+        }
+        var raw = 1.0;
+        if blocker_count > 0u {
+            let avg_blocker = blocker_sum / f32(blocker_count);
+            var penumbra_texels: f32;
+            if local {
+                let gap_ratio = max((depth - avg_blocker) / (params.z - depth), 0.0);
+                penumbra_texels = (radius * gap_ratio) / texel;
+            } else {
+                penumbra_texels = radius * max(depth - avg_blocker, 0.0) * 2.0 * size;
+            }
+            let filter_radius = clamp(penumbra_texels, min_radius, max_radius);
+            var lit = 0.0;
+            for (var i = 0u; i < 24u; i++) {
+                let tap = PCSS_PCF_TAPS[i];
+                let su = clamp(u + tap.x * filter_radius, 0.5, hi) * inv_size;
+                let sv = clamp(v + tap.y * filter_radius, 0.5, hi) * inv_size;
+                lit += textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(su, sv), layer_index, depth);
+            }
+            raw = lit * (1.0 / 24.0);
+        }
+        return 1.0 - light.shadow.w * (1.0 - raw);
+    }
     let px = u - 0.5;
     let py = v - 0.5;
     let x0 = floor(px);
@@ -538,7 +630,6 @@ fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
     let u1 = clamp(u + (1.0 - fx + fx / w1x) * softness, 0.5, hi) * inv_size;
     let v0 = clamp(v + (-1.0 - fy + 1.0 / w0y) * softness, 0.5, hi) * inv_size;
     let v1 = clamp(v + (1.0 - fy + fy / w1y) * softness, 0.5, hi) * inv_size;
-    let layer_index = u32(index);
     let s00 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v0), layer_index, depth);
     let s10 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u1, v0), layer_index, depth);
     let s01 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v1), layer_index, depth);

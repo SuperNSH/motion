@@ -879,6 +879,73 @@ fn post_rejects_invalid_values_and_parses_json() -> Result<()> {
 }
 
 #[test]
+fn lut_transforms_pixels_blends_halfway_and_zero_matches_baseline() -> Result<()> {
+    let swap_cube = "\
+LUT_3D_SIZE 2
+0 0 0
+0 0 1
+1 0 0
+1 0 1
+0 1 0
+0 1 1
+1 1 0
+1 1 1
+";
+    let lut = Arc::new(nsh_motion_3d::Lut3D::parse(swap_cube)?);
+    let color = Vec4::new(0.2, 0.5, 0.8, 1.0);
+    let base = render(&post_flat_scene(color, None)?, 32, 32, 1)?;
+    let mut zero = PostFx::default();
+    zero.lut = Some(lut.clone());
+    zero.lut_intensity = 0.0;
+    let zero_img = render(&post_flat_scene(color, Some(zero))?, 32, 32, 1)?;
+    assert_eq!(base.rgba, zero_img.rgba, "lutIntensity 0 matches baseline bit-identically");
+
+    let mut full = PostFx::default();
+    full.lut = Some(lut.clone());
+    full.lut_intensity = 1.0;
+    let full_img = render(&post_flat_scene(color, Some(full))?, 32, 32, 1)?;
+    let (br, bg, bb) = (base.rgba[0], base.rgba[1], base.rgba[2]);
+    let (fr, fg, fb) = (full_img.rgba[0], full_img.rgba[1], full_img.rgba[2]);
+    assert!(
+        fr.abs_diff(bg) <= 1 && fg.abs_diff(bb) <= 1 && fb.abs_diff(br) <= 1,
+        "swap LUT maps ({br},{bg},{bb}) -> ({bg},{bb},{br}), got ({fr},{fg},{fb})"
+    );
+
+    let mut half = PostFx::default();
+    half.lut = Some(lut);
+    half.lut_intensity = 0.5;
+    let half_img = render(&post_flat_scene(color, Some(half))?, 32, 32, 1)?;
+    let expect = |a: u8, b: u8| ((f32::from(a) + f32::from(b)) * 0.5).round() as u8;
+    assert!(
+        half_img.rgba[0].abs_diff(expect(br, fr)) <= 1
+            && half_img.rgba[1].abs_diff(expect(bg, fg)) <= 1
+            && half_img.rgba[2].abs_diff(expect(bb, fb)) <= 1,
+        "lutIntensity 0.5 blends halfway: base=({br},{bg},{bb}) full=({fr},{fg},{fb}) half={:?}",
+        &half_img.rgba[..4]
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_shadow_radius_fails_naming_light() -> Result<()> {
+    let mut scene = Scene::default();
+    let mut light = Light::default();
+    light.shadow_radius = -0.2;
+    scene.lights = vec![light];
+    let msg = render(&scene, 32, 32, 1).expect_err("negative shadowRadius").to_string();
+    assert!(msg.contains("Light") && msg.contains("shadowRadius"), "{msg}");
+    let mut light = Light::default();
+    light.shadow_radius = f32::NAN;
+    scene.lights = vec![light];
+    let msg = render(&scene, 32, 32, 1).expect_err("NaN shadowRadius").to_string();
+    assert!(msg.contains("Light") && msg.contains("shadowRadius"), "{msg}");
+    let bad_json = format!(r#"{{{CAMERA},"lights":[{{"type":"directional","shadowRadius":-0.5}}],"objects":[]}}"#);
+    let msg = parse_scene(&bad_json, &mut NoAssets).expect_err("negative JSON shadowRadius").to_string();
+    assert!(msg.contains("Light") && msg.contains("shadowRadius"), "{msg}");
+    Ok(())
+}
+
+#[test]
 fn sheen_adds_magenta_grazing_rim_and_zero_matches_baseline() -> Result<()> {
     let make_scene = |sheen: f32, sheen_color: Vec3, sheen_roughness: f32| -> Result<Scene> {
         let mut mat = Material::default();

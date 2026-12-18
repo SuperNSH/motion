@@ -40,7 +40,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     let (radiance, look, active_post) = render_radiance(scene, width, height, threads)?;
     let image = finish(&radiance, (width, height), look, scene.bloom, threads);
     Ok(match active_post {
-        Some(post) => apply_post(&image, post, threads),
+        Some(post) => apply_post(&image, &post, threads),
         None => image,
     })
 }
@@ -81,7 +81,7 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
         background: center.background,
         sky: None,
     };
-    let active_post = center.post.filter(PostFx::is_active);
+    let active_post = center.post.as_ref().filter(|post| post.is_active());
     let image = finish(&accum, (width, height), final_look, center.bloom, threads);
     Ok(match active_post {
         Some(post) => apply_post(&image, post, threads),
@@ -131,7 +131,7 @@ fn render_radiance(scene: &Scene, width: u32, height: u32, threads: usize) -> Re
     if let Some(dof) = scene.dof {
         dof.check()?;
     }
-    if let Some(post) = scene.post {
+    if let Some(post) = &scene.post {
         post.check()?;
     }
     if let Some(fog) = scene.fog {
@@ -142,7 +142,7 @@ fn render_radiance(scene: &Scene, width: u32, height: u32, threads: usize) -> Re
     }
     let active_ssao = scene.ssao.filter(|ssao| ssao.intensity > 0.0);
     let active_dof = scene.dof.filter(Dof::is_active);
-    let active_post = scene.post.filter(PostFx::is_active);
+    let active_post = scene.post.as_ref().filter(|post| post.is_active());
     check_lights(&scene.lights)?;
     let shadows = if scene.shadows { shadows(&scene.lights, &triangles, &materials, threads)? } else { Vec::new() };
     let lighting = Lighting::new(
@@ -316,7 +316,7 @@ fn render_radiance(scene: &Scene, width: u32, height: u32, threads: usize) -> Re
     if let (Some(dof), Some(depth)) = (active_dof, depth.as_deref()) {
         radiance = apply_dof(&radiance, depth, (width, height), &camera, dof, threads);
     }
-    Ok((radiance, look, active_post))
+    Ok((radiance, look, active_post.cloned()))
 }
 
 fn bins(triangles: &[raster::ScreenTri], tiles_x: u32, tiles_y: u32) -> Vec<Vec<u32>> {
@@ -1186,13 +1186,14 @@ fn sample_post_channel(rgba: &[u8], width: usize, height: usize, uv: Vec2, chann
     top + (bottom - top) * ty
 }
 
-fn apply_post(image: &Image, post: PostFx, threads: usize) -> Image {
+fn apply_post(image: &Image, post: &PostFx, threads: usize) -> Image {
     let (width, height) = (image.width as usize, image.height as usize);
     let src = &image.rgba;
     let mut out = vec![0u8; src.len()];
     let rows = height.div_ceil(threads.clamp(1, height));
     let inv_size = Vec2::new(1.0 / width as f32, 1.0 / height as f32);
     let sqrt2 = std::f32::consts::SQRT_2;
+    let lut = post.lut.as_deref().filter(|_| post.lut_intensity > 0.0);
     std::thread::scope(|scope| {
         for (band, chunk) in out.chunks_mut(rows * width * 4).enumerate() {
             scope.spawn(move || {
@@ -1225,6 +1226,10 @@ fn apply_post(image: &Image, post: PostFx, threads: usize) -> Image {
                             let luma = rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722));
                             rgb = (Vec3::splat(luma) + (rgb - Vec3::splat(luma)) * post.saturation)
                                 .clamp(Vec3::ZERO, Vec3::ONE);
+                        }
+                        if let Some(lut) = lut {
+                            let graded = lut.sample(rgb).clamp(Vec3::ZERO, Vec3::ONE);
+                            rgb = rgb.lerp(graded, post.lut_intensity);
                         }
                         if post.vignette > 0.0 {
                             let radius = (uv * 2.0 - Vec2::ONE).length() / sqrt2;

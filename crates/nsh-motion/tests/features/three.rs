@@ -2145,3 +2145,87 @@ fn reactive_shader_material_renders_validates_and_is_deterministic() {
         );
     }
 }
+
+#[test]
+fn pcss_and_cube_lut_asset_render_with_parity_determinism_and_validation() {
+    let still_pcss_lut = |composition: &str, props: Option<serde_json::Value>, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("pcss_lut.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/pcss_lut.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some(composition.to_owned());
+        job.props = props;
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (_, pcss_none) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "pcss-none" })), 0, Renderer::Cpu)
+        .expect("pcss none");
+    let (_, pcss_zero) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "pcss-zero" })), 0, Renderer::Cpu)
+        .expect("pcss zero");
+    assert_eq!(pcss_none, pcss_zero, "shadowRadius 0 matches omitted bit-identically");
+
+    let (_, lut_none) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "none" })), 0, Renderer::Cpu)
+        .expect("lut none");
+    let (_, lut_zero) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "zero" })), 0, Renderer::Cpu)
+        .expect("lut zero");
+    let (_, lut_half) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "half" })), 0, Renderer::Cpu)
+        .expect("lut half");
+    let (_, lut_full) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "full" })), 0, Renderer::Cpu)
+        .expect("lut full");
+    assert_eq!(lut_none, lut_zero, "lutIntensity 0 matches baseline bit-identically");
+    assert_ne!(lut_none, lut_full, "warm .cube LUT transforms pixels");
+    assert_ne!(lut_none, lut_half, "lutIntensity 0.5 differs from baseline");
+    assert_ne!(lut_full, lut_half, "lutIntensity 0.5 differs from full");
+    let (w, _) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "none" })), 0, Renderer::Cpu).expect("dims");
+    let base_px = pixel_at(w, &lut_none, 8, 8);
+    let half_px = pixel_at(w, &lut_half, 8, 8);
+    let full_px = pixel_at(w, &lut_full, 8, 8);
+    let expect = |a: u8, b: u8| ((f32::from(a) + f32::from(b)) * 0.5).round() as u8;
+    for ch in 0..3 {
+        assert!(
+            half_px[ch].abs_diff(expect(base_px[ch], full_px[ch])) <= 1,
+            "TSX lutIntensity 0.5 blends halfway on ch {ch}: base={base_px:?} half={half_px:?} full={full_px:?}"
+        );
+    }
+
+    match still_pcss_lut("pcss-lut-anim", None, 2, Renderer::Gpu) {
+        Ok((_, gpu)) => {
+            let (_, cpu) = still_pcss_lut("pcss-lut-anim", None, 2, Renderer::Cpu).expect("CPU frame 2");
+            let db = psnr(&cpu, &gpu);
+            eprintln!("tsx pcss+lut frame 2 GPU vs CPU: {db:.2} dB");
+            assert!(db >= 40.0, "TSX pcss+lut GPU matches CPU: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    }
+
+    let one = video_hashes("pcss_lut.tsx", "pcss-lut-anim", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("pcss_lut.tsx", "pcss-lut-anim", 4), "TSX pcss+lut CPU 1T == 4T");
+    if cfg!(target_os = "macos") {
+        let gpu_one = video_hashes_with_renderer("pcss_lut.tsx", "pcss-lut-anim", 1, Renderer::Gpu);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(
+            gpu_one,
+            video_hashes_with_renderer("pcss_lut.tsx", "pcss-lut-anim", 4, Renderer::Gpu),
+            "TSX pcss+lut GPU 1T == 4T"
+        );
+    }
+
+    for (mode, expected_a, expected_b) in [
+        ("bad-lut", "post", "lut"),
+        ("bad-intensity", "post", "lutIntensity"),
+        ("bad-radius", "Light", "shadowRadius"),
+        ("escape", "3D asset", "secret.cube"),
+    ] {
+        let err = still_pcss_lut("pcss-lut", Some(json!({ "mode": mode })), 0, Renderer::Cpu)
+            .expect_err("invalid input should fail")
+            .to_string();
+        assert!(
+            err.contains(expected_a) && err.contains(expected_b),
+            "error for {mode} should contain {expected_a} & {expected_b}: {err}"
+        );
+    }
+}

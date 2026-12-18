@@ -1531,7 +1531,7 @@ fn post_matches_cpu_with_high_parity_and_reuses_lane_cleanly() -> Result<()> {
     ];
     for (label, post) in cases {
         let mut scene1 = pbr_scene(1)?;
-        scene1.post = Some(post);
+        scene1.post = Some(post.clone());
         let cpu1 = render(&scene1, 200, 150, 4)?;
         let gpu1 = renderer.encode_and_submit(&scene1, 200, 150)?.read(&device, &queue)?;
         let (db1, ssim1) = (psnr(&cpu1.rgba, &gpu1.rgba), ssim(&cpu1.rgba, &gpu1.rgba, 200, 150));
@@ -2739,5 +2739,238 @@ fn motion_blur_matches_cpu_with_bloom_ssao_dof_post_sky_and_is_deterministic() -
             .collect()
     });
     assert!(hashes.iter().all(|h| *h == expected), "GPU motionBlur 1T == 4T deterministic");
+    Ok(())
+}
+
+#[test]
+fn pcss_soft_shadows_match_cpu_and_zero_matches_baseline() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let make_scene = |kind: LightKind, pos: Vec3, intensity: f32, shadow_radius: f32, occ_y: f32| -> Result<Scene> {
+        let mut s = Scene::default();
+        s.environment = Environment::None;
+        s.tone_mapping = ToneMapping::Linear;
+        s.shadows = true;
+        s.antialias = 1;
+        s.background = Some(Vec4::new(0.02, 0.02, 0.03, 1.0));
+        s.camera.position = Vec3::new(0.0, 5.2, 4.2);
+        s.camera.target = Vec3::new(0.0, 0.0, 0.0);
+        let mut l = light(kind, pos, intensity, Vec3::ONE);
+        l.shadow_map_size = Some(512);
+        l.shadow_radius = shadow_radius;
+        l.shadow_bounds = Some(4.5);
+        s.lights = vec![l, light(LightKind::Ambient, Vec3::ZERO, 0.12, Vec3::ONE)];
+        s.objects = vec![
+            mesh(
+                "plane",
+                &[12.0, 12.0],
+                Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                material(Vec4::new(0.85, 0.85, 0.85, 1.0), 0.0, 0.9),
+            )?,
+            mesh(
+                "box",
+                &[1.4, 0.16, 1.4],
+                Mat4::from_translation(Vec3::new(0.0, occ_y, 0.0)),
+                material(Vec4::new(0.75, 0.35, 0.25, 1.0), 0.0, 0.6),
+            )?,
+        ];
+        Ok(s)
+    };
+
+    let base_dir = make_scene(LightKind::Directional, Vec3::new(0.4, 6.0, 0.4), 1.6, 0.0, 1.5)?;
+    let zero_gpu = renderer.encode_and_submit(&base_dir, 192, 144)?.read(&device, &queue)?;
+    let mut omitted = base_dir.clone();
+    omitted.lights[0].shadow_radius = 0.0;
+    let omitted_gpu = renderer.encode_and_submit(&omitted, 192, 144)?.read(&device, &queue)?;
+    assert_eq!(zero_gpu.rgba, omitted_gpu.rgba, "GPU shadowRadius 0 matches omitted bit-identically");
+
+    for (label, kind, pos, intensity, radius, occ_y) in [
+        ("directional_near", LightKind::Directional, Vec3::new(0.5, 6.0, 0.4), 1.6, 0.14, 0.15),
+        ("directional_far", LightKind::Directional, Vec3::new(0.5, 6.0, 0.4), 1.6, 0.14, 2.0),
+        ("spot_far", LightKind::Spot { cone_degrees: 35.0 }, Vec3::new(0.5, 5.0, 0.4), 45.0, 0.22, 1.8),
+        ("point_far", LightKind::Point, Vec3::new(0.5, 4.5, 0.4), 38.0, 0.22, 1.6),
+    ] {
+        let s = make_scene(kind, pos, intensity, radius, occ_y)?;
+        let cpu = render(&s, 192, 144, 4)?;
+        let gpu = renderer.encode_and_submit(&s, 192, 144)?.read(&device, &queue)?;
+        let db = psnr(&cpu.rgba, &gpu.rgba);
+        eprintln!("pcss {label} parity: {db:.2} dB");
+        assert!(db >= 40.0, "pcss {label} GPU matches CPU: {db:.2} dB");
+    }
+
+    let mut multi = make_scene(LightKind::Directional, Vec3::new(2.0, 6.0, 1.0), 1.2, 0.12, 1.4)?;
+    let mut spot = light(LightKind::Spot { cone_degrees: 35.0 }, Vec3::new(-2.0, 5.0, 0.5), 35.0, Vec3::ONE);
+    spot.shadow_map_size = Some(512);
+    spot.shadow_radius = 0.2;
+    let mut point = light(LightKind::Point, Vec3::new(0.0, 4.0, -2.0), 28.0, Vec3::ONE);
+    point.shadow_map_size = Some(256);
+    point.shadow_radius = 0.18;
+    multi.lights.push(spot);
+    multi.lights.push(point);
+    let multi = Arc::new(multi);
+    let cpu1 = render(&multi, 160, 120, 1)?;
+    let cpu4 = render(&multi, 160, 120, 4)?;
+    assert_eq!(cpu1.rgba, cpu4.rgba, "PCSS multi-light CPU 1T == 4T");
+    let gpu_ref = renderer.encode_and_submit(&multi, 160, 120)?.read(&device, &queue)?;
+    let multi_db = psnr(&cpu1.rgba, &gpu_ref.rgba);
+    eprintln!("pcss multi-light parity: {multi_db:.2} dB");
+    assert!(multi_db >= 40.0, "pcss multi-light GPU matches CPU: {multi_db:.2} dB");
+    let gpu_hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let (renderer, multi, device, queue) = (renderer.clone(), multi.clone(), &device, &queue);
+                scope.spawn(move || {
+                    blake3::hash(
+                        &renderer
+                            .encode_and_submit(&multi, 160, 120)
+                            .expect("encodes")
+                            .read(device, queue)
+                            .expect("read")
+                            .rgba,
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect()
+    });
+    let expected = blake3::hash(&gpu_ref.rgba);
+    assert!(gpu_hashes.iter().all(|h| *h == expected), "PCSS multi-light GPU 1T == 4T");
+    Ok(())
+}
+
+#[test]
+fn post_cube_lut_matches_cpu_with_intensity_and_determinism() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let swap = Arc::new(nsh_motion_3d::Lut3D::parse(
+        "LUT_3D_SIZE 2\n0 0 0\n0 0 1\n1 0 0\n1 0 1\n0 1 0\n0 1 1\n1 1 0\n1 1 1\n",
+    )?);
+    let invert = Arc::new(nsh_motion_3d::Lut3D::parse(
+        "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n",
+    )?);
+    let warm = Arc::new(nsh_motion_3d::Lut3D::parse(
+        "DOMAIN_MIN 0.1 0.1 0.1\nDOMAIN_MAX 0.9 0.9 0.9\nLUT_3D_SIZE 2\n0.08 0.02 0.0\n1.0 0.1 0.0\n0.1 0.92 0.0\n1.0 0.98 0.08\n0.08 0.05 0.72\n1.0 0.14 0.72\n0.1 0.92 0.75\n1.0 0.98 0.85\n",
+    )?);
+
+    let base_scene = pbr_scene(1)?;
+    let base_cpu = render(&base_scene, 160, 120, 4)?;
+    let base_gpu = renderer.encode_and_submit(&base_scene, 160, 120)?.read(&device, &queue)?;
+    eprintln!("post lut pbr_scene baseline parity: {:.2} dB", psnr(&base_cpu.rgba, &base_gpu.rgba));
+    let mut zero_scene = pbr_scene(1)?;
+    let mut zero_post = PostFx::default();
+    zero_post.lut = Some(invert.clone());
+    zero_post.lut_intensity = 0.0;
+    zero_scene.post = Some(zero_post);
+    let zero_gpu = renderer.encode_and_submit(&zero_scene, 160, 120)?.read(&device, &queue)?;
+    assert_eq!(base_gpu.rgba, zero_gpu.rgba, "GPU lutIntensity 0 matches baseline bit-identically");
+
+    let mut chart_scene = Scene::default();
+    chart_scene.environment = Environment::None;
+    chart_scene.tone_mapping = ToneMapping::Linear;
+    chart_scene.antialias = 1;
+    let mut chart_rgba = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16u8 {
+        for x in 0..16u8 {
+            chart_rgba.extend_from_slice(&[x * 17, y * 17, x.wrapping_mul(7) ^ y.wrapping_mul(13), 255]);
+        }
+    }
+    let chart_tex = Arc::new(Texture::from_srgb_rgba8(16, 16, &chart_rgba)?);
+    let mut chart_mat = material(Vec4::ONE, 0.0, 1.0);
+    chart_mat.unlit = true;
+    chart_mat.texture = Some(chart_tex);
+    chart_scene.objects = vec![mesh("plane", &[10.0, 10.0], Mat4::IDENTITY, chart_mat)?];
+
+    for (label, lut, intensity) in [
+        ("warm_full", warm.clone(), 1.0),
+        ("warm_half", warm.clone(), 0.5),
+        ("invert_full", invert.clone(), 1.0),
+        ("swap_full", swap.clone(), 1.0),
+    ] {
+        let mut s = chart_scene.clone();
+        let mut post = PostFx::default();
+        post.lut = Some(lut.clone());
+        post.lut_intensity = intensity;
+        s.post = Some(post.clone());
+        let cpu = render(&s, 160, 120, 4)?;
+        let gpu = renderer.encode_and_submit(&s, 160, 120)?.read(&device, &queue)?;
+        let db = psnr(&cpu.rgba, &gpu.rgba);
+        eprintln!("post lut {label} chart parity: {db:.2} dB");
+        assert!(db >= 50.0, "post lut {label} chart GPU matches CPU: {db:.2} dB");
+
+        let mut pbr = pbr_scene(1)?;
+        pbr.post = Some(post);
+        let pcpu = render(&pbr, 160, 120, 4)?;
+        let pgpu = renderer.encode_and_submit(&pbr, 160, 120)?.read(&device, &queue)?;
+        let pdb = psnr(&pcpu.rgba, &pgpu.rgba);
+        eprintln!("post lut {label} pbr parity: {pdb:.2} dB");
+        assert!(pdb >= 45.0, "post lut {label} pbr GPU matches CPU: {pdb:.2} dB");
+    }
+
+    let mut flat = Scene::default();
+    flat.environment = Environment::None;
+    flat.tone_mapping = ToneMapping::Linear;
+    flat.antialias = 1;
+    let mut swatch = material(Vec4::new(0.25, 0.55, 0.85, 1.0), 0.0, 1.0);
+    swatch.unlit = true;
+    flat.objects = vec![mesh("plane", &[10.0, 10.0], Mat4::IDENTITY, swatch)?];
+    let base_flat = renderer.encode_and_submit(&flat, 64, 64)?.read(&device, &queue)?;
+    let mut half_post = PostFx::default();
+    half_post.lut = Some(swap.clone());
+    half_post.lut_intensity = 0.5;
+    flat.post = Some(half_post);
+    let half_flat = renderer.encode_and_submit(&flat, 64, 64)?.read(&device, &queue)?;
+    let mut full_post = PostFx::default();
+    full_post.lut = Some(swap);
+    full_post.lut_intensity = 1.0;
+    flat.post = Some(full_post);
+    let full_flat = renderer.encode_and_submit(&flat, 64, 64)?.read(&device, &queue)?;
+    let expect = |a: u8, b: u8| ((f32::from(a) + f32::from(b)) * 0.5).round() as u8;
+    for ch in 0..3 {
+        assert!(
+            half_flat.rgba[ch].abs_diff(expect(base_flat.rgba[ch], full_flat.rgba[ch])) <= 1,
+            "GPU lutIntensity 0.5 blends halfway on channel {ch}: base={} half={} full={}",
+            base_flat.rgba[ch],
+            half_flat.rgba[ch],
+            full_flat.rgba[ch]
+        );
+    }
+
+    let mut graded = pbr_scene(1)?;
+    let mut post = PostFx::default();
+    post.lut = Some(warm);
+    post.lut_intensity = 0.8;
+    graded.post = Some(post);
+    let graded = Arc::new(graded);
+    let cpu1 = render(&graded, 160, 120, 1)?;
+    let cpu4 = render(&graded, 160, 120, 4)?;
+    assert_eq!(cpu1.rgba, cpu4.rgba, "LUT CPU 1T == 4T");
+    let expected = blake3::hash(&renderer.encode_and_submit(&graded, 160, 120)?.read(&device, &queue)?.rgba);
+    let gpu_hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let (renderer, graded, device, queue) = (renderer.clone(), graded.clone(), &device, &queue);
+                scope.spawn(move || {
+                    blake3::hash(
+                        &renderer
+                            .encode_and_submit(&graded, 160, 120)
+                            .expect("encodes")
+                            .read(device, queue)
+                            .expect("read")
+                            .rgba,
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect()
+    });
+    assert!(gpu_hashes.iter().all(|h| *h == expected), "LUT GPU 1T == 4T");
     Ok(())
 }

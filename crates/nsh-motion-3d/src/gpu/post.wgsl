@@ -4,11 +4,14 @@ struct PostParams {
     seed: u32,
     width: u32,
     height: u32,
+    lut_min: vec4f,
+    lut_inv_span: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> post: PostParams;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
+@group(0) @binding(3) var lut_tex: texture_3d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -24,6 +27,48 @@ fn grain_hash(px: u32, py: u32, seed: u32) -> f32 {
     h *= 0x846CA68Bu;
     h ^= h >> 16u;
     return f32(h >> 8u) * (2.0 / 16777215.0) - 1.0;
+}
+
+fn sample_lut(rgb: vec3f) -> vec3f {
+    let size = post.lut_inv_span.w;
+    let max_base = i32(size) - 2i;
+    let norm = clamp((rgb - post.lut_min.xyz) * post.lut_inv_span.xyz, vec3f(0.0), vec3f(1.0));
+    let scaled = norm * (size - 1.0);
+    let x0 = min(i32(floor(scaled.x)), max_base);
+    let y0 = min(i32(floor(scaled.y)), max_base);
+    let z0 = min(i32(floor(scaled.z)), max_base);
+    let fr = scaled.x - f32(x0);
+    let fg = scaled.y - f32(y0);
+    let fb = scaled.z - f32(z0);
+    let c000 = textureLoad(lut_tex, vec3i(x0, y0, z0), 0i).rgb;
+    let c111 = textureLoad(lut_tex, vec3i(x0 + 1i, y0 + 1i, z0 + 1i), 0i).rgb;
+    if fr > fg {
+        if fg > fb {
+            let c100 = textureLoad(lut_tex, vec3i(x0 + 1i, y0, z0), 0i).rgb;
+            let c110 = textureLoad(lut_tex, vec3i(x0 + 1i, y0 + 1i, z0), 0i).rgb;
+            return c000 + fr * (c100 - c000) + fg * (c110 - c100) + fb * (c111 - c110);
+        } else if fr > fb {
+            let c100 = textureLoad(lut_tex, vec3i(x0 + 1i, y0, z0), 0i).rgb;
+            let c101 = textureLoad(lut_tex, vec3i(x0 + 1i, y0, z0 + 1i), 0i).rgb;
+            return c000 + fr * (c100 - c000) + fb * (c101 - c100) + fg * (c111 - c101);
+        } else {
+            let c001 = textureLoad(lut_tex, vec3i(x0, y0, z0 + 1i), 0i).rgb;
+            let c101 = textureLoad(lut_tex, vec3i(x0 + 1i, y0, z0 + 1i), 0i).rgb;
+            return c000 + fb * (c001 - c000) + fr * (c101 - c001) + fg * (c111 - c101);
+        }
+    } else if fb > fg {
+        let c001 = textureLoad(lut_tex, vec3i(x0, y0, z0 + 1i), 0i).rgb;
+        let c011 = textureLoad(lut_tex, vec3i(x0, y0 + 1i, z0 + 1i), 0i).rgb;
+        return c000 + fb * (c001 - c000) + fg * (c011 - c001) + fr * (c111 - c011);
+    } else if fb > fr {
+        let c010 = textureLoad(lut_tex, vec3i(x0, y0 + 1i, z0), 0i).rgb;
+        let c011 = textureLoad(lut_tex, vec3i(x0, y0 + 1i, z0 + 1i), 0i).rgb;
+        return c000 + fg * (c010 - c000) + fb * (c011 - c010) + fr * (c111 - c011);
+    } else {
+        let c010 = textureLoad(lut_tex, vec3i(x0, y0 + 1i, z0), 0i).rgb;
+        let c110 = textureLoad(lut_tex, vec3i(x0 + 1i, y0 + 1i, z0), 0i).rgb;
+        return c000 + fg * (c010 - c000) + fr * (c110 - c010) + fb * (c111 - c110);
+    }
 }
 
 @fragment
@@ -55,6 +100,11 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     if saturation != 1.0 {
         let luma = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
         rgb = clamp(vec3f(luma) + (rgb - vec3f(luma)) * saturation, vec3f(0.0), vec3f(1.0));
+    }
+
+    if post.lut_inv_span.w > 0.0 && post.lut_min.w > 0.0 {
+        let graded = clamp(sample_lut(rgb), vec3f(0.0), vec3f(1.0));
+        rgb = mix(rgb, graded, post.lut_min.w);
     }
 
     let vignette = post.grades.x;

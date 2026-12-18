@@ -7,6 +7,7 @@ mod gltf_model;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 mod json;
+mod lut;
 mod raster;
 mod refraction;
 mod render;
@@ -25,6 +26,7 @@ pub use gltf_model::{
     load_with_base as load_gltf_with_base,
 };
 pub use json::{Assets, ModelPart, SvgEmbed, parse_scene};
+pub use lut::Lut3D;
 pub use render::{Image, render, render_scenes};
 pub use scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_SHADER_BYTES,

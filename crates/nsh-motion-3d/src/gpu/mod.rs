@@ -11,6 +11,7 @@ use wgpu::util::DeviceExt;
 
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
+use crate::lut::Lut3D;
 use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
     BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, check_material, face_normal, line_vertex,
@@ -20,7 +21,8 @@ use crate::render::{
 use crate::scene::{
     AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, MAX_SHADER_UNIFORMS, Material, Mesh, Object,
     PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping,
-    check_clip_plane, check_points, check_reflector, check_sprite, check_transform, linear_to_srgb, rect_area_basis,
+    check_clip_plane, check_lights, check_points, check_reflector, check_sprite, check_transform, linear_to_srgb,
+    rect_area_basis,
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
@@ -45,7 +47,7 @@ const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
 const SSAO_BYTES: usize = 64;
 const DOF_BYTES: usize = 32;
-const POST_BYTES: usize = 32;
+const POST_BYTES: usize = 64;
 const TONE_BYTES: usize = 48 + 16 * 4;
 const MAX_TARGETS: usize = 8;
 const MAX_LANES: usize = 16;
@@ -59,6 +61,8 @@ type BloomGroupKey = (u32, u32, u32, u32, u32, bool);
 type AccumBloomGroupKey = ((u32, u32), (u32, u32));
 type ToneGroupKey = (u32, u32, u32, Option<(u32, u32)>, bool, bool);
 type AccumToneGroupKey = ((u32, u32), Option<(u32, u32)>);
+type PostGroupKey = (u32, u32, [u8; 32]);
+type PostGroupEntry = (Option<Weak<Lut3D>>, wgpu::BindGroup);
 
 pub const OUTPUT_USAGES: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
     .union(wgpu::TextureUsages::TEXTURE_BINDING)
@@ -181,6 +185,7 @@ pub struct GpuRenderer {
     flat_normal: wgpu::TextureView,
     unshadowed: wgpu::TextureView,
     no_glow: wgpu::TextureView,
+    no_lut: wgpu::TextureView,
     env_dummy: wgpu::TextureView,
     env_dummy_group: wgpu::BindGroup,
     cache: RwLock<Cache>,
@@ -257,6 +262,7 @@ struct Cache {
     bounds: FxHashMap<usize, (Weak<Mesh>, Option<[Vec3; 2]>)>,
     textures: FxHashMap<usize, (Weak<Texture>, wgpu::TextureView)>,
     env_maps: FxHashMap<usize, (Weak<EnvMap>, GpuEnv)>,
+    luts: FxHashMap<[u8; 32], (Weak<Lut3D>, wgpu::TextureView)>,
     samplers: FxHashMap<SamplerKey, wgpu::Sampler>,
     pipelines: FxHashMap<(u32, PipelineKind), wgpu::RenderPipeline>,
     reflected_pipelines: FxHashMap<(u32, PipelineKind), wgpu::RenderPipeline>,
@@ -268,6 +274,7 @@ struct Cache {
     prune_bounds_at: usize,
     prune_textures_at: usize,
     prune_env_maps_at: usize,
+    prune_luts_at: usize,
 }
 
 #[derive(Clone)]
@@ -319,7 +326,7 @@ struct Lane {
     accum_tone_groups: FxHashMap<AccumToneGroupKey, wgpu::BindGroup>,
     post_sources: FxHashMap<(u32, u32), wgpu::TextureView>,
     post_buffer: Option<wgpu::Buffer>,
-    post_groups: FxHashMap<(u32, u32), wgpu::BindGroup>,
+    post_groups: FxHashMap<PostGroupKey, PostGroupEntry>,
 }
 
 #[derive(Clone)]
@@ -431,6 +438,7 @@ struct PreparedFrame {
     reflectors: Vec<PreparedReflector>,
     tone_bytes: [u8; TONE_BYTES],
     post: Option<[u8; POST_BYTES]>,
+    post_lut: Option<([u8; 32], Weak<Lut3D>, wgpu::TextureView)>,
     pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
     reflect_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
     custom_pipelines: Vec<wgpu::RenderPipeline>,
@@ -458,6 +466,7 @@ struct ShadowLight {
     size: f32,
     softness: f32,
     strength: f32,
+    radius: f32,
 }
 
 struct ShadowLayer {
@@ -612,6 +621,15 @@ impl GpuRenderer {
                 entry(0, fragment, uniform(false)),
                 entry(1, fragment, filtered),
                 entry(2, fragment, filtering_sampler),
+                entry(
+                    3,
+                    fragment,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                ),
             ],
         });
         let transmission_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1104,6 +1122,26 @@ impl GpuRenderer {
             wgpu::util::TextureDataOrder::LayerMajor,
             &[0; 8],
         );
+        let no_lut = device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("nsh-motion-3d no lut"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D3,
+                    format: wgpu::TextureFormat::Rgba32Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[0u8; 16],
+            )
+            .create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D3),
+                ..Default::default()
+            });
         let env_dummy = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("nsh-motion-3d no environment"),
@@ -1173,6 +1211,7 @@ impl GpuRenderer {
             flat_normal: flat_normal.create_view(&Default::default()),
             unshadowed: shadow_array(device, "nsh-motion-3d unshadowed", 1, 1).1,
             no_glow: no_glow.create_view(&Default::default()),
+            no_lut,
             env_dummy,
             env_dummy_group,
             cache: RwLock::new(Cache::default()),
@@ -1230,7 +1269,9 @@ impl GpuRenderer {
             false,
             0.0,
         );
-        let final_post = center.post.filter(PostFx::is_active).map(|post| post_uniform(post, (width, height)));
+        let final_post =
+            center.post.as_ref().filter(|post| post.is_active()).map(|post| post_uniform(post, (width, height)));
+        let final_post_lut = prepared_scenes[scenes.len() / 2].3.post_lut.as_ref();
         let output = self.output(width, height);
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1322,7 +1363,7 @@ impl GpuRenderer {
         if let (Some(post_bytes), Some(post_source)) = (&final_post, post_source_view.as_ref()) {
             let post_buffer = lane.post_buffer(&self.device).clone();
             self.queue.write_buffer(&post_buffer, 0, post_bytes);
-            let post_group = lane.post_group(self, (width, height), post_source);
+            let post_group = lane.post_group(self, (width, height), post_source, final_post_lut);
             let mut pass = fullscreen_pass(&mut finish_encoder, "nsh-motion-3d post", &output.1);
             pass.set_pipeline(&self.post_pipeline);
             pass.set_bind_group(0, &post_group, &[]);
@@ -1440,7 +1481,7 @@ impl GpuRenderer {
         if let Some(dof) = scene.dof {
             dof.check()?;
         }
-        if let Some(post) = scene.post {
+        if let Some(post) = &scene.post {
             post.check()?;
         }
         if let Some(fog) = scene.fog {
@@ -1449,6 +1490,7 @@ impl GpuRenderer {
         if let Some(blur) = scene.motion_blur {
             blur.check()?;
         }
+        check_lights(&scene.lights)?;
         scene.objects.iter().try_for_each(check_material)?;
         let alignment =
             DRAW_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
@@ -2323,7 +2365,15 @@ impl GpuRenderer {
         });
         let tone_factor = if bloom.as_ref().is_some_and(|b| b.down_bright_bytes.is_some()) { 1 } else { factor };
         let tone_bytes = tone_uniform(scene, tone_factor, scene.bloom.map(|bloom| bloom.intensity), (width, height));
-        let post = scene.post.filter(PostFx::is_active).map(|post| post_uniform(post, (width, height)));
+        let active_post = scene.post.as_ref().filter(|post| post.is_active());
+        let post = active_post.map(|post| post_uniform(post, (width, height)));
+        let post_lut = if let Some(lut) = active_post.filter(|p| p.lut_intensity > 0.0).and_then(|p| p.lut.as_ref()) {
+            let cached = self.cache_read().get_lut(lut);
+            let view = cached.unwrap_or_else(|| self.cache_write().lut(&self.device, &self.queue, lut));
+            Some((lut.hash, Arc::downgrade(lut), view))
+        } else {
+            None
+        };
         let refraction_levels = draws
             .iter()
             .any(|draw| draw.pipeline == PipelineKind::Refractive)
@@ -2345,6 +2395,7 @@ impl GpuRenderer {
             reflectors,
             tone_bytes,
             post,
+            post_lut,
             pipelines,
             reflect_pipelines,
             custom_pipelines,
@@ -2497,7 +2548,7 @@ impl GpuRenderer {
         if let (Some(post_bytes), Some(post_source)) = (&prepared.post, post_source_view.as_ref()) {
             let post_buffer = lane.post_buffer(&self.device).clone();
             self.queue.write_buffer(&post_buffer, 0, post_bytes);
-            let post_group = lane.post_group(self, (width, height), post_source);
+            let post_group = lane.post_group(self, (width, height), post_source, prepared.post_lut.as_ref());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nsh-motion-3d post"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4545,11 +4596,27 @@ impl Lane {
         })
     }
 
-    fn post_group(&mut self, renderer: &GpuRenderer, size: (u32, u32), source: &wgpu::TextureView) -> wgpu::BindGroup {
-        if let Some(group) = self.post_groups.get(&size) {
+    fn post_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        size: (u32, u32),
+        source: &wgpu::TextureView,
+        lut: Option<&([u8; 32], Weak<Lut3D>, wgpu::TextureView)>,
+    ) -> wgpu::BindGroup {
+        let key = (size.0, size.1, lut.map_or([0u8; 32], |(hash, _, _)| *hash));
+        if let Some((held, group)) = self.post_groups.get(&key)
+            && held.as_ref().is_none_or(|weak| weak.strong_count() > 0)
+        {
             return group.clone();
         }
+        if self.post_groups.len() >= MAX_TARGETS * 2 {
+            self.post_groups.retain(|_, (held, _)| held.as_ref().is_none_or(|weak| weak.strong_count() > 0));
+        }
         let buffer = self.post_buffer(&renderer.device).clone();
+        let (held, lut_view) = match lut {
+            Some((_, weak, view)) => (Some(weak.clone()), view),
+            None => (None, &renderer.no_lut),
+        };
         let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nsh-motion-3d post"),
             layout: &renderer.post_layout,
@@ -4557,9 +4624,10 @@ impl Lane {
                 wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(source) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(lut_view) },
             ],
         });
-        self.post_groups.insert(size, group.clone());
+        self.post_groups.insert(key, (held, group.clone()));
         group
     }
 }
@@ -4581,6 +4649,10 @@ impl Cache {
         if self.env_maps.len() >= self.prune_env_maps_at.max(FIRST_PRUNE) {
             self.env_maps.retain(|_, (map, _)| map.strong_count() > 0);
             self.prune_env_maps_at = (self.env_maps.len() * 2).max(FIRST_PRUNE);
+        }
+        if self.luts.len() >= self.prune_luts_at.max(FIRST_PRUNE) {
+            self.luts.retain(|_, (lut, _)| lut.strong_count() > 0);
+            self.prune_luts_at = (self.luts.len() * 2).max(FIRST_PRUNE);
         }
     }
 
@@ -4650,6 +4722,20 @@ impl Cache {
         let env = GpuEnv { view: view.clone(), tone_group };
         self.env_maps.insert(Arc::as_ptr(map) as usize, (Arc::downgrade(map), env.clone()));
         env
+    }
+
+    fn get_lut(&self, lut: &Arc<Lut3D>) -> Option<wgpu::TextureView> {
+        let (held, view) = self.luts.get(&lut.hash)?;
+        (held.strong_count() > 0).then(|| view.clone())
+    }
+
+    fn lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lut: &Arc<Lut3D>) -> wgpu::TextureView {
+        if let Some(existing) = self.get_lut(lut) {
+            return existing;
+        }
+        let view = upload_lut(device, queue, lut);
+        self.luts.insert(lut.hash, (Arc::downgrade(lut), view.clone()));
+        view
     }
 
     fn sampler_by_key(&mut self, device: &wgpu::Device, key: SamplerKey) -> wgpu::Sampler {
@@ -4882,6 +4968,37 @@ fn upload_env(device: &wgpu::Device, queue: &wgpu::Queue, map: &EnvMap) -> wgpu:
         );
     }
     texture.create_view(&Default::default())
+}
+
+fn upload_lut(device: &wgpu::Device, queue: &wgpu::Queue, lut: &Lut3D) -> wgpu::TextureView {
+    let side = lut.size as u32;
+    let size = wgpu::Extent3d { width: side, height: side, depth_or_array_layers: side };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nsh-motion-3d post lut"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let data: Vec<f32> = lut.data.iter().flat_map(|c| [c.x, c.y, c.z, 1.0]).collect();
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&data),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 16), rows_per_image: Some(side) },
+        size,
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D3),
+        ..Default::default()
+    })
 }
 
 fn to_f16(value: f32) -> u16 {
@@ -5581,7 +5698,14 @@ fn shadow_set(scene: &Scene, boxes: &[BoundBox], stride: u64) -> Result<Option<S
                 size: plan.size as u32,
                 texel: plan.texel,
                 depth_bias: plan.depth_bias,
-                bounds: texel_bounds(view_projection, plan.depth_bias, &casters, plan.size as f32, plan.softness),
+                bounds: texel_bounds(
+                    view_projection,
+                    plan.depth_bias,
+                    &casters,
+                    plan.size as f32,
+                    plan.softness,
+                    plan.shadow_radius,
+                ),
             });
             let at = (first + face) * stride as usize;
             bytes[at..at + SHADOW_LAYER_BYTES as usize]
@@ -5593,6 +5717,7 @@ fn shadow_set(scene: &Scene, boxes: &[BoundBox], stride: u64) -> Result<Option<S
             size: plan.size as f32,
             softness: plan.softness,
             strength: plan.strength,
+            radius: plan.shadow_radius,
         });
     }
     let size = layers.iter().map(|layer| layer.size).max().unwrap_or(1).next_power_of_two();
@@ -5605,6 +5730,7 @@ fn texel_bounds(
     casters: &[&BoundBox],
     size: f32,
     softness: f32,
+    shadow_radius: f32,
 ) -> [f32; 4] {
     let mut min_u = size;
     let mut min_v = size;
@@ -5632,7 +5758,7 @@ fn texel_bounds(
     if !in_front {
         return [0.0, 0.0, size, size];
     }
-    let pad = 2.5 * softness.max(1.0);
+    let pad = 2.5 * softness.max(1.0) + if shadow_radius > 0.0 { shadow::pcss_max_radius(size) } else { 0.0 };
     [(min_u - pad).max(0.0), (min_v - pad).max(0.0), (max_u + pad).min(size), (max_v + pad).min(size)]
 }
 
@@ -5849,9 +5975,9 @@ fn frame_uniform_with(
     for (index, light) in scene.lights.iter().enumerate() {
         let radiance = light.color * light.intensity;
         let shadow = shadows.and_then(|set| set.lights.iter().find(|entry| entry.light == index));
-        let slot = match shadow {
-            Some(entry) => [entry.first as f32, entry.size, entry.softness, entry.strength],
-            None => [-1.0, 0.0, 0.0, 0.0],
+        let (slot, radius) = match shadow {
+            Some(entry) => ([entry.first as f32, entry.size, entry.softness, entry.strength], entry.radius),
+            None => ([-1.0, 0.0, 0.0, 0.0], 0.0),
         };
         match light.kind {
             LightKind::Ambient => {
@@ -5867,14 +5993,14 @@ fn frame_uniform_with(
                 lights.f32s(&slot);
             }
             LightKind::Directional => {
-                lights.f32s(&[0.0, 0.0, 0.0, 0.0]);
+                lights.f32s(&[0.0, 0.0, radius, 0.0]);
                 lights.vec4((light.position - light.target).normalize_or(Vec3::Y).extend(0.0));
                 lights.vec4(radiance.extend(0.0));
                 lights.f32s(&[0.0; 8]);
                 lights.f32s(&slot);
             }
             LightKind::Point => {
-                lights.f32s(&[1.0, 0.0, 0.0, 0.0]);
+                lights.f32s(&[1.0, 0.0, radius, 0.0]);
                 lights.vec4(light.position.extend(1.0));
                 lights.vec4(radiance.extend(0.0));
                 lights.f32s(&[0.0; 8]);
@@ -5882,7 +6008,7 @@ fn frame_uniform_with(
             }
             LightKind::Spot { cone_degrees } => {
                 let cone = cone_degrees.to_radians();
-                lights.f32s(&[1.0, 1.0, 0.0, 0.0]);
+                lights.f32s(&[1.0, 1.0, radius, 0.0]);
                 lights.vec4(light.position.extend(1.0));
                 lights.vec4(radiance.extend(0.0));
                 lights.vec4((light.target - light.position).normalize_or(Vec3::NEG_Y).extend(0.0));
@@ -5995,12 +6121,19 @@ fn dof_uniform(dof: Dof, camera: &crate::scene::Camera, viewport_height: f32) ->
     out
 }
 
-fn post_uniform(post: PostFx, size: (u32, u32)) -> [u8; POST_BYTES] {
+fn post_uniform(post: &PostFx, size: (u32, u32)) -> [u8; POST_BYTES] {
     let mut out = [0u8; POST_BYTES];
     let mut w = SliceBytes::new(&mut out);
     w.f32s(&[post.vignette, post.chromatic_aberration, post.saturation, post.contrast]);
     w.f32s(&[post.grain]);
     w.u32s(&[post.grain_seed, size.0, size.1]);
+    if let Some(lut) = post.lut.as_deref().filter(|_| post.lut_intensity > 0.0) {
+        let inv_span = Vec3::ONE / (lut.domain_max - lut.domain_min);
+        w.vec4(lut.domain_min.extend(post.lut_intensity));
+        w.vec4(inv_span.extend(lut.size as f32));
+    } else {
+        w.f32s(&[0.0; 8]);
+    }
     out
 }
 
