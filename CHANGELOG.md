@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
+- `nsh-motion-3d` & `nsh-motion`: `Texture` (`offset`, `rotation` in radians, `with_offset`, `with_rotation`), `TextureSource3D` (`{ src | svg | scene, repeat?, offset?, rotation? }`), `svgTexture`, and `sceneTexture` support UV `offset` and `rotation` across all five PBR map slots (`map`, `emissiveMap`, `normalMap`, `roughnessMap`/`metalRoughMap`, `aoMap`) on both the CPU rasterizer and GPU renderer (`rot(uv * repeat) + offset` around `(0, 0)`, identity bit-identical when omitted, finite validation in TSX/JSON/Rust).
 - `nsh-motion-3d` & `nsh-motion`: `Material` adds `clip_plane: Option<Vec4>` (`Material3D.clipPlane?: [number, number, number, number] | null`) for world-space cross-section cutaways and reveals (`dot(n, worldPos) + d < 0` discarded across opaque, transparent, wireframe, shadow-catcher, and shadow-map passes on both CPU and GPU, with `None`/`null` bit-identical to baseline).
 - `nsh-motion-3d` & `nsh-motion`: added `"tetrahedron"`, `"octahedron"`, and `"dodecahedron"` Platonic solid primitives (`args = [radius, detail]`, matching `icosahedron` with sphere subdivision and outward winding) in `geometry.rs` and `tsx/three.tsx`, plus `catmullRom3` (deterministic centripetal Catmull-Rom spline sampler) and `fitCamera` (bounding-box perspective framing helper) exported from `tsx/three.tsx`.
-
 - `nsh-motion`: `preview --exact` (the web studio) is marked legacy and deprecated and is no longer maintained; native `nsh-motion preview` is the only maintained studio. `preview --exact` prints a deprecation warning to stderr on startup and marks `--exact` legacy and deprecated in `--help`.
 - Dependencies: NSH crates are bumped from 0.10.0 to 0.10.1 from crates.io (`Cargo.toml` and `examples/rust-badge/native/Cargo.toml`); `nsh-webgpu` remains at `SuperNSH/webgpu` `0d21e254`, whose `nsh-core 0.10.0` requirement accepts 0.10.1, so one copy of `nsh-core` links with no `[patch.crates-io]` and no `wgpu@29`.
 

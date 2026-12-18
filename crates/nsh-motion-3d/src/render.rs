@@ -203,6 +203,7 @@ fn ingest_mesh(
 fn ingest(object: &Object, eye: Vec3, materials: &mut Vec<Material>, triangles: &mut Vec<WTri>) -> Result<()> {
     match object {
         Object::Mesh { mesh, matrix, material } => {
+            material.check()?;
             let mut mat = material.clone();
             if let Some(plane) = mat.clip_plane {
                 mat.clip_plane = Some(check_clip_plane(plane)?);
@@ -213,6 +214,7 @@ fn ingest(object: &Object, eye: Vec3, materials: &mut Vec<Material>, triangles: 
         }
         Object::InstancedMesh { mesh, matrix, material, instances } => {
             check_transform(matrix)?;
+            material.check()?;
             if instances.is_empty() {
                 return Ok(());
             }

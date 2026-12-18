@@ -32,9 +32,9 @@ export type SvgEmbed3D = string | { scene: Scene3DDesc | string; width: number; 
 
 export type TextureSource3D =
   | string
-  | { src: string; repeat?: Vec2 }
-  | { svg: string; width: number; height: number; embeds?: Record<string, SvgEmbed3D>; repeat?: Vec2 }
-  | { scene: Scene3DDesc | string; width: number; height: number; repeat?: Vec2 };
+  | { src: string; repeat?: Vec2; offset?: Vec2; rotation?: number }
+  | { svg: string; width: number; height: number; embeds?: Record<string, SvgEmbed3D>; repeat?: Vec2; offset?: Vec2; rotation?: number }
+  | { scene: Scene3DDesc | string; width: number; height: number; repeat?: Vec2; offset?: Vec2; rotation?: number };
 
 export type Material3D = {
   color?: string;
@@ -582,8 +582,17 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
   if (source === undefined || source === null) return null;
   if (typeof source === "string") return source;
   const repeat = source.repeat === undefined || source.repeat === null ? undefined : vec2(component, `${prop} repeat`, source.repeat);
+  const offset = source.offset === undefined || source.offset === null ? undefined : vec2(component, `${prop} offset`, source.offset);
+  const rotation =
+    source.rotation === undefined || source.rotation === null
+      ? undefined
+      : finite(component, `${prop} rotation`, source.rotation);
   if ("src" in source) {
-    return repeat === undefined ? { src: source.src } : { src: source.src, repeat };
+    const out: Record<string, unknown> = { src: source.src };
+    if (repeat !== undefined) out.repeat = repeat;
+    if (offset !== undefined) out.offset = offset;
+    if (rotation !== undefined) out.rotation = rotation;
+    return out;
   }
   if ("svg" in source) {
     const width = integer(component, `${prop} width`, source.width);
@@ -605,6 +614,8 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
       out.embeds = embeds;
     }
     if (repeat !== undefined) out.repeat = repeat;
+    if (offset !== undefined) out.offset = offset;
+    if (rotation !== undefined) out.rotation = rotation;
     return out;
   }
   if ("scene" in source) {
@@ -616,6 +627,8 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
       height,
     };
     if (repeat !== undefined) out.repeat = repeat;
+    if (offset !== undefined) out.offset = offset;
+    if (rotation !== undefined) out.rotation = rotation;
     return out;
   }
   throw new Error(`${component}: ${prop} must be a string or { src | svg | scene } object`);
@@ -1461,15 +1474,17 @@ export function svgTexture(
   svg: string,
   width: number,
   height: number,
-  options: { embeds?: Record<string, SvgEmbed3D>; repeat?: Vec2 } = {},
+  options: { embeds?: Record<string, SvgEmbed3D>; repeat?: Vec2; offset?: Vec2; rotation?: number } = {},
 ): TextureSource3D {
-  const out: { svg: string; width: number; height: number; embeds?: Record<string, SvgEmbed3D>; repeat?: Vec2 } = {
+  const out: { svg: string; width: number; height: number; embeds?: Record<string, SvgEmbed3D>; repeat?: Vec2; offset?: Vec2; rotation?: number } = {
     svg,
     width,
     height,
   };
   if (options.embeds !== undefined) out.embeds = options.embeds;
   if (options.repeat !== undefined) out.repeat = options.repeat;
+  if (options.offset !== undefined) out.offset = options.offset;
+  if (options.rotation !== undefined) out.rotation = options.rotation;
   return out;
 }
 
@@ -1477,14 +1492,16 @@ export function sceneTexture(
   scene: Scene3DDesc | string,
   width: number,
   height: number,
-  options: { repeat?: Vec2 } = {},
+  options: { repeat?: Vec2; offset?: Vec2; rotation?: number } = {},
 ): TextureSource3D {
-  const out: { scene: Scene3DDesc | string; width: number; height: number; repeat?: Vec2 } = {
+  const out: { scene: Scene3DDesc | string; width: number; height: number; repeat?: Vec2; offset?: Vec2; rotation?: number } = {
     scene: typeof scene === "string" ? scene : sceneDesc(scene),
     width,
     height,
   };
   if (options.repeat !== undefined) out.repeat = options.repeat;
+  if (options.offset !== undefined) out.offset = options.offset;
+  if (options.rotation !== undefined) out.rotation = options.rotation;
   return out;
 }
 

@@ -34,6 +34,11 @@ struct Draw {
     coat: vec4f,
     uv_repeat_0: vec4f,
     uv_repeat_1: vec4f,
+    uv_xform_albedo: vec4f,
+    uv_xform_emissive: vec4f,
+    uv_xform_normal: vec4f,
+    uv_xform_roughness: vec4f,
+    uv_xform_ao: vec4f,
     flags: vec4u,
     clip_plane: vec4f,
 }
@@ -671,10 +676,22 @@ fn edge_distance(weight: f32) -> f32 {
     return weight / max(gradient, 1e-8);
 }
 
+fn transform_uv(safe_uv: vec2f, repeat: vec2f, xform: vec4f) -> vec2f {
+    let scaled = safe_uv * repeat;
+    if xform.x == 0.0 && xform.y == 0.0 && xform.z == 1.0 && xform.w == 0.0 {
+        return scaled;
+    }
+    return vec2f(
+        scaled.x * xform.z - scaled.y * xform.w + xform.x,
+        scaled.x * xform.w + scaled.y * xform.z + xform.y,
+    );
+}
+
 fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
     var albedo = draw.color.xyz * input.color.xyz;
     if (draw.flags.w & 1u) != 0u {
-        let uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38)) * draw.uv_repeat_0.xy;
+        let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+        let uv = transform_uv(safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
         let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);
         albedo *= texel.xyz;
     }
@@ -890,7 +907,8 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
     var albedo = draw.color.xyz * input.color.xyz;
     var alpha = draw.color.w * input.color.w;
     if (draw.flags.w & 1u) != 0u {
-        let uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38)) * draw.uv_repeat_0.xy;
+        let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+        let uv = transform_uv(safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
         let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);
         albedo *= texel.xyz;
         alpha *= texel.w;
@@ -1004,7 +1022,8 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
     var albedo = draw.color.xyz * input.color.xyz;
     var alpha = draw.color.w * input.color.w;
     if (draw.flags.w & 1u) != 0u {
-        let texel = textureSampleLevel(albedo_map, albedo_sampler, safe_uv * draw.uv_repeat_0.xy, 0.0);
+        let uv = transform_uv(safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
+        let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);
         albedo *= texel.xyz;
         alpha *= texel.w;
     }
@@ -1040,13 +1059,15 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
     var shaded = albedo;
     if !wireframe {
         if (draw.flags.w & 64u) != 0u {
-            let n_sample = textureSampleLevel(normal_map, normal_sampler, safe_uv * draw.uv_repeat_1.xy, 0.0).xyz;
+            let uv = transform_uv(safe_uv, draw.uv_repeat_1.xy, draw.uv_xform_normal);
+            let n_sample = textureSampleLevel(normal_map, normal_sampler, uv, 0.0).xyz;
             normal = perturb_normal(dp1, dp2, duv1, duv2, normal, n_sample);
         }
         var metalness = draw.surface.x;
         var roughness = draw.surface.y;
         if (draw.flags.w & 128u) != 0u {
-            let r_sample = textureSampleLevel(roughness_map, roughness_sampler, safe_uv * draw.uv_repeat_1.zw, 0.0);
+            let uv = transform_uv(safe_uv, draw.uv_repeat_1.zw, draw.uv_xform_roughness);
+            let r_sample = textureSampleLevel(roughness_map, roughness_sampler, uv, 0.0);
             roughness *= r_sample.y;
             if (draw.flags.w & 256u) != 0u {
                 metalness *= r_sample.z;
@@ -1054,11 +1075,13 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
         }
         var emissive = draw.emissive.xyz;
         if (draw.flags.w & 32u) != 0u {
-            emissive *= textureSampleLevel(emissive_map, emissive_sampler, safe_uv * draw.uv_repeat_0.zw, 0.0).xyz;
+            let uv = transform_uv(safe_uv, draw.uv_repeat_0.zw, draw.uv_xform_emissive);
+            emissive *= textureSampleLevel(emissive_map, emissive_sampler, uv, 0.0).xyz;
         }
         var ao = 1.0;
         if (draw.flags.w & 512u) != 0u {
-            ao = textureSampleLevel(ao_map, ao_sampler, safe_uv * draw.coat.zw, 0.0).x;
+            let uv = transform_uv(safe_uv, draw.coat.zw, draw.uv_xform_ao);
+            ao = textureSampleLevel(ao_map, ao_sampler, uv, 0.0).x;
         }
         let receive = (draw.flags.w & 4u) == 0u;
         shaded = shade(

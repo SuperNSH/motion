@@ -563,3 +563,74 @@ fn invalid_clip_plane_in_tsx_fails_naming_clip_plane() {
         assert!(msg.contains("clipPlane"), "expected clipPlane in TSX error for {bad}, got: {msg}");
     }
 }
+
+#[test]
+fn reactive_texture_uv_offset_and_rotation_animate_across_frames_with_parity() {
+    let still_at = |frame: u32, renderer: Renderer| -> (usize, Vec<u8>) {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("uv.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/uv_transform.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).expect("renders");
+        decode_still(&out)
+    };
+
+    let (w, f0_cpu) = still_at(0, Renderer::Cpu);
+    let (_, f1_cpu) = still_at(1, Renderer::Cpu);
+    let (_, f2_cpu) = still_at(2, Renderer::Cpu);
+    let (_, f3_cpu) = still_at(3, Renderer::Cpu);
+
+    assert!(pixel_at(w, &f0_cpu, 50, 90)[0] > 200 && pixel_at(w, &f0_cpu, 50, 90)[1] < 30, "f0 bottom-left red");
+    assert!(pixel_at(w, &f0_cpu, 110, 90)[1] > 200 && pixel_at(w, &f0_cpu, 110, 90)[0] < 30, "f0 bottom-right green");
+    assert!(pixel_at(w, &f0_cpu, 50, 30)[2] > 200 && pixel_at(w, &f0_cpu, 50, 30)[0] < 30, "f0 top-left blue");
+
+    assert!(
+        pixel_at(w, &f1_cpu, 50, 90)[1] > 200 && pixel_at(w, &f1_cpu, 50, 90)[0] < 30,
+        "f1 offset shifts green to bottom-left"
+    );
+    assert!(
+        pixel_at(w, &f1_cpu, 110, 90)[0] > 200 && pixel_at(w, &f1_cpu, 110, 90)[1] < 30,
+        "f1 offset wraps red to bottom-right"
+    );
+
+    assert!(
+        pixel_at(w, &f2_cpu, 50, 90)[1] > 200 && pixel_at(w, &f2_cpu, 50, 90)[0] < 30,
+        "f2 rotation puts green at bottom-left"
+    );
+    assert!(
+        pixel_at(w, &f2_cpu, 110, 90)[0] > 200 && pixel_at(w, &f2_cpu, 110, 90)[1] > 200,
+        "f2 rotation puts yellow at bottom-right"
+    );
+    assert!(
+        pixel_at(w, &f2_cpu, 50, 30)[0] > 200 && pixel_at(w, &f2_cpu, 50, 30)[1] < 30,
+        "f2 rotation puts red at top-left"
+    );
+    assert!(
+        pixel_at(w, &f2_cpu, 110, 30)[2] > 200 && pixel_at(w, &f2_cpu, 110, 30)[0] < 30,
+        "f2 rotation puts blue at top-right"
+    );
+
+    if cfg!(target_os = "macos") {
+        for (frame, cpu) in [(0, &f0_cpu), (1, &f1_cpu), (2, &f2_cpu), (3, &f3_cpu)] {
+            let (_, gpu) = still_at(frame, Renderer::Gpu);
+            let db = psnr(cpu, &gpu);
+            assert!(db >= 40.0, "frame {frame} UV transform GPU matches CPU: {db:.2} dB");
+        }
+    }
+
+    let one = video_hashes("uv_transform.tsx", "uv-transform", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("uv_transform.tsx", "uv-transform", 4), "uv_transform 1T == 4T");
+
+    let bad_offset = still_of("uv_transform.tsx", Some(json!({ "badOffset": true })), 0)
+        .expect_err("non-finite offset fails")
+        .to_string();
+    assert!(bad_offset.contains("offset") && bad_offset.contains("finite"), "{bad_offset}");
+
+    let bad_rotation = still_of("uv_transform.tsx", Some(json!({ "badRotation": true })), 0)
+        .expect_err("non-finite rotation fails")
+        .to_string();
+    assert!(bad_rotation.contains("rotation") && bad_rotation.contains("finite"), "{bad_rotation}");
+}

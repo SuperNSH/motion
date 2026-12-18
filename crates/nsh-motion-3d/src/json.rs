@@ -646,12 +646,20 @@ fn texture_field(
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let (base, repeat) = match value {
-        Value::String(src) => (load_texture_src(src, linear, assets)?, Vec2::ONE),
+    let (base, repeat, offset, rotation) = match value {
+        Value::String(src) => (load_texture_src(src, linear, assets)?, Vec2::ONE, Vec2::ZERO, 0.0),
         Value::Object(fields) => {
             let repeat = match fields.get("repeat").filter(|v| !v.is_null()) {
                 Some(v) => vec2_pair(Some(v), &format!("{what} repeat"))?,
                 None => Vec2::ONE,
+            };
+            let offset = match fields.get("offset").filter(|v| !v.is_null()) {
+                Some(v) => vec2_pair(Some(v), &format!("{what} offset"))?,
+                None => Vec2::ZERO,
+            };
+            let rotation = match fields.get("rotation").filter(|v| !v.is_null()) {
+                Some(v) => number(Some(v), &format!("{what} rotation"))?,
+                None => 0.0,
             };
             let tex = if let Some(src) = fields.get("src").and_then(Value::as_str) {
                 load_texture_src(src, linear, assets)?
@@ -673,16 +681,24 @@ fn texture_field(
             } else {
                 return Err(Error::new(format!("{what} object must have src, svg, or scene")));
             };
-            (tex, repeat)
+            (tex, repeat, offset, rotation)
         }
         _ => return Err(Error::new(format!("{what} must be a string or texture spec object"))),
     };
     let needs_linear = linear && !base.linear;
     let needs_repeat = repeat != base.repeat;
-    let final_tex = if needs_linear || needs_repeat {
+    let needs_offset = offset != base.offset;
+    let needs_rotation = rotation != base.rotation;
+    let final_tex = if needs_linear || needs_repeat || needs_offset || needs_rotation {
         let mut t = if needs_linear { base.as_linear_data() } else { (*base).clone() };
         if needs_repeat {
             t = t.with_repeat(repeat);
+        }
+        if needs_offset {
+            t = t.with_offset(offset);
+        }
+        if needs_rotation {
+            t = t.with_rotation(rotation);
         }
         Arc::new(t)
     } else {
@@ -1128,7 +1144,7 @@ fn color4(value: Option<&Value>, what: &str) -> Result<Vec4> {
 
 fn number(value: Option<&Value>, what: &str) -> Result<f32> {
     match value.and_then(Value::as_f64) {
-        Some(number) if number.is_finite() => Ok(number as f32),
+        Some(number) if number.is_finite() && (number as f32).is_finite() => Ok(number as f32),
         _ => Err(Error::new(format!(
             "{what} must be a finite number, not {}",
             value.map_or("nothing".to_owned(), Value::to_string)
@@ -1563,5 +1579,79 @@ mod tests {
         assert!(
             error(r#""animationTime":0,"animationLoop":"yes""#).contains("model animationLoop must be true or false")
         );
+    }
+
+    #[test]
+    fn texture_uv_offset_and_rotation_parse_and_reject_invalid_values() -> Result<()> {
+        let json = format!(
+            r#"{{
+                "camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},
+                "objects":[{{
+                    "kind":"mesh","component":"Mesh","geometry":"plane","args":[1,1],"matrix":{IDENTITY_M},
+                    "material":{{
+                        "map":{{"svg":"<svg/>","width":16,"height":16,"repeat":[2,3],"offset":[0.25,-0.5],"rotation":1.5}},
+                        "emissiveMap":{{"scene":{{"camera":{{}}}},"width":16,"height":16,"offset":[0.1,0.2],"rotation":0.5}},
+                        "normalMap":{{"src":"n.png","offset":[0.5,0.25],"rotation":-0.75}}
+                    }}
+                }}]
+            }}"#
+        );
+        struct TexAssets;
+
+        impl Assets for TexAssets {
+            fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
+                Err(Error::new(format!("no model {src}")))
+            }
+
+            fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
+                Ok(Arc::new(Texture::from_srgb_rgba8(1, 1, &[200, 100, 50, 255])?))
+            }
+
+            fn svg_texture(
+                &mut self,
+                _svg: &str,
+                _width: u32,
+                _height: u32,
+                _embeds: &[(String, SvgEmbed)],
+            ) -> Result<Arc<Texture>> {
+                Ok(Arc::new(Texture::from_srgb_rgba8(1, 1, &[10, 200, 30, 255])?))
+            }
+
+            fn scene_texture(&mut self, _scene_json: &str, _width: u32, _height: u32) -> Result<Arc<Texture>> {
+                Ok(Arc::new(Texture::from_srgb_rgba8(1, 1, &[30, 40, 220, 255])?))
+            }
+        }
+
+        let mut assets = TexAssets;
+        let scene = parse_scene(&json, &mut assets)?;
+        let Object::Mesh { material, .. } = &scene.objects[0] else {
+            panic!("mesh");
+        };
+        let map = material.texture.as_ref().unwrap();
+        assert_eq!(map.repeat, Vec2::new(2.0, 3.0));
+        assert_eq!(map.offset, Vec2::new(0.25, -0.5));
+        assert!((map.rotation - 1.5).abs() < 1e-6);
+
+        let emissive = material.emissive_map.as_ref().unwrap();
+        assert_eq!(emissive.offset, Vec2::new(0.1, 0.2));
+        assert!((emissive.rotation - 0.5).abs() < 1e-6);
+
+        let normal = material.normal_map.as_ref().unwrap();
+        assert_eq!(normal.offset, Vec2::new(0.5, 0.25));
+        assert!((normal.rotation + 0.75).abs() < 1e-6);
+
+        for (bad_map, expected) in [
+            (r#"{"src":"n.png","offset":["bad",0]}"#, "material map offset must be a finite number"),
+            (r#"{"src":"n.png","offset":[1e40,0]}"#, "material map offset must be a finite number"),
+            (r#"{"src":"n.png","rotation":"bad"}"#, "material map rotation must be a finite number"),
+            (r#"{"src":"n.png","rotation":1e40}"#, "material map rotation must be a finite number"),
+        ] {
+            let bad_json = format!(
+                r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},"objects":[{{"kind":"mesh","component":"Mesh","geometry":"plane","args":[1,1],"matrix":{IDENTITY_M},"material":{{"map":{bad_map}}}}}]}}"#
+            );
+            let err = parse_scene(&bad_json, &mut assets).expect_err("invalid uv transform").to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+        Ok(())
     }
 }
