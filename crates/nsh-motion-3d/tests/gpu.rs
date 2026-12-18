@@ -7,7 +7,7 @@ use nsh_motion_3d::gpu::{GpuRenderer, render_gpu};
 use nsh_motion_3d::{
     AlphaMode, Blending, Bloom, Dof, Environment, Fog, FontBook, Image, Instance, Light, LightKind, Material, Mesh,
     Object, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh,
-    primitive, render, srgb_color, text_mesh,
+    parse_scene, primitive, render, srgb_color, text_mesh,
 };
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -1838,5 +1838,74 @@ fn the_gpu_renderer_matches_the_cpu_on_height_fog_and_is_deterministic() -> Resu
     invalid.fog = Some(Fog::Height { density: 0.4, base_y: 0.0, falloff: 0.0, color: Vec3::ONE });
     let err = renderer.encode_and_submit(&invalid, 32, 32).expect_err("GPU rejects invalid height fog");
     assert!(err.message().contains("fog") && err.message().contains("Scene3D"), "{}", err.message());
+    Ok(())
+}
+
+#[test]
+fn edges_json_renders_with_cpu_gpu_parity_and_determinism() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    struct EmptyAssets;
+    impl nsh_motion_3d::Assets for EmptyAssets {
+        fn model(&mut self, src: &str) -> Result<Arc<Vec<nsh_motion_3d::ModelPart>>> {
+            Err(nsh_motion_3d::Error::new(format!("no model {src}")))
+        }
+
+        fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+            Err(nsh_motion_3d::Error::new(format!("no texture {src}")))
+        }
+    }
+    let json = r#"{
+        "camera":{"position":[2.4,1.8,3.2],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100},
+        "background":[0.02,0.03,0.05,1],
+        "environment":"none",
+        "toneMapping":"linear",
+        "antialias":2,
+        "objects":[
+            {"kind":"mesh","geometry":"box","args":[1.2,1.2,1.2],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,-0.9,0,0,1],"material":{"color":[0.05,0.07,0.1,1],"unlit":true}},
+            {"kind":"edges","geometry":"box","args":[1.2,1.2,1.2],"threshold":15,"color":[1,1,1,1],"width":0.03,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,-0.9,0,0,1]},
+            {"kind":"mesh","geometry":"cylinder","args":[0.5,1.2],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0.9,0,0,1],"material":{"color":[0.05,0.07,0.1,1],"unlit":true}},
+            {"kind":"edges","geometry":"cylinder","args":[0.5,1.2],"threshold":15,"color":[0.2,0.8,1,0.75],"width":0.025,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0.9,0,0,1]}
+        ]
+    }"#;
+    let mut base_json = serde_json::from_str::<serde_json::Value>(json).expect("json");
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    for (aa, min_db) in [(1u32, 45.0), (4u32, 40.0)] {
+        base_json["antialias"] = serde_json::json!(aa);
+        let scene = Arc::new(nsh_motion_3d::parse_scene(&base_json.to_string(), &mut EmptyAssets)?);
+        let cpu1 = render(&scene, 240, 180, 1)?;
+        let cpu4 = render(&scene, 240, 180, 4)?;
+        assert_eq!(cpu1.rgba, cpu4.rgba, "edges aa={aa} CPU 1T == 4T");
+        let gpu = renderer.encode_and_submit(&scene, 240, 180)?.read(&device, &queue)?;
+        let (db, similar) = (psnr(&cpu1.rgba, &gpu.rgba), ssim(&cpu1.rgba, &gpu.rgba, 240, 180));
+        eprintln!("edges aa={aa} CPU vs GPU: {db:.2} dB, SSIM {similar:.5}");
+        assert!(db >= min_db && similar >= 0.99, "edges aa={aa} parity: {db:.2} dB, SSIM {similar:.5}");
+    }
+    base_json["antialias"] = serde_json::json!(4);
+    let scene = Arc::new(nsh_motion_3d::parse_scene(&base_json.to_string(), &mut EmptyAssets)?);
+    let gpu = renderer.encode_and_submit(&scene, 240, 180)?.read(&device, &queue)?;
+
+    let gpu_hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (renderer, scene) = (renderer.clone(), scene.clone());
+                let (device, queue) = (&device, &queue);
+                scope.spawn(move || {
+                    blake3::hash(
+                        &renderer
+                            .encode_and_submit(&scene, 240, 180)
+                            .expect("encodes")
+                            .read(device, queue)
+                            .expect("read")
+                            .rgba,
+                    )
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("thread")).collect()
+    });
+    let expected = blake3::hash(&gpu.rgba);
+    assert!(gpu_hashes.iter().all(|h| *h == expected), "edges GPU 1T == 4T deterministic");
     Ok(())
 }

@@ -128,12 +128,15 @@ fn scene_error(error: Error) -> Error {
     Error::new(format!("Scene3D: {}", error.message()))
 }
 
+const MAX_EDGE_SEGMENTS: usize = 16_384;
+
 fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec<Object>) -> Result<()> {
     let fields = object(value, "object")?;
     let kind_name = fields.get("kind").and_then(Value::as_str);
     let component = fields.get("component").and_then(Value::as_str).unwrap_or(match kind_name {
         Some("points") => "Points3D",
         Some("sprite") => "Sprite3D",
+        Some("edges") => "Edges3D",
         _ => "Mesh",
     });
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
@@ -190,27 +193,10 @@ fn shapes(
     match text(fields.get("kind"), "object kind").map_err(fail)? {
         "mesh" => {
             let geometry_name = text(fields.get("geometry"), "geometry").map_err(fail)?;
-            let mut stack_args = [0.0f32; 8];
-            let heap_args: Vec<f32>;
-            let args: &[f32] = match fields.get("args") {
-                None | Some(Value::Null) => &[],
-                Some(value) => {
-                    let array = value
-                        .as_array()
-                        .ok_or_else(|| fail(Error::new("geometry args must be an array of numbers")))?;
-                    if array.len() <= stack_args.len() {
-                        for (dst, item) in stack_args.iter_mut().zip(array) {
-                            *dst = number(Some(item), "geometry args").map_err(fail)?;
-                        }
-                        &stack_args[..array.len()]
-                    } else {
-                        heap_args = numbers(Some(value), "geometry args").map_err(fail)?;
-                        &heap_args
-                    }
-                }
-            };
-            let key = MeshKey::primitive(geometry_name, args);
-            let mut mesh = assets.mesh(key, &mut || geometry::primitive(geometry_name, args)).map_err(fail)?;
+            let mut mesh = with_primitive_args(fields, &fail, |args| {
+                let key = MeshKey::primitive(geometry_name, args);
+                assets.mesh(key, &mut || geometry::primitive(geometry_name, args)).map_err(&fail)
+            })?;
             if let Some(colors_val) = fields.get("colors").filter(|v| !v.is_null()) {
                 let colors = rgba_list(colors_val, "mesh colors").map_err(fail)?;
                 let mut cloned = (*mesh).clone();
@@ -500,6 +486,75 @@ fn shapes(
             });
             Ok(())
         }
+        "edges" => {
+            let geometry_name = match fields.get("geometry").filter(|v| !v.is_null()) {
+                Some(v) => Some(text(Some(v), "edges geometry").map_err(fail)?),
+                None => None,
+            };
+            let src = match fields.get("src").filter(|v| !v.is_null()) {
+                Some(v) => Some(text(Some(v), "edges src").map_err(fail)?),
+                None => None,
+            };
+            if geometry_name.is_some() == src.is_some() {
+                return Err(fail(Error::new("give exactly one of geometry or src")));
+            }
+            let threshold = match fields.get("threshold").filter(|v| !v.is_null()) {
+                Some(v) => number(Some(v), "edges threshold").map_err(fail)?,
+                None => 15.0,
+            };
+            if !(threshold.is_finite() && (0.0..=180.0).contains(&threshold)) {
+                return Err(fail(Error::new(format!("threshold must be from 0 to 180, not {threshold}"))));
+            }
+            let width = match fields.get("width").filter(|v| !v.is_null()) {
+                Some(v) => positive(Some(v), "edges width").map_err(fail)?,
+                None => 0.02,
+            };
+            let base_color = match fields.get("color").filter(|v| !v.is_null()) {
+                Some(v) => color4(Some(v), "edges color").map_err(fail)?,
+                None => Vec4::ONE,
+            };
+            let opacity = match fields.get("opacity").filter(|v| !v.is_null()) {
+                Some(v) => unit(Some(v), "edges opacity").map_err(fail)?,
+                None => 1.0,
+            };
+            let color = Vec4::new(base_color.x, base_color.y, base_color.z, base_color.w * opacity);
+            let wrap_edges_err = |err: Error| {
+                if err.message().starts_with(&format!("{component}:")) { err } else { fail(err) }
+            };
+            let mut segments: Vec<[Vec3; 2]> = Vec::new();
+            if let Some(name) = geometry_name {
+                let mesh = with_primitive_args(fields, &fail, |args| {
+                    let key = MeshKey::primitive(name, args);
+                    assets.mesh(key, &mut || geometry::primitive(name, args)).map_err(&fail)
+                })?;
+                segments = geometry::edges(&mesh, threshold).map_err(wrap_edges_err)?;
+                if segments.len() > MAX_EDGE_SEGMENTS {
+                    return Err(fail(Error::new(format!(
+                        "edge count {} exceeds limit {MAX_EDGE_SEGMENTS}",
+                        segments.len()
+                    ))));
+                }
+            } else if let Some(src) = src {
+                let parts = assets.model(src).map_err(fail)?;
+                for part in parts.iter() {
+                    if !part.matrix.is_finite() {
+                        return Err(fail(Error::new("a model part has a non-finite transform")));
+                    }
+                    let part_edges = geometry::edges(&part.mesh, threshold).map_err(wrap_edges_err)?;
+                    if segments.len() + part_edges.len() > MAX_EDGE_SEGMENTS {
+                        return Err(fail(Error::new(format!("edge count exceeds limit {MAX_EDGE_SEGMENTS}"))));
+                    }
+                    for [a, b] in part_edges {
+                        segments.push([part.matrix.transform_point3(a), part.matrix.transform_point3(b)]);
+                    }
+                }
+            }
+            out.reserve(segments.len());
+            for [a, b] in segments {
+                out.push(Object::Line { points: vec![a, b], width, color, matrix });
+            }
+            Ok(())
+        }
         "text" => {
             let content = text(fields.get("text"), "text").map_err(fail)?;
             let options = text_options(fields, assets).map_err(fail)?;
@@ -554,6 +609,32 @@ fn billboard_appearance(
     };
     let texture = texture_field(fields.get("map"), "map", false, assets)?;
     Ok((color, size_attenuation, blending, texture))
+}
+
+fn with_primitive_args<T>(
+    fields: &Map<String, Value>,
+    fail: &dyn Fn(Error) -> Error,
+    build: impl FnOnce(&[f32]) -> Result<T>,
+) -> Result<T> {
+    let mut stack_args = [0.0f32; 8];
+    let heap_args: Vec<f32>;
+    let args: &[f32] = match fields.get("args") {
+        None | Some(Value::Null) => &[],
+        Some(value) => {
+            let array =
+                value.as_array().ok_or_else(|| fail(Error::new("geometry args must be an array of numbers")))?;
+            if array.len() <= stack_args.len() {
+                for (dst, item) in stack_args.iter_mut().zip(array) {
+                    *dst = number(Some(item), "geometry args").map_err(fail)?;
+                }
+                &stack_args[..array.len()]
+            } else {
+                heap_args = numbers(Some(value), "geometry args").map_err(fail)?;
+                &heap_args
+            }
+        }
+    };
+    build(args)
 }
 
 fn extruded(
@@ -1977,6 +2058,88 @@ mod tests {
             let bad = format!(r#"{{{SCENE_HEAD},"objects":[{bad_obj}]}}"#);
             let err = parse_scene(&bad, &mut StubAssets).expect_err(label).to_string();
             assert!(err.contains("Sprite3D"), "error for {label} should name Sprite3D: {err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edges_json_parses_primitive_model_and_rejects_invalid_fields() -> Result<()> {
+        struct ModelAssets;
+        impl Assets for ModelAssets {
+            fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
+                if src == "cube.glb" {
+                    let mesh = Arc::new(geometry::primitive("box", &[1.0, 1.0, 1.0])?);
+                    return Ok(Arc::new(vec![ModelPart {
+                        mesh,
+                        material: Material::default(),
+                        matrix: Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+                    }]));
+                }
+                if src == "dense.glb" {
+                    let mut mesh = Mesh::default();
+                    let count = 17_000u32;
+                    for i in 0..count {
+                        let base = i * 3;
+                        let x = i as f32 * 0.01;
+                        mesh.positions.extend([
+                            Vec3::new(x, 0.0, 0.0),
+                            Vec3::new(x + 0.005, 0.0, 0.0),
+                            Vec3::new(x, 0.005, 0.0),
+                        ]);
+                        mesh.normals.extend([Vec3::Z; 3]);
+                        mesh.indices.extend([base, base + 1, base + 2]);
+                    }
+                    return Ok(Arc::new(vec![ModelPart {
+                        mesh: Arc::new(mesh),
+                        material: Material::default(),
+                        matrix: Mat4::IDENTITY,
+                    }]));
+                }
+                Err(Error::new(format!("no model {src}")))
+            }
+
+            fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+                Err(Error::new(format!("no texture {src}")))
+            }
+        }
+
+        let mut assets = ModelAssets;
+        let prim_json = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"edges","geometry":"box","args":[1,1,1],"threshold":15,"color":[1,0,0],"width":0.03,"opacity":0.5,"matrix":{IDENTITY_M}}}]}}"#
+        );
+        let prim_scene = parse_scene(&prim_json, &mut assets)?;
+        assert_eq!(prim_scene.objects.len(), 12);
+        for obj in &prim_scene.objects {
+            let Object::Line { points, width, color, .. } = obj else {
+                panic!("edges emits Object::Line");
+            };
+            assert_eq!(points.len(), 2);
+            assert!((*width - 0.03).abs() < 1e-6);
+            assert!((color.w - 0.5).abs() < 1e-6);
+        }
+
+        let model_json =
+            format!(r#"{{{SCENE_HEAD},"objects":[{{"kind":"edges","src":"cube.glb","matrix":{IDENTITY_M}}}]}}"#);
+        let model_scene = parse_scene(&model_json, &mut assets)?;
+        assert_eq!(model_scene.objects.len(), 12);
+        let Object::Line { points, .. } = &model_scene.objects[0] else {
+            panic!("model edges emit Object::Line");
+        };
+        assert!(points[0].x >= 1.4 && points[1].x >= 1.4, "part.matrix translates model edges: {points:?}");
+
+        for (bad_obj, label) in [
+            (r#"{"kind":"edges"}"#, "missing both"),
+            (r#"{"kind":"edges","geometry":"box","src":"cube.glb"}"#, "both set"),
+            (r#"{"kind":"edges","geometry":"box","threshold":-5}"#, "negative threshold"),
+            (r#"{"kind":"edges","geometry":"box","threshold":181}"#, "threshold > 180"),
+            (r#"{"kind":"edges","geometry":"box","width":0}"#, "zero width"),
+            (r#"{"kind":"edges","geometry":"box","opacity":1.5}"#, "opacity > 1"),
+            (r#"{"kind":"edges","geometry":"box","matrix":[0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}"#, "singular"),
+            (r#"{"kind":"edges","src":"dense.glb"}"#, "segment cap"),
+        ] {
+            let bad = format!(r#"{{{SCENE_HEAD},"objects":[{bad_obj}]}}"#);
+            let err = parse_scene(&bad, &mut assets).expect_err(label).to_string();
+            assert!(err.contains("Edges3D"), "error for {label} should name Edges3D: {err}");
         }
         Ok(())
     }
