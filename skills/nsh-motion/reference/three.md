@@ -92,7 +92,7 @@ Types: `Vec2`, `Vec3`, `ColorInput3D`, `Blending3D`, `Camera3D` (`position`, `ta
 - **Shadow catcher & tuning:** `material={{ shadowCatcher: 0.4 }}` (`0..1` opacity) on a floor plane (`rotation={[-90, 0, 0]}`) draws only the shadow in black and stays transparent where lit. Tune the first directional light's shadow map with `shadowMapSize` (`64..4096`, default `2048`), `shadowSoftness` (default `1`), `shadowStrength` (`0..1`), and `shadowBounds` (world radius).
 - **Bloom:** `bloom={{ threshold: 1, intensity: 0.6, radius: 0.02 }}` extracts bright pixels above `threshold` (after exposure) with a hue-preserving soft knee and 33-tap Gaussian (`radius` as fraction of viewport height; keep `0.015–0.04`). Glow spills cleanly onto transparent pixels. Push emissive meshes past threshold with `emissiveIntensity`.
 - **Fog:** `{ type: "linear", near, far, color? }` or `{ type: "exp2", density, color? }` (white default), applied before exposure/tone mapping.
-- **glTF & textures:** `material.map` accepts PNG, JPEG, and WebP (asset/file paths or `data:` URIs). glTF/GLB models keep base-color textures (embedded bufferViews, `data:` URIs, external URIs), sampler wrap/filter modes, `alphaMode` (`Auto`/`Opaque`/`Mask`/`Blend`), metalness, roughness, and emissive factors. Passing `material` on `<Mesh src={...} />` overrides all glTF materials.
+- **glTF & textures:** `material.map` accepts PNG, JPEG, and WebP (asset/file paths or `data:` URIs). glTF/GLB models keep base-color textures (embedded bufferViews, `data:` URIs, external URIs), sampler wrap/filter modes, `alphaMode` (`Auto`/`Opaque`/`Mask`/`Blend`), metalness, roughness, emissive factors, node transforms and multi-primitive meshes. `KHR_materials_transmission` becomes opacity and `KHR_materials_clearcoat` becomes `clearcoat` (Section 7). Passing `material` on `<Mesh src={...} />` overrides all glTF materials.
 
 ## 5. Complete Studio Example
 
@@ -149,3 +149,48 @@ mount(() => <Composition id="studio" width={1920} height={1080} fps={30} duratio
 - Camera view parallel to `up` automatically falls back to `Z` (or `X`), so straight-down top views render cleanly.
 - Live preview draws an empty box for `<Scene3D>`; use `nsh-motion still` or `preview --exact` to view 3D frames.
 - GPU vs CPU bloom matches to ~48 dB (float texture vs f32), not byte-for-byte. Errors fail the render naming the component (`Mesh: unknown geometry "blob"`).
+
+## 7. External Assets: Sculta CAD and Baku Blender
+
+### Sculta → `nsh-motion`
+Sculta (`npx -y sculta-3d`, a WASM CLI, zero install) turns a parametric script into a watertight mesh, a `.glb` and a dimensioned 3-view `.svg` blueprint in one call:
+
+```sh
+npx -y sculta-3d eval --strict --scene --out assets/rotor.glb --draw assets/rotor-blueprint.svg rotor.sculta
+```
+
+- `--scene` exports every named part as its own node, so each keeps the material from `mat(name, color=(r,g,b), metallic=, roughness=)`. Prefix throwaway cutters with `_` (or `del()` them) or they ship too; without `--scene` only the last part is written.
+- Sculta is Z-up in the script's unit (`units("mm")`); the `.glb` is already Y-up in metres, so a 140 mm flange arrives as 0.14 units. Scale it in the scene (`<Mesh src="assets/rotor.glb" scale={7} />`), not in the script.
+- `--draw` writes a light 1200×900 sheet with FRONT/RIGHT/TOP/ISO views, dimension lines and a title block (`SIZE`, `VOL`, `GENUS`, `WATERTIGHT`). Import it as an image asset (`import bp from "./assets/rotor-blueprint.svg"`, keys `url` and `size`, 1200×900 pt) and place it with `<Img src={bp} />` on a light card over the dark studio; `<Svg src>` takes SVG markup, not a path.
+
+```tsx
+<View style={{ position: "absolute", left: 96, top: 150, width: 1040, height: 780, borderRadius: 6, overflow: "hidden" }}>
+  <Img src={bp} style={{ width: "100%", height: "100%" }} />
+</View>
+<Scene3D width={1920} height={1080} camera={cam} environment="studio" shadows antialias={4}>
+  <Light type="directional" intensity={2.5} position={[4, 7, 4]} />
+  <Light type="point" color="#38bdf8" intensity={18} position={[-3.4, 2.6, -2.6]} />
+  <Mesh geometry="plane" args={[12, 12]} rotation={[-90, 0, 0]} material={{ shadowCatcher: 0.4 }} />
+  <Mesh src="assets/rotor.glb" scale={7} rotation={() => [0, frame() * 1.2, 0]} />
+</Scene3D>
+```
+
+### Baku → `nsh-motion`
+Baku (`curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh`, then `ba`) drives a headless Blender 5.3 daemon with Psychoscript (bpy-identical JavaScript, no Python). One named session per asset, shut down when done:
+
+```sh
+ba --session knot session.reset --width 1920 --height 1080 --samples 160
+ba --session knot script.run --path knot-scene.js            # D.objects, D.materials, bpy.ops.mesh.primitive_*, bulk.mesh_upload
+ba --session knot camera.fit --camera Cam --objects '["Knot","Plinth"]' --fill 0.78 --apply true
+ba --session knot export.glb --path assets/knot.glb --objects '["Knot","Plinth"]'
+ba --session knot render.frame --preset scene --camera Cam --engine CYCLES --device GPU --samples 160 --film_transparent true --width 1920 --height 1080 --path assets/knot-cycles-rgba.png
+ba --session knot session.shutdown
+```
+
+- `export.glb` writes a native Y-up GLB: node translations kept (not baked), `doubleSided`, plus `KHR_materials_transmission`, `KHR_materials_ior` and `KHR_materials_clearcoat` when the Principled BSDF uses Transmission Weight or Coat Weight. Inside `script.run` the write needs `--root`; the CLI writes anywhere.
+- `render.frame --film_transparent true` writes a straight-alpha RGBA PNG; `--engine CYCLES --device GPU` gives real refraction (EEVEE glass needs `material.use_raytrace_refraction` and `scene.eevee.use_raytracing`). An `is_shadow_catcher` floor grounds the object inside the alpha. Check framing with `--preset workbench` first; it costs ~50 ms.
+- Load the `.glb` with `<Mesh src="assets/knot.glb" />` for a live, rotating asset and composite the Cycles pass with `<Img src={cycles} />` (`import cycles from "./assets/knot-cycles-rgba.png"`; a plain path string draws nothing); cross-dissolving between them shows the same asset in both engines.
+- Always end with `ba --session <name> session.shutdown`, or the Blender daemon stays resident. `session.ping` on a shut-down name starts a fresh daemon, so verify with `ps`, not `ping`.
+
+### glTF glass in `nsh-motion-3d`
+The rasterizers have no refraction, so `KHR_materials_transmission` maps to alpha blending: `opacity = 1 − transmissionFactor`, `alphaMode` is forced to `Blend`, and the diffuse albedo scales by `1 − transmissionFactor` (transmitted light is not diffusely re-emitted). `KHR_materials_clearcoat` maps to `clearcoat` and `clearcoatRoughness`; `KHR_materials_ior` and `KHR_materials_volume` are ignored. Clear glass (`transmissionFactor: 1`) is therefore invisible in `<Scene3D>`: export with Transmission Weight around `0.55` for a smoked-glass look, and use the Cycles RGBA pass when the shot needs real refraction.

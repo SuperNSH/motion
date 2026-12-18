@@ -228,15 +228,26 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
         Some(info) => (Some(cache.base_color_texture(&info)?), info.tex_coord()),
         None => (None, 0),
     };
+    let extensions = gltf_mat.extensions();
+    let transmission =
+        extension_factor(extension(extensions, "KHR_materials_transmission"), "transmissionFactor").unwrap_or(0.0);
+    let clearcoat = extension(extensions, "KHR_materials_clearcoat");
+    let clearcoat_roughness = clearcoat.map_or(Material::default().clearcoat_roughness, |_| {
+        extension_factor(clearcoat, "clearcoatRoughnessFactor").unwrap_or(0.0)
+    });
     let alpha_mode = match gltf_mat.alpha_mode() {
         gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
         gltf::material::AlphaMode::Mask => AlphaMode::Mask { cutoff: gltf_mat.alpha_cutoff().unwrap_or(0.5) },
         gltf::material::AlphaMode::Blend => AlphaMode::Blend,
     };
+    // why: no refraction in the rasterizers, so transmitted light becomes backdrop showing through
+    let alpha_mode = if transmission > 0.0 { AlphaMode::Blend } else { alpha_mode };
     let material = Material {
-        color: Vec4::from_array(pbr.base_color_factor()),
+        color: Vec4::from_array(pbr.base_color_factor()) * (1.0 - transmission),
         metalness: pbr.metallic_factor(),
         roughness: pbr.roughness_factor().max(0.04),
+        clearcoat: extension_factor(clearcoat, "clearcoatFactor").unwrap_or(0.0),
+        clearcoat_roughness,
         emissive: Vec3::from_array(gltf_mat.emissive_factor()),
         double_sided: gltf_mat.double_sided(),
         alpha_mode,
@@ -244,6 +255,17 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
         ..Material::default()
     };
     Ok((material, tex_coord))
+}
+
+fn extension<'a>(
+    extensions: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    name: &str,
+) -> Option<&'a serde_json::Value> {
+    extensions?.get(name)
+}
+
+fn extension_factor(extension: Option<&serde_json::Value>, key: &str) -> Option<f32> {
+    extension?.get(key)?.as_f64().map(|value| value as f32)
 }
 
 fn flat_shaded(source: &Mesh) -> Result<Mesh> {
@@ -323,6 +345,8 @@ mod tests {
         (bytes, uv_offset, idx_offset, positions.len() * 12)
     }
 
+    const TEXTURED_MATERIAL: &str = r#"{"doubleSided": true, "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0, "roughnessFactor": 1}}"#;
+
     fn build_gltf_json(
         buf_len: usize,
         buf_uri: Option<&str>,
@@ -331,10 +355,21 @@ mod tests {
         pos_len: usize,
         img_json: &str,
         extra_views: &str,
+        material_json: &str,
     ) -> String {
         let buffer_obj = match buf_uri {
             Some(uri) => format!(r#"{{"byteLength":{buf_len},"uri":"{uri}"}}"#),
             None => format!(r#"{{"byteLength":{buf_len}}}"#),
+        };
+        let media = if img_json.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"  "textures": [{{"source": 0, "sampler": 0}}],
+  "samplers": [{{"wrapS": 33071, "wrapT": 33071, "magFilter": 9728}}],
+  "images": [{img_json}],
+  "#
+            )
         };
         format!(
             r#"{{
@@ -350,18 +385,8 @@ mod tests {
       "mode": 4
     }}]
   }}],
-  "materials": [{{
-    "doubleSided": true,
-    "pbrMetallicRoughness": {{
-      "baseColorTexture": {{"index": 0}},
-      "metallicFactor": 0,
-      "roughnessFactor": 1
-    }}
-  }}],
-  "textures": [{{"source": 0, "sampler": 0}}],
-  "samplers": [{{"wrapS": 33071, "wrapT": 33071, "magFilter": 9728}}],
-  "images": [{img_json}],
-  "accessors": [
+  "materials": [{material_json}],
+{media}  "accessors": [
     {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1,-1,0], "max": [1,1,0]}},
     {{"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"}},
     {{"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}}
@@ -429,7 +454,16 @@ mod tests {
         let png = png_bytes(1, 2, &[255, 0, 0, 255, 0, 0, 255, 255]);
         let png_uri = format!("data:image/png;base64,{}", b64(&png));
         let png_img = format!(r#"{{"uri":"{png_uri}"}}"#);
-        let gltf_png = build_gltf_json(geom_bytes.len(), Some(&buf_uri), uv_offset, idx_offset, pos_len, &png_img, "");
+        let gltf_png = build_gltf_json(
+            geom_bytes.len(),
+            Some(&buf_uri),
+            uv_offset,
+            idx_offset,
+            pos_len,
+            &png_img,
+            "",
+            TEXTURED_MATERIAL,
+        );
         let parts = load(gltf_png.as_bytes())?;
         let texture = parts[0].material.texture.as_ref().expect("png texture loaded");
         assert_eq!(texture.wrap_u, TextureWrap::ClampToEdge);
@@ -443,7 +477,16 @@ mod tests {
         let jpg = jpeg_bytes(1, 2, vec![0, 255, 0, 0, 0, 255]);
         let jpg_uri = format!("data:image/jpeg;base64,{}", b64(&jpg));
         let jpg_img = format!(r#"{{"uri":"{jpg_uri}"}}"#);
-        let gltf_jpg = build_gltf_json(geom_bytes.len(), Some(&buf_uri), uv_offset, idx_offset, pos_len, &jpg_img, "");
+        let gltf_jpg = build_gltf_json(
+            geom_bytes.len(),
+            Some(&buf_uri),
+            uv_offset,
+            idx_offset,
+            pos_len,
+            &jpg_img,
+            "",
+            TEXTURED_MATERIAL,
+        );
         let img_jpg = render_parts(load(gltf_jpg.as_bytes())?);
         let top_g = at(&img_jpg, 32, 20);
         let bottom_b = at(&img_jpg, 32, 44);
@@ -468,6 +511,7 @@ mod tests {
             pos_len,
             r#"{"bufferView":3,"mimeType":"image/png"}"#,
             &extra,
+            TEXTURED_MATERIAL,
         );
         let glb = build_glb(&json, &bin);
         let parts = load(&glb)?;
@@ -510,6 +554,7 @@ mod tests {
             pos_len,
             r#"{"uri":"textures/albedo.png"}"#,
             "",
+            TEXTURED_MATERIAL,
         );
         let model_path = dir.join("quad.gltf");
         std::fs::write(&model_path, gltf.as_bytes()).expect("write gltf");
@@ -522,6 +567,35 @@ mod tests {
         let bottom = at(&img, 32, 44);
         assert!(top[2] > 200 && top[0] < 20, "external blue top: {top:?}");
         assert!(bottom[0] > 200 && bottom[1] > 200 && bottom[2] < 20, "external yellow bottom: {bottom:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn gltf_transmission_and_clearcoat_extensions_map_to_blend_and_clearcoat() -> Result<()> {
+        let (bin, uv_offset, idx_offset, pos_len) = quad_bin();
+        let glass = r#"{"name":"BakuGlass","doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.92,0.96,1.0,1.0],"metallicFactor":0,"roughnessFactor":0.04},"extensions":{"KHR_materials_transmission":{"transmissionFactor":0.55},"KHR_materials_clearcoat":{"clearcoatFactor":0.6,"clearcoatRoughnessFactor":0.03}}}"#;
+        let json = build_gltf_json(bin.len(), None, uv_offset, idx_offset, pos_len, "", "", glass);
+        let parts = load(&build_glb(&json, &bin))?;
+        let material = &parts[0].material;
+        assert_eq!(material.alpha_mode, AlphaMode::Blend, "a transmissive surface lets the backdrop through");
+        assert!((material.color.w - 0.45).abs() < 1e-6, "alpha is 1 - transmissionFactor: {}", material.color.w);
+        let expected_albedo = Vec3::new(0.92, 0.96, 1.0) * 0.45;
+        assert!(
+            (material.color.truncate() - expected_albedo).length() < 1e-6,
+            "transmitted light is not diffusely re-emitted, so albedo scales by 1 - transmissionFactor: {:?}",
+            material.color
+        );
+        assert!((material.clearcoat - 0.6).abs() < 1e-6, "clearcoatFactor: {}", material.clearcoat);
+        assert!(
+            (material.clearcoat_roughness - 0.03).abs() < 1e-6,
+            "clearcoatRoughnessFactor: {}",
+            material.clearcoat_roughness
+        );
+        assert_eq!(material.metalness, 0.0);
+        assert!(material.double_sided);
+        let img = render_parts(parts);
+        let alpha = at(&img, 32, 20)[3];
+        assert!((112..=128).contains(&alpha), "a 55%-transmitted quad covers 45% of the backdrop: {alpha}");
         Ok(())
     }
 }
