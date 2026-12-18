@@ -8,11 +8,11 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
-use crate::raster::{self, Drawing, TILE, Tile, TileSamples, WTri, WVertex};
+use crate::raster::{self, Drawing, ReflectorTarget, TILE, Tile, TileSamples, WTri, WVertex};
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, Material, Object, PostFx, Scene, Ssao, Texture, ToneMapping,
-    check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb,
+    check_clip_plane, check_lights, check_points, check_reflector, check_sprite, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{self, LightShadow};
@@ -48,8 +48,15 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     }
     let mut materials = Vec::new();
     let mut triangles = Vec::new();
+    let mut reflector_specs = Vec::new();
     for object in &scene.objects {
         check_material(object)?;
+        if let Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } = *object {
+            if reflectivity > 0.0 {
+                reflector_specs.push((width, depth, matrix, color, reflectivity, fresnel, roughness));
+            }
+            continue;
+        }
         ingest(object, &camera, height as f32, &mut materials, &mut triangles)?;
     }
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
@@ -80,8 +87,6 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         scene.env_rotation,
         shadows,
     )?;
-    let mut screen = raster::project(&triangles, &materials, view_projection, camera.position, (width, height));
-    raster::order(&mut screen);
     let tiles_x = width.div_ceil(TILE);
     let tiles_y = height.div_ceil(TILE);
 
@@ -99,6 +104,83 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
             })
             .flatten(),
     };
+    let mut reflectors: Vec<ReflectorTarget> = Vec::new();
+    if !reflector_specs.is_empty() {
+        let reflect_tris: Vec<WTri> = triangles
+            .iter()
+            .copied()
+            .filter(|tri| {
+                let mat = &materials[tri.material as usize];
+                mat.transmission <= 0.0 && mat.shadow_catcher.is_none()
+            })
+            .collect();
+        let active_fog = scene.fog.filter(Fog::is_active);
+        for (rw, rd, matrix, color, reflectivity, fresnel, roughness) in reflector_specs {
+            let (origin, normal, clip_plane) = reflector_plane(&matrix);
+            if normal.dot(camera.position - origin) <= 0.0 {
+                continue;
+            }
+            let reflect = reflection_matrix(normal, origin);
+            let reflect_vp = view_projection * reflect;
+            let reflect_eye = reflect.transform_point3(camera.position);
+            let mut reflect_screen =
+                raster::project_with_winding(&reflect_tris, &materials, reflect_vp, reflect_eye, (width, height), true);
+            raster::order(&mut reflect_screen);
+            let reflect_drawing = Drawing {
+                triangles: &reflect_screen,
+                materials: &materials,
+                lighting: &lighting,
+                eye: reflect_eye,
+                samples: scene.antialias,
+                fog: active_fog,
+                refraction: None,
+                reflect_clip: Some(clip_plane),
+                reflectors: &[],
+            };
+            let painted = paint(
+                &reflect_drawing,
+                &bins(&reflect_screen, tiles_x, tiles_y),
+                (width, height),
+                tiles_x,
+                threads,
+                None,
+                false,
+                false,
+            );
+            let reflect_look = Look {
+                tone: look.tone,
+                exposure: look.exposure,
+                background: look.background,
+                sky: look.sky.as_ref().map(|sky| sky.reflected(reflect)),
+            };
+            let mip = Mip {
+                width,
+                height,
+                texels: snapshot(&compose_tiles(&painted.pixels, (width, height)), &reflect_look, (width, height)),
+            };
+            let index = reflectors.len();
+            reflectors.push(ReflectorTarget {
+                color,
+                reflectivity,
+                fresnel,
+                roughness,
+                snapshot: Refraction::with_reflector_mips(mip, view_projection, roughness > 0.0, threads),
+            });
+            let material_index = materials.len() as u32;
+            materials.push(Material { color: color.extend(1.0), unlit: true, ..Material::default() });
+            for vertices in reflector_quad(rw, rd, &matrix, normal) {
+                triangles.push(WTri {
+                    vertices,
+                    material: material_index,
+                    casts_shadow: false,
+                    sort_key: None,
+                    reflector: Some(index),
+                });
+            }
+        }
+    }
+    let mut screen = raster::project(&triangles, &materials, view_projection, camera.position, (width, height));
+    raster::order(&mut screen);
     let mut drawing = Drawing {
         triangles: &screen,
         materials: &materials,
@@ -107,22 +189,16 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         samples: scene.antialias,
         fog: scene.fog.filter(Fog::is_active),
         refraction: None,
+        reflect_clip: None,
+        reflectors: &reflectors,
     };
     let capture_depth = active_ssao.is_some() || active_dof.is_some();
     let (mut radiance, depth) = match screen.iter().position(|tri| tri.transparent) {
         Some(split) if screen[split..].iter().any(|tri| tri.refractive) => {
             let (opaque, transparent) = screen.split_at(split);
             drawing.triangles = opaque;
-            let painted = paint(
-                &drawing,
-                &bins(opaque, tiles_x, tiles_y),
-                (width, height),
-                tiles_x,
-                threads,
-                None,
-                true,
-                false,
-            );
+            let painted =
+                paint(&drawing, &bins(opaque, tiles_x, tiles_y), (width, height), tiles_x, threads, None, true, false);
             let refraction = Refraction::new(
                 Mip {
                     width,
@@ -240,6 +316,20 @@ impl SkyBackdrop {
         }
     }
 
+    fn reflected(&self, matrix: Mat4) -> Self {
+        Self {
+            map: self.map.clone(),
+            forward: matrix.transform_vector3(self.forward),
+            right: matrix.transform_vector3(self.right),
+            up: matrix.transform_vector3(self.up),
+            spread: self.spread,
+            ortho: self.ortho,
+            env_cos: self.env_cos,
+            env_sin: self.env_sin,
+            intensity: self.intensity,
+        }
+    }
+
     fn radiance(&self, x: u32, y: u32, size: (u32, u32)) -> Vec3 {
         let ndc = Vec2::new((x as f32 + 0.5) / size.0 as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / size.1 as f32 * 2.0);
         let direction = if self.ortho {
@@ -299,7 +389,7 @@ fn ingest_mesh(
             let normal = face_normal(vertices[0].world, vertices[1].world, vertices[2].world);
             vertices.iter_mut().for_each(|vertex| vertex.normal = normal);
         }
-        triangles.push(WTri { vertices, material: material_index, casts_shadow, sort_key: None });
+        triangles.push(WTri { vertices, material: material_index, casts_shadow, sort_key: None, reflector: None });
     }
     Ok(())
 }
@@ -307,6 +397,9 @@ fn ingest_mesh(
 pub(crate) fn check_material(object: &Object) -> Result<()> {
     match object {
         Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => material.check(),
+        Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } => {
+            check_reflector(*width, *depth, *color, *reflectivity, *fresnel, *roughness, matrix)
+        }
         Object::Line { .. } | Object::Points { .. } | Object::Sprite { .. } => Ok(()),
     }
 }
@@ -375,12 +468,14 @@ fn ingest(
                     material: material_index,
                     casts_shadow: false,
                     sort_key: None,
+                    reflector: None,
                 });
                 triangles.push(WTri {
                     vertices: [corners[0], corners[2], corners[3]],
                     material: material_index,
                     casts_shadow: false,
                     sort_key: None,
+                    reflector: None,
                 });
             }
         }
@@ -406,6 +501,7 @@ fn ingest(
                         material: material_index,
                         casts_shadow: false,
                         sort_key: Some(sort_key),
+                        reflector: None,
                     });
                 },
             );
@@ -440,10 +536,12 @@ fn ingest(
                         material: material_index,
                         casts_shadow: false,
                         sort_key: Some(sort_key),
+                        reflector: None,
                     });
                 },
             );
         }
+        Object::Reflector { .. } => {}
     }
     Ok(())
 }
@@ -604,6 +702,42 @@ pub(crate) fn polyline_sides(points: &[Vec3], eye: Vec3, half_width: f32) -> Vec
             tangent.cross(toward_eye).normalize_or_zero() * (half_width * stretch)
         })
         .collect()
+}
+
+pub(crate) fn reflector_plane(matrix: &Mat4) -> (Vec3, Vec3, Vec4) {
+    let origin = matrix.transform_point3(Vec3::ZERO);
+    let normal_matrix = Mat3::from_mat4(*matrix).inverse().transpose();
+    let normal = (normal_matrix * Vec3::Y).normalize_or(Vec3::Y);
+    (origin, normal, normal.extend(-normal.dot(origin)))
+}
+
+pub(crate) fn reflection_matrix(normal: Vec3, origin: Vec3) -> Mat4 {
+    let d = -normal.dot(origin);
+    Mat4::from_cols(
+        Vec4::new(1.0 - 2.0 * normal.x * normal.x, -2.0 * normal.y * normal.x, -2.0 * normal.z * normal.x, 0.0),
+        Vec4::new(-2.0 * normal.x * normal.y, 1.0 - 2.0 * normal.y * normal.y, -2.0 * normal.z * normal.y, 0.0),
+        Vec4::new(-2.0 * normal.x * normal.z, -2.0 * normal.y * normal.z, 1.0 - 2.0 * normal.z * normal.z, 0.0),
+        Vec4::new(-2.0 * d * normal.x, -2.0 * d * normal.y, -2.0 * d * normal.z, 1.0),
+    )
+}
+
+pub(crate) fn reflector_quad(width: f32, depth: f32, matrix: &Mat4, normal: Vec3) -> [[WVertex; 3]; 2] {
+    let (hw, hd) = (width * 0.5, depth * 0.5);
+    let make = |x: f32, z: f32, uv: Vec2| WVertex {
+        world: matrix.transform_point3(Vec3::new(x, 0.0, z)),
+        normal,
+        uv,
+        color: Vec4::ONE,
+    };
+    let bl = make(-hw, hd, Vec2::new(0.0, 1.0));
+    let br = make(hw, hd, Vec2::new(1.0, 1.0));
+    let tr = make(hw, -hd, Vec2::new(1.0, 0.0));
+    let tl = make(-hw, -hd, Vec2::new(0.0, 0.0));
+    if matrix.determinant() < 0.0 { [[bl, tr, br], [bl, tl, tr]] } else { [[bl, br, tr], [bl, tr, tl]] }
+}
+
+pub(crate) fn reflector_strength(reflectivity: f32, fresnel: f32, nv: f32) -> f32 {
+    (reflectivity * (1.0 + fresnel * (1.0 - nv).powi(5))).clamp(0.0, 1.0)
 }
 
 pub(crate) fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {

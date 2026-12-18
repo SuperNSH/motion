@@ -14,12 +14,13 @@ use crate::error::{Error, Result};
 use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
     BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, check_material, face_normal, line_vertex,
-    point_quads, points_material, polyline_sides, sprite_material, sprite_quad,
+    point_quads, points_material, polyline_sides, reflection_matrix, reflector_plane, reflector_quad, sprite_material,
+    sprite_quad,
 };
 use crate::scene::{
     AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, Material, Mesh, Object, PostFx, Scene, Ssao,
-    Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_points, check_sprite, check_transform,
-    linear_to_srgb, rect_area_basis,
+    Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_points, check_reflector, check_sprite,
+    check_transform, linear_to_srgb, rect_area_basis,
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
@@ -27,7 +28,7 @@ use crate::shadow::{self, DepthBias, MAX_LAYERS};
 const MAX_LIGHTS: usize = 32;
 const LIGHT_BYTES: usize = 96;
 const SHADOW_LAYER_BYTES: u64 = 64;
-const FRAME_HEAD_BYTES: usize = 64 + 16 + 16 + 16 * 9 + 16 + 16 + 16;
+const FRAME_HEAD_BYTES: usize = 64 + 16 + 16 + 16 * 9 + 16 + 16 + 16 + 16;
 const SHADOWS_OFFSET: usize = FRAME_HEAD_BYTES;
 const LIGHTS_OFFSET: usize = SHADOWS_OFFSET + 96 * MAX_LAYERS;
 const FRAME_BYTES: usize = LIGHTS_OFFSET + LIGHT_BYTES * MAX_LIGHTS;
@@ -194,6 +195,7 @@ enum PipelineKind {
     OpaqueInstanced,
     AlphaTest,
     Refractive,
+    Reflector,
     Transparent,
     TransparentBack,
     TransparentDouble,
@@ -233,6 +235,7 @@ struct Cache {
     env_maps: FxHashMap<usize, (Weak<EnvMap>, GpuEnv)>,
     samplers: FxHashMap<SamplerKey, wgpu::Sampler>,
     pipelines: FxHashMap<(u32, PipelineKind), wgpu::RenderPipeline>,
+    reflected_pipelines: FxHashMap<(u32, PipelineKind), wgpu::RenderPipeline>,
     prune_meshes_at: usize,
     prune_bounds_at: usize,
     prune_textures_at: usize,
@@ -271,6 +274,7 @@ struct Lane {
     down_bright_groups: FxHashMap<(u32, u32, u32, bool), wgpu::BindGroup>,
     dof_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     transmission: Option<TransmissionCache>,
+    reflect_slots: Vec<ReflectSlot>,
     blur_storage_groups: FxHashMap<(u32, u32), [wgpu::BindGroup; 2]>,
     ssao_depths: FxHashMap<(u32, u32), wgpu::TextureView>,
     ssao_occs: FxHashMap<(u32, u32), wgpu::TextureView>,
@@ -307,6 +311,22 @@ struct ShadowMaps {
     texture: wgpu::Texture,
     array: wgpu::TextureView,
     views: Vec<wgpu::TextureView>,
+}
+
+struct ReflectSlot {
+    frame_buffer: wgpu::Buffer,
+    tone_buffer: wgpu::Buffer,
+    frame_group_shadowed: Option<(wgpu::TextureView, Option<wgpu::TextureView>, wgpu::BindGroup)>,
+    frame_group_unshadowed: Option<(Option<wgpu::TextureView>, wgpu::BindGroup)>,
+    snapshot: Option<TransmissionCache>,
+}
+
+struct PreparedReflector {
+    draw: PreparedDraw,
+    frame_bytes: [u8; FRAME_BYTES],
+    frame_write_len: usize,
+    tone_bytes: [u8; TONE_BYTES],
+    mip_levels: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -373,9 +393,11 @@ struct PreparedFrame {
     dof: Option<[u8; DOF_BYTES]>,
     bloom: Option<PreparedBloom>,
     refraction_levels: Option<u32>,
+    reflectors: Vec<PreparedReflector>,
     tone_bytes: [u8; TONE_BYTES],
     post: Option<[u8; POST_BYTES]>,
     pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
+    reflect_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
 }
 
 #[derive(Clone, Copy)]
@@ -1344,6 +1366,9 @@ impl GpuRenderer {
                     Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
                         check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
                     }
+                    Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } => {
+                        check_reflector(*width, *depth, *color, *reflectivity, *fresnel, *roughness, matrix)?;
+                    }
                 }
             }
         }
@@ -1479,6 +1504,9 @@ impl GpuRenderer {
                     }
                     Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
                         check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+                    }
+                    Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } => {
+                        check_reflector(*width, *depth, *color, *reflectivity, *fresnel, *roughness, matrix)?;
                     }
                 }
             }
@@ -1671,9 +1699,101 @@ impl GpuRenderer {
                 }
             }
         }
+        let mut reflector_specs = Vec::new();
+        for object in &scene.objects {
+            if let Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } = *object
+                && reflectivity > 0.0
+            {
+                reflector_specs.push((width, depth, matrix, color, reflectivity, fresnel, roughness));
+            }
+        }
+        let mut reflector_quads: Vec<(usize, std::ops::Range<u32>, Material)> = Vec::new();
+        for (idx, &(rw, rd, matrix, color, reflectivity, fresnel, roughness)) in reflector_specs.iter().enumerate() {
+            let (origin, normal, _) = reflector_plane(&matrix);
+            if normal.dot(camera.position - origin) <= 0.0 {
+                continue;
+            }
+            let start = (world_floats.len() / VERTEX_FLOATS) as u32;
+            for tri in reflector_quad(rw, rd, &matrix, normal) {
+                for v in tri {
+                    world_floats.extend_from_slice(&vertex(v.world, v.normal, v.uv, v.color, Vec3::ZERO));
+                }
+            }
+            let mat = Material {
+                color: color.extend(1.0),
+                transmission: reflectivity,
+                ior: fresnel,
+                roughness,
+                unlit: true,
+                ..Material::default()
+            };
+            reflector_quads.push((idx, start..start + 6, mat));
+        }
         let shadow =
             if scene.shadows && has_casters { shadow_set(scene, &shadow_boxes, self.shadow_stride)? } else { None };
-        let (frame_bytes, frame_write_len) = frame_uniform(scene, view_projection, shadow.as_ref())?;
+        let (frame_bytes, frame_write_len) =
+            frame_uniform_with(scene, view_projection, scene.camera.position, Vec4::ZERO, shadow.as_ref())?;
+        let mut reflectors: Vec<PreparedReflector> = Vec::with_capacity(reflector_quads.len());
+        let mut reflect_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline> = FxHashMap::default();
+        if !reflector_quads.is_empty() {
+            let (forward, right, up) = camera_basis(&scene.camera);
+            let mut cache = self.cache_write();
+            pipelines
+                .entry(PipelineKind::Reflector)
+                .or_insert_with(|| cache.pipeline(self, samples, PipelineKind::Reflector));
+            for draw in &draws {
+                if matches!(
+                    draw.pipeline,
+                    PipelineKind::Refractive | PipelineKind::ShadowCatcher | PipelineKind::Reflector
+                ) {
+                    continue;
+                }
+                reflect_pipelines
+                    .entry(draw.pipeline)
+                    .or_insert_with(|| cache.reflected_pipeline(self, samples, draw.pipeline));
+            }
+            let empty_maps = cache.draw_maps(&self.device, &self.queue, &Material::default());
+            drop(cache);
+            for (spec_idx, range, mat) in reflector_quads {
+                let (_, _, matrix, _, _, _, roughness) = reflector_specs[spec_idx];
+                let (origin, normal, clip_plane) = reflector_plane(&matrix);
+                let reflect = reflection_matrix(normal, origin);
+                let reflect_vp = view_projection * reflect;
+                let reflect_eye = reflect.transform_point3(camera.position);
+                let (r_frame_bytes, r_frame_write_len) =
+                    frame_uniform_with(scene, reflect_vp, reflect_eye, clip_plane, shadow.as_ref())?;
+                let r_basis = (
+                    reflect.transform_vector3(forward),
+                    reflect.transform_vector3(right),
+                    reflect.transform_vector3(up),
+                );
+                let r_tone_bytes = tone_uniform_with_basis(scene, factor, None, (width, height), r_basis);
+                let mip_levels = if roughness > 0.0 { Refraction::mip_count((width, height)) } else { 1 };
+                let draw_offset = draw_bytes.len() as u32;
+                push_draw(&mut draw_bytes, &mat, &Mat4::IDENTITY, false, alignment);
+                let maps = DrawMaps {
+                    textures: empty_maps.textures.clone(),
+                    sampler_keys: empty_maps.sampler_keys,
+                    samplers: empty_maps.samplers.clone(),
+                };
+                reflectors.push(PreparedReflector {
+                    draw: PreparedDraw {
+                        mesh: DrawMesh::World,
+                        range,
+                        maps,
+                        pipeline: PipelineKind::Reflector,
+                        casts_shadow: false,
+                        clipped: false,
+                        draw_offset,
+                        camera_dist_sq: f32::INFINITY,
+                    },
+                    frame_bytes: r_frame_bytes,
+                    frame_write_len: r_frame_write_len,
+                    tone_bytes: r_tone_bytes,
+                    mip_levels,
+                });
+            }
+        }
         let dof = scene.dof.filter(Dof::is_active).map(|dof| dof_uniform(dof, &camera, (height * factor) as f32));
         let bloom = scene.bloom.map(|bloom| {
             let half = width >= 512
@@ -1718,9 +1838,11 @@ impl GpuRenderer {
             dof,
             bloom,
             refraction_levels,
+            reflectors,
             tone_bytes,
             post,
             pipelines,
+            reflect_pipelines,
         })
     }
 
@@ -1753,7 +1875,7 @@ impl GpuRenderer {
             self.queue.write_buffer(&buffer, 0, bytes);
             buffer
         });
-        let default_group = (!prepared.draws.is_empty()).then(|| {
+        let default_group = (!prepared.draws.is_empty() || !prepared.reflectors.is_empty()).then(|| {
             let key = sampler_key(None);
             let cached = self.cache_read().samplers.get(&key).cloned();
             let sampler = cached.unwrap_or_else(|| self.cache_write().sampler_by_key(&self.device, key));
@@ -1834,6 +1956,176 @@ impl GpuRenderer {
         }
         let target_key = (width * factor, height * factor, samples);
         let Targets { radiance: radiance_view, multisampled, depth, .. } = lane.targets(&self.device, target_key);
+        let mut reflect_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(prepared.reflectors.len());
+        for (index, reflector) in prepared.reflectors.iter().enumerate() {
+            while lane.reflect_slots.len() <= index {
+                lane.reflect_slots.push(ReflectSlot {
+                    frame_buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("nsh-motion-3d reflect frame"),
+                        size: FRAME_BYTES as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    tone_buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("nsh-motion-3d reflect tone"),
+                        size: TONE_BYTES as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    frame_group_shadowed: None,
+                    frame_group_unshadowed: None,
+                    snapshot: None,
+                });
+            }
+            let slot = &mut lane.reflect_slots[index];
+            self.queue.write_buffer(&slot.frame_buffer, 0, &reflector.frame_bytes[..reflector.frame_write_len]);
+            self.queue.write_buffer(&slot.tone_buffer, 0, &reflector.tone_bytes);
+            let r_frame_group = {
+                let cached = if maps.is_some() {
+                    slot.frame_group_shadowed.as_ref().and_then(|(held_shadow, held_env, group)| {
+                        (held_shadow == shadow_view && held_env.as_ref() == env_view).then(|| group.clone())
+                    })
+                } else {
+                    slot.frame_group_unshadowed.as_ref().and_then(|(held_env, group)| {
+                        (held_env.as_ref() == env_view).then(|| group.clone())
+                    })
+                };
+                if let Some(group) = cached {
+                    group
+                } else {
+                    let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("nsh-motion-3d reflect frame"),
+                        layout: &self.frame_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: slot.frame_buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(shadow_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(env_view.unwrap_or(&self.env_dummy)),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::Sampler(&self.env_sampler),
+                            },
+                        ],
+                    });
+                    if maps.is_some() {
+                        slot.frame_group_shadowed = Some((shadow_view.clone(), env_view.cloned(), group.clone()));
+                    } else {
+                        slot.frame_group_unshadowed = Some((env_view.cloned(), group.clone()));
+                    }
+                    group
+                }
+            };
+            {
+                let (view, resolve_target) = match &multisampled {
+                    Some(view) => (view, Some(&radiance_view)),
+                    None => (&radiance_view, None),
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("nsh-motion-3d reflection"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: if multisampled.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &r_frame_group, &[]);
+                if let Some(default_group) = &default_group {
+                    for transparent in [false, true] {
+                        let mut active: Option<PipelineKind> = None;
+                        let mut bound_mesh: Option<usize> = None;
+                        for (draw, group) in prepared.draws.iter().zip(&draw_groups) {
+                            if draw.pipeline.is_transparent() != transparent
+                                || matches!(
+                                    draw.pipeline,
+                                    PipelineKind::Refractive | PipelineKind::ShadowCatcher | PipelineKind::Reflector
+                                )
+                            {
+                                continue;
+                            }
+                            if active != Some(draw.pipeline) {
+                                pass.set_pipeline(&prepared.reflect_pipelines[&draw.pipeline]);
+                                active = Some(draw.pipeline);
+                            }
+                            let bind_group = group.as_ref().unwrap_or(default_group);
+                            record(
+                                &mut pass,
+                                draw,
+                                bind_group,
+                                world_buffer.as_ref(),
+                                instance_buffer.as_ref(),
+                                draw.draw_offset,
+                                &mut bound_mesh,
+                            );
+                        }
+                    }
+                }
+            }
+            let cached_ok = slot
+                .snapshot
+                .as_ref()
+                .is_some_and(|c| c.size == (width, height) && c.levels.len() == reflector.mip_levels as usize);
+            if !cached_ok {
+                slot.snapshot = Some(build_snapshot_cache(self, (width, height), reflector.mip_levels));
+            }
+            let snapshot = slot.snapshot.as_ref().expect("snapshot created");
+            {
+                let r_tone_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("nsh-motion-3d reflect tone"),
+                    layout: &self.tone_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: slot.tone_buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&radiance_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&self.no_glow),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                        },
+                    ],
+                });
+                let mut pass = fullscreen_pass(&mut encoder, "nsh-motion-3d reflection backdrop", &snapshot.levels[0]);
+                pass.set_pipeline(&self.backdrop_pipeline);
+                pass.set_bind_group(0, &r_tone_group, &[]);
+                pass.set_bind_group(1, prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group), &[]);
+                pass.draw(0..3, 0..1);
+            }
+            for (target, group) in snapshot.levels.iter().skip(1).zip(&snapshot.mip_groups) {
+                let mut pass = fullscreen_pass(&mut encoder, "nsh-motion-3d reflection mip", target);
+                pass.set_pipeline(&self.mip_pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            reflect_groups.push(snapshot.group.clone());
+        }
         let dof_active = prepared.dof.is_some();
         let refracts = prepared.refraction_levels.is_some();
         {
@@ -1869,6 +2161,23 @@ impl GpuRenderer {
             pass.set_bind_group(0, &frame_group, &[]);
             if let Some(default_group) = &default_group {
                 for transparent in [false, true] {
+                    if transparent && !reflect_groups.is_empty() {
+                        pass.set_pipeline(&prepared.pipelines[&PipelineKind::Reflector]);
+                        let mut bound_mesh: Option<usize> = None;
+                        for (reflector, snap_group) in prepared.reflectors.iter().zip(&reflect_groups) {
+                            pass.set_bind_group(2, snap_group, &[]);
+                            record(
+                                &mut pass,
+                                &reflector.draw,
+                                default_group,
+                                world_buffer.as_ref(),
+                                instance_buffer.as_ref(),
+                                reflector.draw.draw_offset,
+                                &mut bound_mesh,
+                            );
+                        }
+                        let _ = &bound_mesh;
+                    }
                     if transparent && refracts {
                         break;
                     }
@@ -1899,7 +2208,8 @@ impl GpuRenderer {
         if let Some(levels) = prepared.refraction_levels {
             let transmission = lane.transmission(self, (width, height), levels);
             {
-                let group = lane.tone_group(self, target_key, None, false, false, &radiance_view, &self.no_glow.clone());
+                let group =
+                    lane.tone_group(self, target_key, None, false, false, &radiance_view, &self.no_glow.clone());
                 let mut pass =
                     fullscreen_pass(&mut encoder, "nsh-motion-3d transmission backdrop", &transmission.levels[0]);
                 pass.set_pipeline(&self.backdrop_pipeline);
@@ -2220,7 +2530,7 @@ impl GpuRenderer {
         (GpuImage { texture: output, width, height }, encoder.finish())
     }
 
-    fn scene_pipeline(&self, samples: u32, kind: PipelineKind) -> wgpu::RenderPipeline {
+    fn scene_pipeline(&self, samples: u32, kind: PipelineKind, reflected: bool) -> wgpu::RenderPipeline {
         let additive_blend = Some(wgpu::BlendState {
             color: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::One,
@@ -2278,6 +2588,15 @@ impl GpuRenderer {
                 false,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
+            PipelineKind::Reflector => (
+                "vs_main",
+                vertex_layout(),
+                false,
+                "fs_reflector",
+                Some(wgpu::Face::Back),
+                true,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
             PipelineKind::Transparent | PipelineKind::TransparentNoDepth => (
                 "vs_main",
                 vertex_layout(),
@@ -2328,14 +2647,22 @@ impl GpuRenderer {
             if instanced { &buffers_instanced } else { &buffers_single };
         self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("nsh-motion-3d scene"),
-            layout: Some(if kind == PipelineKind::Refractive { &self.refraction_layout } else { &self.scene_layout }),
+            layout: Some(if matches!(kind, PipelineKind::Refractive | PipelineKind::Reflector) {
+                &self.refraction_layout
+            } else {
+                &self.scene_layout
+            }),
             vertex: wgpu::VertexState {
                 module: &self.scene_module,
                 entry_point: Some(vs_entry),
                 compilation_options: Default::default(),
                 buffers,
             },
-            primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
+            primitive: wgpu::PrimitiveState {
+                front_face: if reflected { wgpu::FrontFace::Cw } else { wgpu::FrontFace::Ccw },
+                cull_mode,
+                ..Default::default()
+            },
             depth_stencil: Some(depth_state(depth_write, depth_test)),
             multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
@@ -2395,54 +2722,7 @@ impl Lane {
         {
             return cached.clone();
         }
-        let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nsh-motion-3d transmission"),
-            size: extent(size.0, size.1),
-            mip_level_count: levels,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: RADIANCE,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let level_view = |level: u32| {
-            texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("nsh-motion-3d transmission level"),
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                ..Default::default()
-            })
-        };
-        let views: Vec<wgpu::TextureView> = (0..levels).map(level_view).collect();
-        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nsh-motion-3d transmission"),
-            layout: &renderer.transmission_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&renderer.transmission_sampler),
-                },
-            ],
-        });
-        let mip_groups: Vec<wgpu::BindGroup> = views
-            .iter()
-            .take(views.len().saturating_sub(1))
-            .map(|source| {
-                renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("nsh-motion-3d transmission mip"),
-                    layout: &renderer.mip_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(source),
-                    }],
-                })
-            })
-            .collect();
-        let cached = TransmissionCache { size, levels: views, group, mip_groups };
+        let cached = build_snapshot_cache(renderer, size, levels);
         self.transmission = Some(cached.clone());
         cached
     }
@@ -3302,8 +3582,63 @@ impl Cache {
     }
 
     fn pipeline(&mut self, renderer: &GpuRenderer, samples: u32, kind: PipelineKind) -> wgpu::RenderPipeline {
-        self.pipelines.entry((samples, kind)).or_insert_with(|| renderer.scene_pipeline(samples, kind)).clone()
+        self.pipelines.entry((samples, kind)).or_insert_with(|| renderer.scene_pipeline(samples, kind, false)).clone()
     }
+
+    fn reflected_pipeline(&mut self, renderer: &GpuRenderer, samples: u32, kind: PipelineKind) -> wgpu::RenderPipeline {
+        self.reflected_pipelines
+            .entry((samples, kind))
+            .or_insert_with(|| renderer.scene_pipeline(samples, kind, true))
+            .clone()
+    }
+}
+
+fn build_snapshot_cache(renderer: &GpuRenderer, size: (u32, u32), levels: u32) -> TransmissionCache {
+    let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nsh-motion-3d transmission"),
+        size: extent(size.0, size.1),
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: RADIANCE,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let level_view = |level: u32| {
+        texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("nsh-motion-3d transmission level"),
+            base_mip_level: level,
+            mip_level_count: Some(1),
+            ..Default::default()
+        })
+    };
+    let views: Vec<wgpu::TextureView> = (0..levels).map(level_view).collect();
+    let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nsh-motion-3d transmission"),
+        layout: &renderer.transmission_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&renderer.transmission_sampler),
+            },
+        ],
+    });
+    let mip_groups: Vec<wgpu::BindGroup> = views
+        .iter()
+        .take(views.len().saturating_sub(1))
+        .map(|source| {
+            renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nsh-motion-3d transmission mip"),
+                layout: &renderer.mip_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) }],
+            })
+        })
+        .collect();
+    TransmissionCache { size, levels: views, group, mip_groups }
 }
 
 fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &Texture) -> wgpu::TextureView {
@@ -3626,6 +3961,7 @@ fn scene_has_normal_transparent(scene: &Scene) -> bool {
         Object::Line { color, .. } => color.w < 1.0,
         Object::Points { positions, blending, .. } => !positions.is_empty() && *blending != Blending::Additive,
         Object::Sprite { blending, .. } => *blending != Blending::Additive,
+        Object::Reflector { .. } => false,
     })
 }
 
@@ -3844,12 +4180,11 @@ fn pipeline_kind(
         return PipelineKind::AlphaTest;
     }
     let plain = material.texture.is_none() && !has_vertex_color;
-    let no_coat =
-        material.clearcoat <= 0.0
-            && material.sheen <= 0.0
-            && material.toon_steps == 0
-            && material.anisotropy <= 0.0
-            && material.iridescence <= 0.0;
+    let no_coat = material.clearcoat <= 0.0
+        && material.sheen <= 0.0
+        && material.toon_steps == 0
+        && material.anisotropy <= 0.0
+        && material.iridescence <= 0.0;
     if material.double_sided {
         if plain && no_coat {
             PipelineKind::OpaquePlainNoCoatDouble
@@ -4310,9 +4645,11 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
     draw.f32s(&[material.anisotropy, aniso_cos, aniso_sin, 0.0]);
 }
 
-fn frame_uniform(
+fn frame_uniform_with(
     scene: &Scene,
     view_projection: Mat4,
+    eye: Vec3,
+    reflect_clip: Vec4,
     shadows: Option<&ShadowSet>,
 ) -> Result<([u8; FRAME_BYTES], usize)> {
     let direct = scene.lights.iter().filter(|light| light.kind != LightKind::Ambient).count();
@@ -4382,7 +4719,7 @@ fn frame_uniform(
     }
     let mut frame = SliceBytes::new(&mut out[..LIGHTS_OFFSET]);
     frame.mat4(&view_projection);
-    frame.f32s(&scene.camera.position.extend(0.0).to_array());
+    frame.vec4(eye.extend(0.0));
     frame.vec4(ambient.extend(scene.env_intensity.max(0.0)));
     let sh = scene.env_map.as_ref().map_or_else(|| project(scene.environment), |map| map.sh);
     let inv_pi = 1.0 / std::f32::consts::PI;
@@ -4433,6 +4770,7 @@ fn frame_uniform(
     };
     frame.vec4(fog_color.extend(mode));
     frame.f32s(&params);
+    frame.vec4(reflect_clip);
     if let Some(set) = shadows {
         let mut layers = SliceBytes::new(&mut out[SHADOWS_OFFSET..]);
         let inv_layer_size = 1.0 / set.size as f32;
@@ -4483,6 +4821,16 @@ fn post_uniform(post: PostFx, size: (u32, u32)) -> [u8; POST_BYTES] {
 }
 
 fn tone_uniform(scene: &Scene, factor: u32, bloom: Option<f32>, size: (u32, u32)) -> [u8; TONE_BYTES] {
+    tone_uniform_with_basis(scene, factor, bloom, size, camera_basis(&scene.camera))
+}
+
+fn tone_uniform_with_basis(
+    scene: &Scene,
+    factor: u32,
+    bloom: Option<f32>,
+    size: (u32, u32),
+    (forward, right, up): (Vec3, Vec3, Vec3),
+) -> [u8; TONE_BYTES] {
     let mut out = [0u8; TONE_BYTES];
     let mut tone = SliceBytes::new(&mut out);
     tone.vec4(scene.background.unwrap_or(Vec4::ZERO));
@@ -4495,7 +4843,6 @@ fn tone_uniform(scene: &Scene, factor: u32, bloom: Option<f32>, size: (u32, u32)
     let backdrop = if sky { 2 } else { u32::from(scene.background.is_some()) };
     tone.u32s(&[backdrop, factor, mode, u32::from(bloom.is_some())]);
     tone.f32s(&[scene.exposure, bloom.unwrap_or(0.0), 0.0, 0.0]);
-    let (forward, right, up) = camera_basis(&scene.camera);
     let half_tangent = (scene.camera.fov_y_degrees.to_radians() * 0.5).tan();
     tone.vec4(forward.extend(half_tangent * size.0 as f32 / size.1 as f32));
     tone.vec4(right.extend(half_tangent));

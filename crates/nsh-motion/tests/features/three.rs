@@ -275,6 +275,20 @@ fn video_hashes_with_renderer(fixture: &str, composition: &str, workers: usize, 
     std::fs::read_to_string(&hashes).expect("the hash file")
 }
 
+fn video_hashes_with_renderer(fixture: &str, composition: &str, workers: usize, renderer: Renderer) -> String {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let hashes = dir.path().join("hashes.txt");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(fixture);
+    let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+    job.composition = Some(composition.to_owned());
+    job.concurrency = Some(workers);
+    job.renderer = renderer;
+    job.frame_hashes = Some(hashes.clone());
+    job.hardware = nsh_media::Hardware::Software;
+    nsh_motion::render(&job, |_| {}).expect("renders");
+    std::fs::read_to_string(&hashes).expect("the hash file")
+}
+
 #[test]
 fn nested_four_level_svg_and_sub_scene_matches_cpu_and_gpu_and_stays_deterministic() {
     let (_w, cpu) = still_with_renderer("nested.tsx", Renderer::Cpu).expect("CPU renders nested");
@@ -1807,5 +1821,55 @@ fn gltf_material_and_texture_extensions_render_with_cpu_gpu_parity_and_determini
         let gpu_one = hashes(1, Renderer::Gpu);
         assert_eq!(gpu_one.lines().count(), 4);
         assert_eq!(gpu_one, hashes(4, Renderer::Gpu), "glTF extensions GPU 1T == 4T");
+    }
+}
+
+#[test]
+fn reactive_reflector_renders_with_cpu_gpu_parity_and_determinism() {
+    let still_ref = |mode: &str, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("reflector.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/reflector.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some("reflector".to_owned());
+        job.props = Some(json!({ "mode": mode }));
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (_, sharp) = still_ref("anim", 0, Renderer::Cpu).expect("CPU sharp reflector");
+    let (_, rough) = still_ref("anim", 3, Renderer::Cpu).expect("CPU rough reflector");
+    let (_, zero) = still_ref("zero", 0, Renderer::Cpu).expect("CPU zero reflector");
+    let (_, none) = still_ref("none", 0, Renderer::Cpu).expect("CPU baseline without reflector");
+    assert_eq!(zero, none, "reflectivity=0 matches scene without Reflector3D bit-identically");
+    assert_ne!(sharp, rough, "reactive roughness changes reflection image");
+    assert_ne!(sharp, none, "reflector renders visible reflection");
+
+    match still_ref("anim", 0, Renderer::Gpu) {
+        Ok((_, gpu)) => {
+            let db = psnr(&sharp, &gpu);
+            assert!(db >= 40.0, "TSX Reflector3D GPU matches CPU: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    }
+
+    let one = video_hashes("reflector.tsx", "reflector", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("reflector.tsx", "reflector", 4), "TSX reflector CPU 1T == 4T");
+    if cfg!(target_os = "macos") {
+        let gpu_one = video_hashes_with_renderer("reflector.tsx", "reflector", 1, Renderer::Gpu);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(
+            gpu_one,
+            video_hashes_with_renderer("reflector.tsx", "reflector", 4, Renderer::Gpu),
+            "TSX reflector GPU 1T == 4T"
+        );
+    }
+
+    for mode in ["bad-width", "bad-reflectivity"] {
+        let err = still_ref(mode, 0, Renderer::Cpu).expect_err("invalid reflector should fail");
+        assert!(err.to_string().contains("Reflector3D"), "error names Reflector3D for {mode}: {err}");
     }
 }

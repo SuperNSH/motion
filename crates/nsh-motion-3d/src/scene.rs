@@ -590,7 +590,9 @@ impl Material {
         }
         if self.transmission != 0.0 {
             let field = |name: &str, value: f32, range: &str, valid: bool| {
-                valid.then_some(()).ok_or_else(|| Error::new(format!("a material's {name} must be {range}, not {value}")))
+                valid
+                    .then_some(())
+                    .ok_or_else(|| Error::new(format!("a material's {name} must be {range}, not {value}")))
             };
             field("transmission", self.transmission, "from 0 to 1", (0.0..=1.0).contains(&self.transmission))?;
             field("ior", self.ior, "from 1 to 2.5", (MIN_IOR..=MAX_IOR).contains(&self.ior))?;
@@ -697,6 +699,37 @@ pub(crate) fn check_sprite(
     Ok(())
 }
 
+pub(crate) fn check_reflector(
+    width: f32,
+    depth: f32,
+    color: Vec3,
+    reflectivity: f32,
+    fresnel: f32,
+    roughness: f32,
+    matrix: &Mat4,
+) -> Result<()> {
+    check_transform(matrix).map_err(|error| Error::new(format!("Reflector3D: {}", error.message())))?;
+    if !(width.is_finite() && width > 0.0) {
+        return Err(Error::new(format!("Reflector3D: width must be a finite number above 0, not {width}")));
+    }
+    if !(depth.is_finite() && depth > 0.0) {
+        return Err(Error::new(format!("Reflector3D: depth must be a finite number above 0, not {depth}")));
+    }
+    if !color.is_finite() || color.min_element() < 0.0 {
+        return Err(Error::new("Reflector3D: color must be finite and non-negative"));
+    }
+    if !reflectivity.is_finite() || !(0.0..=1.0).contains(&reflectivity) {
+        return Err(Error::new(format!("Reflector3D: reflectivity must be from 0 to 1, not {reflectivity}")));
+    }
+    if !fresnel.is_finite() || !(0.0..=1.0).contains(&fresnel) {
+        return Err(Error::new(format!("Reflector3D: fresnel must be from 0 to 1, not {fresnel}")));
+    }
+    if !roughness.is_finite() || !(0.0..=1.0).contains(&roughness) {
+        return Err(Error::new(format!("Reflector3D: roughness must be from 0 to 1, not {roughness}")));
+    }
+    Ok(())
+}
+
 pub fn check_clip_plane(plane: Vec4) -> Result<Vec4> {
     if !plane.is_finite() {
         return Err(Error::new("material clipPlane must be finite numbers"));
@@ -773,6 +806,15 @@ pub enum Object {
         depth_test: bool,
         texture: Option<Arc<Texture>>,
         matrix: Mat4,
+    },
+    Reflector {
+        width: f32,
+        depth: f32,
+        matrix: Mat4,
+        color: Vec3,
+        reflectivity: f32,
+        fresnel: f32,
+        roughness: f32,
     },
 }
 
