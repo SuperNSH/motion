@@ -474,3 +474,122 @@ fn an_animated_gltf_renders_with_cpu_gpu_parity_and_determinism() {
     assert_eq!(one.lines().count(), 4);
     assert_eq!(one, hashes(4), "the animated clip is 1T == 4T");
 }
+
+/// `morph.tsx` with its glTF files, copied side by side like `animated_fixture`. `morph.gltf`: two morph targets
+/// ("Tall" lifts the top edge and tilts the normals, "Wide" widens it), mesh weights `[1, 0]`, node weights `[0, 1]`, clip "Blink".
+fn morph_fixture() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for name in ["morph.tsx", "morph.gltf", "mesh-weights.gltf", "broken-weights.gltf"] {
+        let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(name);
+        std::fs::copy(from, dir.path().join(name)).expect("the fixture");
+    }
+    let entry = dir.path().join("morph.tsx");
+    (dir, entry)
+}
+
+fn morph_still(composition: &str, frame: u32, renderer: Renderer) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
+    let (dir, entry) = morph_fixture();
+    let out = dir.path().join("morph.png");
+    let mut job = StillJob::new(entry, &out);
+    job.composition = Some(composition.to_owned());
+    job.frame = frame;
+    job.renderer = renderer;
+    render_still(&job)?;
+    Ok(decode_still(&out))
+}
+
+#[test]
+fn a_gltf_with_morph_targets_shows_its_default_weights_with_node_weights_over_mesh_weights() {
+    let (width, wide) = morph_still("morph-still", 0, Renderer::Cpu).expect("node weights");
+    assert!(
+        pixel_at(width, &wide, 100, 120)[0] > 90 && pixel_at(width, &wide, 240, 120)[0] > 90,
+        "node weights [0, 1] widen the quad to x = 78..242"
+    );
+    assert!(pixel_at(width, &wide, 160, 50)[0] < 20, "and leave its top edge at y = 79");
+    let (_, tall) = morph_still("morph-mesh-weights", 0, Renderer::Cpu).expect("mesh weights");
+    assert!(pixel_at(width, &tall, 160, 50)[0] > 90, "mesh weights [1, 0] lift the quad's top edge to y = 38");
+    assert!(pixel_at(width, &tall, 100, 120)[0] < 20, "and leave its side edges at x = 119..201");
+    assert!(
+        pixel_at(width, &tall, 160, 120)[0] >= pixel_at(width, &wide, 160, 120)[0] + 6,
+        "the tilted normals catch more of the light at (160, 120)"
+    );
+}
+
+#[test]
+fn a_weights_channel_plays_frame_by_frame_and_loops_or_holds() {
+    let at = |composition: &str, frame: u32| morph_still(composition, frame, Renderer::Cpu).expect("renders");
+    let (width, start) = at("morph", 0);
+    assert!(
+        pixel_at(width, &start, 160, 120)[0] > 90 && pixel_at(width, &start, 160, 70)[0] < 20,
+        "t=0: the first key [0, 0] replaces the node weights, so the quad is plain"
+    );
+    assert!(pixel_at(width, &start, 115, 120)[0] < 20, "and narrow");
+    let (_, middle) = at("morph", 1);
+    assert!(pixel_at(width, &middle, 160, 60)[0] > 90, "t=0.5: weights [0.5, 0.25] lift the top edge to y = 58");
+    assert!(pixel_at(width, &middle, 160, 50)[0] < 20, "but not to y = 50");
+    assert!(pixel_at(width, &middle, 115, 120)[0] > 90, "and move the left edge to x = 108");
+    assert!(pixel_at(width, &middle, 100, 120)[0] < 20, "but not to x = 100");
+    assert_eq!(at("morph", 2).1, start, "t=1 of a looping clip is back at its first key");
+    assert_eq!(at("morph", 3).1, middle, "and t=1.5 is t=0.5 again");
+    for frame in 0..4 {
+        assert_eq!(at("morph-index", frame).1, at("morph", frame).1, "frame {frame}: clip 0 is the clip named Blink");
+    }
+    let (_, held) = at("morph-hold", 2);
+    assert!(
+        pixel_at(width, &held, 160, 50)[0] > 90 && pixel_at(width, &held, 100, 120)[0] > 90,
+        "t=1 held: weights [1, 0.5] lift the top edge to y = 38 and move the left edge to x = 98"
+    );
+    assert_eq!(at("morph-hold", 3).1, held, "t=1.5 of a clamped clip holds t=1");
+}
+
+#[test]
+fn a_morphed_gltf_renders_with_cpu_gpu_parity_and_determinism() {
+    let (_, cpu) = morph_still("morph", 1, Renderer::Cpu).expect("CPU renders the morph");
+    match morph_still("morph", 1, Renderer::Gpu) {
+        Ok((_, gpu)) => {
+            let db = psnr(&cpu, &gpu);
+            assert!(db >= 35.0, "the morphed GPU still matches the CPU one: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    }
+    let hashes = |composition: &str, workers: usize, renderer| {
+        let (dir, entry) = morph_fixture();
+        let hashes = dir.path().join("hashes.txt");
+        let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+        job.composition = Some(composition.to_owned());
+        job.concurrency = Some(workers);
+        job.frame_hashes = Some(hashes.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        job.renderer = renderer;
+        nsh_motion::render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(&hashes).expect("the hash file")
+    };
+    for composition in ["morph", "morph-hold"] {
+        let one = hashes(composition, 1, Renderer::Cpu);
+        assert_eq!(one.lines().count(), 4);
+        assert_eq!(one, hashes(composition, 4, Renderer::Cpu), "{composition} is 1T == 4T on the CPU");
+    }
+    for composition in ["morph", "morph-hold"] {
+        let one = hashes(composition, 1, Renderer::Gpu);
+        assert_eq!(one, hashes(composition, 4, Renderer::Gpu), "{composition} is 1T == 4T on the GPU");
+    }
+    let hashes_of = |composition: &str| -> Vec<String> {
+        hashes(composition, 1, Renderer::Cpu)
+            .lines()
+            .map(|line| line.split_once(' ').expect("frame hash").1.to_owned())
+            .collect()
+    };
+    let one = hashes_of("morph");
+    assert_ne!(one[0], one[1], "the weights change the picture between frames");
+    assert_eq!(one[0], one[2], "and loop");
+    let held = hashes_of("morph-hold");
+    assert_ne!(held[0], held[2], "a clamped clip reaches its last key");
+    assert_eq!(held[2], held[3], "and holds it");
+}
+
+#[test]
+fn broken_morph_weights_fail_the_render_naming_mesh() {
+    let error = morph_still("morph-broken", 0, Renderer::Cpu).expect_err("one weight for two targets").to_string();
+    assert!(error.contains("Mesh: ") && error.contains("1 weights") && error.contains("2 morph targets"), "{error}");
+}
