@@ -1433,6 +1433,7 @@ impl GpuRenderer {
         if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
             return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
         }
+        scene.check_sky()?;
         if let Some(ssao) = scene.ssao {
             ssao.check()?;
         }
@@ -6042,8 +6043,8 @@ fn tone_uniform_with_opts(
     tone.vec4(forward.extend(half_tangent * size.0 as f32 / size.1 as f32));
     tone.vec4(right.extend(half_tangent));
     tone.vec4(up.extend(if scene.camera.ortho_height.is_some() { 1.0 } else { 0.0 }));
-    let (env_sin, env_cos) = scene.env_rotation.sin_cos();
-    tone.vec4(Vec4::new(env_cos, env_sin, scene.env_intensity.max(0.0), 0.0));
+    let (env_sin, env_cos) = scene.sky_rotation().sin_cos();
+    tone.vec4(Vec4::new(env_cos, env_sin, scene.env_intensity.max(0.0), scene.sky_level()));
     out
 }
 

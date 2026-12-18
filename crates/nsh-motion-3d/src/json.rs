@@ -96,6 +96,12 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
             None | Some(Value::Null) => 0.0,
             value => number(value, "envRotation").map_err(scene_error)?,
         },
+        background_rotation: match root.get("backgroundRotation") {
+            None | Some(Value::Null) => None,
+            value => Some(number(value, "backgroundRotation").map_err(scene_error)?),
+        },
+        background_blurriness: unit_or(root.get("backgroundBlurriness"), "backgroundBlurriness", 0.0)
+            .map_err(scene_error)?,
         shadows: flag(root.get("shadows"), "shadows", false).map_err(scene_error)?,
         antialias: antialias(root.get("antialias")).map_err(scene_error)?,
         tone_mapping: tone_mapping(root.get("toneMapping")).map_err(scene_error)?,
@@ -1953,6 +1959,41 @@ mod tests {
         let proj = scene.camera.projection(16.0 / 9.0);
         assert!(proj.is_finite());
         assert!((proj.w_axis.w - 1.0).abs() < 1e-6, "orthographic projection has w=1");
+        Ok(())
+    }
+
+    #[test]
+    fn background_rotation_and_blurriness_parse_with_their_ranges() -> Result<()> {
+        let json = |extra: &str| {
+            format!(
+                r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100}},"environment":{{"src":"assets/studio.hdr"}},"background":"environment","envRotation":0.5{extra}}}"#
+            )
+        };
+        let mut assets = MapAssets { srcs: Vec::new() };
+        let scene = parse_scene(&json(r#","backgroundRotation":-1.5,"backgroundBlurriness":0.25"#), &mut assets)?;
+        assert_eq!(scene.background_rotation, Some(-1.5));
+        assert!((scene.background_blurriness - 0.25).abs() < 1e-6);
+        assert!((scene.env_rotation - 0.5).abs() < 1e-6, "envRotation stays its own control");
+        for omitted in ["", r#","backgroundRotation":null,"backgroundBlurriness":null"#] {
+            let scene = parse_scene(&json(omitted), &mut assets)?;
+            assert_eq!((scene.background_rotation, scene.background_blurriness), (None, 0.0), "{omitted}");
+        }
+        for (extra, cause) in [
+            (r#","backgroundRotation":"soon""#, "Scene3D: backgroundRotation must be a finite number, not \"soon\""),
+            (r#","backgroundRotation":[1]"#, "Scene3D: backgroundRotation must be a finite number"),
+            (r#","backgroundBlurriness":1.5"#, "Scene3D: backgroundBlurriness must be from 0 to 1, not 1.5"),
+            (r#","backgroundBlurriness":-0.1"#, "Scene3D: backgroundBlurriness must be from 0 to 1, not -0.1"),
+            (
+                r#","backgroundBlurriness":"sharp""#,
+                "Scene3D: backgroundBlurriness must be a finite number, not \"sharp\"",
+            ),
+        ] {
+            let message = parse_scene(&json(extra), &mut assets)
+                .err()
+                .map(|error| error.message().to_owned())
+                .unwrap_or_default();
+            assert!(message.contains(cause), "{cause:?} in {message:?}");
+        }
         Ok(())
     }
 

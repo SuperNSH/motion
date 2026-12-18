@@ -184,6 +184,8 @@ export type Scene3DDesc = {
   environment?: Environment3D;
   envIntensity?: number;
   envRotation?: number;
+  backgroundRotation?: number;
+  backgroundBlurriness?: number;
   shadows?: boolean;
   antialias?: 1 | 2 | 4;
   toneMapping?: ToneMapping3D;
@@ -241,6 +243,8 @@ export type Scene3DProps = {
   environment?: Environment3D;
   envIntensity?: number;
   envRotation?: Value<number>;
+  backgroundRotation?: Value<number>;
+  backgroundBlurriness?: Value<number>;
   shadows?: boolean;
   antialias?: 1 | 2 | 4;
   toneMapping?: ToneMapping3D;
@@ -540,6 +544,13 @@ function boolean(component: string, prop: string, value: unknown): boolean {
 function positive(component: string, prop: string, value: number): number {
   if (!(Number.isFinite(value) && value > 0)) {
     throw new Error(`${component}: ${prop} must be a finite number above 0, got ${value}`);
+  }
+  return value;
+}
+
+function unit(component: string, prop: string, value: number): number {
+  if (!(Number.isFinite(value) && value >= 0 && value <= 1)) {
+    throw new Error(`${component}: ${prop} must be from 0 to 1, got ${value}`);
   }
   return value;
 }
@@ -967,6 +978,12 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
   }
   if (desc.motionBlur !== undefined) {
     out.motionBlur = motionBlurConfig(component, desc.motionBlur);
+  }
+  if (desc.backgroundRotation !== undefined) {
+    out.backgroundRotation = finite(component, "backgroundRotation", desc.backgroundRotation);
+  }
+  if (desc.backgroundBlurriness !== undefined) {
+    out.backgroundBlurriness = unit(component, "backgroundBlurriness", desc.backgroundBlurriness);
   }
   return out;
 }
@@ -1597,13 +1614,21 @@ function createSceneDescriptor(props: Scene3DProps, emitters: Emit[], revision: 
     const camFar = finite(component, "camera far", camera.far ?? 100);
     const envRotation =
       props.envRotation === undefined ? "" : `"envRotation":${finite(component, "envRotation", read(props.envRotation))},`;
+    const backgroundRotation =
+      props.backgroundRotation === undefined
+        ? ""
+        : `"backgroundRotation":${finite(component, "backgroundRotation", read(props.backgroundRotation))},`;
+    const backgroundBlurriness =
+      props.backgroundBlurriness === undefined
+        ? ""
+        : `"backgroundBlurriness":${unit(component, "backgroundBlurriness", read(props.backgroundBlurriness))},`;
     const ssao = `"ssao":${JSON.stringify(ssaoJson(component, read(props.ssao)))},`;
     const dof = props.dof === undefined ? "" : `"dof":${JSON.stringify(dofJson(component, read(props.dof)))},`;
     const post = props.post === undefined ? "" : `"post":${JSON.stringify(postJson(component, read(props.post)))},`;
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects);
-    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${ssao}${dof}${post}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${post}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   return (): string | string[] => {
     void revision();

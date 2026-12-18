@@ -1393,6 +1393,8 @@ pub struct Scene {
     pub background_environment: bool,
     pub env_intensity: f32,
     pub env_rotation: f32,
+    pub background_rotation: Option<f32>,
+    pub background_blurriness: f32,
     pub lights: Vec<Light>,
     pub shadows: bool,
     pub antialias: u32,
@@ -1417,6 +1419,8 @@ impl Default for Scene {
             background_environment: false,
             env_intensity: 1.0,
             env_rotation: 0.0,
+            background_rotation: None,
+            background_blurriness: 0.0,
             lights: Vec::new(),
             shadows: false,
             antialias: 2,
@@ -1430,6 +1434,31 @@ impl Default for Scene {
             post: None,
             motion_blur: None,
         }
+    }
+}
+
+impl Scene {
+    pub(crate) fn check_sky(&self) -> Result<()> {
+        if let Some(angle) = self.background_rotation
+            && !angle.is_finite()
+        {
+            return Err(Error::new(format!("Scene3D: backgroundRotation must be a finite number, not {angle}")));
+        }
+        if !(0.0..=1.0).contains(&self.background_blurriness) {
+            return Err(Error::new(format!(
+                "Scene3D: backgroundBlurriness must be from 0 to 1, not {}",
+                self.background_blurriness
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sky_rotation(&self) -> f32 {
+        self.background_rotation.unwrap_or(self.env_rotation)
+    }
+
+    pub(crate) fn sky_level(&self) -> f32 {
+        self.background_blurriness * self.env_map.as_deref().map_or(0.0, EnvMap::max_level)
     }
 }
 

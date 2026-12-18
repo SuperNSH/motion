@@ -115,7 +115,7 @@ fn sky_radiance(uv: vec2f) -> vec3f {
         atan2(rotated.z, rotated.x) * (1.0 / (2.0 * PI)) + 0.5,
         acos(clamp(rotated.y, -1.0, 1.0)) * (1.0 / PI),
     );
-    return textureSampleLevel(env_map, env_sampler, sky_uv, 0.0).xyz * tone.env.z;
+    return textureSampleLevel(env_map, env_sampler, sky_uv, tone.env.w).xyz * tone.env.z;
 }
 
 fn backdrop_pixel(position: vec4f) -> vec4f {
