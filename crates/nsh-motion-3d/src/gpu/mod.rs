@@ -1079,6 +1079,9 @@ impl GpuRenderer {
         if let Some(post) = scene.post {
             post.check()?;
         }
+        if let Some(fog) = scene.fog {
+            fog.check()?;
+        }
         let alignment =
             DRAW_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
         let mut opaque_world: Vec<WorldTriangle> = Vec::new();
