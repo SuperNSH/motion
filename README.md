@@ -50,7 +50,7 @@ To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`
 cargo install --locked --git https://github.com/SuperNSH/motion nsh-motion
 ```
 
-`--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to 0.10.0 from crates.io, so a newer NSH does
+`--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to 0.10.1 from crates.io, so a newer NSH does
 not change this build until the pin is moved on purpose.
 
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point `FFMPEG` and `FFPROBE` at the
@@ -501,7 +501,7 @@ nsh-motion render my-app/video.tsx -o out.mp4   # builds the runner first, then 
 Not supported:
 
 - Packages with Rust that come through `nsh.json` `"dependencies"`: only the crates listed in `"rust"` are linked.
-- Crates that use another nsh-core than the one nsh-motion builds with: they must ask for NSH crates at 0.10.0 from
+- Crates that use another nsh-core than the one nsh-motion builds with: they must ask for NSH crates at 0.10.1 from
   crates.io (a `longbridge/nsh` git pin in nsh-motion's `Cargo.toml` is patched into their build).
 
 ## Authoring

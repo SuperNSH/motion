@@ -15,12 +15,12 @@ repository = "https://github.com/SuperNSH/motion"
 # why: vendored until rust-skia#1405 and #1406 are released; see docs/plans/upstream-switches.md.
 skia-safe = { package = "nsh-skia-safe", version = "=0.158.0", features = ["textlayout", "svg", "webp"] }
 # why: exact, so a newer NSH does not change the build; nsh-webgpu's requirement must accept this version (docs/plans/upstream-switches.md).
-nsh-base = { version = "=0.10.0" }
-nsh-bundler = { version = "=0.10.0" }
-nsh-core = { version = "=0.10.0", features = ["svg"] }
-nsh-engine = { version = "=0.10.0" }
-nsh-gpu = { version = "=0.10.0" }
-nsh-js = { version = "=0.10.0" }
+nsh-base = { version = "=0.10.1" }
+nsh-bundler = { version = "=0.10.1" }
+nsh-core = { version = "=0.10.1", features = ["svg"] }
+nsh-engine = { version = "=0.10.1" }
+nsh-gpu = { version = "=0.10.1" }
+nsh-js = { version = "=0.10.1" }
 nsh-webgpu = { git = "https://github.com/SuperNSH/webgpu", rev = "0d21e254b0f0e5d2b3b2034464aa11958d07ff73", default-features = false }
 base64 = "0.22"
 blake3 = "1"

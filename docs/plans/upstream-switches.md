@@ -25,8 +25,9 @@ When a skia-safe release contains both:
 ## nsh-webgpu from a git commit
 
 Today `nsh-webgpu` comes from `SuperNSH/webgpu` at commit `0d21e254` by git (`Cargo.toml`), not from crates.io. The crates.io
-release (0.2.0) requires nsh-core 0.9.0 and wgpu 29; that commit requires nsh-core 0.10.0, the version the NSH crates are
-pinned to (`=0.10.0`, crates.io), so `Cargo.lock` holds one copy of each NSH crate with no `[patch.crates-io]`.
+release (0.2.0) requires nsh-core 0.9.0 and wgpu 29; that commit requires nsh-core 0.10.0 (which accepts 0.10.1), the
+version line the NSH crates are pinned to (`=0.10.1`, crates.io), so `Cargo.lock` holds one copy of each NSH crate with
+no `[patch.crates-io]`.
 
 `nsh-webgpu`'s requirement picks its nsh-core: a `[patch.crates-io]` entry only applies where its version satisfies the
 dependent's requirement, and cargo refuses one that points back at crates.io, so nothing in this repo can move
