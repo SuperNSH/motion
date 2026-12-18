@@ -12,11 +12,12 @@ use wgpu::util::DeviceExt;
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::render::{
-    BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, face_normal, line_vertex, polyline_sides,
+    BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, face_normal, line_vertex, point_quads,
+    points_material, polyline_sides,
 };
 use crate::scene::{
     AlphaMode, Blending, Environment, Fog, Instance, LightKind, Material, Mesh, Object, Scene, Texture, TextureFilter,
-    TextureWrap, ToneMapping, check_clip_plane, check_transform, linear_to_srgb,
+    TextureWrap, ToneMapping, check_clip_plane, check_points, check_transform, linear_to_srgb,
 };
 use crate::shade::project;
 
@@ -971,6 +972,9 @@ impl GpuRenderer {
                             return Err(Error::new("a line has a non-finite point or transform"));
                         }
                     }
+                    Object::Points { positions, colors, sizes, size, color, texture, matrix, .. } => {
+                        check_points(positions, colors, sizes, *size, *color, texture.as_deref(), matrix)?;
+                    }
                 }
             }
         }
@@ -1101,6 +1105,9 @@ impl GpuRenderer {
                             return Err(Error::new("a line has a non-finite point or transform"));
                         }
                     }
+                    Object::Points { positions, colors, sizes, size, color, texture, matrix, .. } => {
+                        check_points(positions, colors, sizes, *size, *color, texture.as_deref(), matrix)?;
+                    }
                 }
             }
         }
@@ -1145,6 +1152,48 @@ impl GpuRenderer {
                     let index = intern_material(&mut world_materials, &material);
                     let target = if transparent { &mut transparent_world } else { &mut opaque_world };
                     line_triangles(points, *width, matrix, camera.position, index, target);
+                }
+                Object::Points {
+                    positions,
+                    colors,
+                    sizes,
+                    size,
+                    color,
+                    size_attenuation,
+                    blending,
+                    texture,
+                    matrix,
+                } => {
+                    if positions.is_empty() {
+                        continue;
+                    }
+                    let material = points_material(*color, *blending, texture);
+                    let index = intern_material(&mut world_materials, &material);
+                    point_quads(
+                        &camera,
+                        height as f32,
+                        positions,
+                        colors,
+                        sizes,
+                        *size,
+                        *size_attenuation,
+                        matrix,
+                        |corners, sort_key| {
+                            transparent_world.push(WorldTriangle {
+                                corners: [0, 1, 2].map(|k| {
+                                    vertex(
+                                        corners[k].world,
+                                        corners[k].normal,
+                                        corners[k].uv,
+                                        corners[k].color,
+                                        CORNERS[k],
+                                    )
+                                }),
+                                key: sort_key,
+                                material: index,
+                            });
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -2575,6 +2624,7 @@ fn scene_has_normal_transparent(scene: &Scene) -> bool {
                         && (mesh.colors.iter().any(|c| c.w < 1.0) || instances.iter().any(|i| i.color.w < 1.0))))
         }
         Object::Line { color, .. } => color.w < 1.0,
+        Object::Points { positions, blending, .. } => !positions.is_empty() && *blending != Blending::Additive,
     })
 }
 
@@ -2845,6 +2895,7 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.cast_shadow == b.cast_shadow
         && a.receive_shadow == b.receive_shadow
         && a.clip_plane.map(|p| p.to_array().map(f32::to_bits)) == b.clip_plane.map(|p| p.to_array().map(f32::to_bits))
+        && a.point_disc == b.point_disc
 }
 
 fn check_mesh_object(matrix: &Mat4, material: &Material) -> Result<()> {
@@ -3213,7 +3264,8 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (u32::from(material.roughness_map.is_some()) << 7)
         | (u32::from(material.metalness_from_roughness) << 8)
         | (u32::from(material.ao_map.is_some()) << 9)
-        | (u32::from(material.clip_plane.is_some()) << 10);
+        | (u32::from(material.clip_plane.is_some()) << 10)
+        | (u32::from(material.point_disc) << 11);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
     draw.vec4(material.clip_plane.map_or(Vec4::ZERO, |plane| plane / plane.truncate().length()));
 }

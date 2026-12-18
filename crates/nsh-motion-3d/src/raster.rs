@@ -18,6 +18,7 @@ pub(crate) struct WTri {
     pub vertices: [WVertex; 3],
     pub material: u32,
     pub casts_shadow: bool,
+    pub sort_key: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -110,8 +111,10 @@ pub(crate) fn project(
         if polygon.len() < 3 {
             continue;
         }
-        let centroid = tri.vertices.iter().map(|vertex| vertex.world).sum::<Vec3>() / 3.0;
-        let key = centroid.distance_squared(eye);
+        let key = tri.sort_key.unwrap_or_else(|| {
+            let centroid = tri.vertices.iter().map(|vertex| vertex.world).sum::<Vec3>() / 3.0;
+            centroid.distance_squared(eye)
+        });
         for index in 1..polygon.len() - 1 {
             let corners = [polygon[0], polygon[index], polygon[index + 1]];
             let inv_w = corners.map(|corner| 1.0 / corner.clip.w);
@@ -284,6 +287,11 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     }
     let mut albedo = material.color.truncate() * vertex_color.truncate();
     let mut alpha = material.color.w * vertex_color.w;
+    if material.point_disc {
+        let d = (uv - Vec2::splat(0.5)).length();
+        let t = ((0.5 - d) / (0.5 - 0.32)).clamp(0.0, 1.0);
+        alpha *= t * t * (3.0 - 2.0 * t);
+    }
     if let Some(texture) = &material.texture {
         let texel = sample_texture(texture, uv);
         albedo *= texel.truncate();

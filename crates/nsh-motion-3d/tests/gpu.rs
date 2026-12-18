@@ -6,7 +6,8 @@ use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::gpu::{GpuRenderer, render_gpu};
 use nsh_motion_3d::{
     AlphaMode, Blending, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object, Result,
-    Scene, Text3DOptions, Texture, ToneMapping, lathe_mesh, primitive, render, srgb_color, text_mesh,
+    Scene, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, primitive, render, srgb_color,
+    text_mesh,
 };
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -896,5 +897,118 @@ fn texture_uv_offset_and_rotation_match_cpu_gpu_determinism_and_identity() -> Re
     let bad_scene = make_scene(bad_mat)?;
     assert!(render(&bad_scene, 32, 32, 1).is_err(), "CPU rejects non-finite UV offset");
     assert!(render_gpu(&device, &queue, &bad_scene, 32, 32).is_err(), "GPU rejects non-finite UV offset");
+    Ok(())
+}
+
+#[test]
+fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let tex = Arc::new(
+        Texture::from_srgb_rgba8(2, 2, &[255, 60, 60, 255, 60, 255, 60, 255, 60, 60, 255, 255, 255, 255, 60, 200])?
+            .with_sampler(TextureWrap::ClampToEdge, TextureWrap::ClampToEdge, TextureFilter::Linear),
+    );
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.antialias = 2;
+    scene.background = Some(Vec4::new(0.02, 0.03, 0.06, 1.0));
+    scene.lights = vec![light(LightKind::Ambient, Vec3::ZERO, 1.0, Vec3::ONE)];
+    scene.objects = vec![
+        mesh(
+            "box",
+            &[0.8, 0.8, 0.8],
+            Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            material(Vec4::new(0.2, 0.3, 0.7, 1.0), 0.0, 0.6),
+        )?,
+        Object::Points {
+            positions: vec![
+                Vec3::new(-0.9, 0.3, 1.2),
+                Vec3::new(-0.2, 0.0, -1.2),
+                Vec3::new(0.1, 0.1, 1.1),
+                Vec3::new(0.8, -0.3, 0.4),
+            ],
+            colors: vec![
+                Vec4::new(1.0, 0.2, 0.1, 0.9),
+                Vec4::new(0.1, 1.0, 0.2, 1.0),
+                Vec4::new(1.0, 0.9, 0.2, 0.75),
+                Vec4::new(0.2, 0.7, 1.0, 0.85),
+            ],
+            sizes: vec![0.45, 0.6, 0.55, 0.5],
+            size: 0.3,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            texture: None,
+            matrix: Mat4::from_rotation_y(0.15),
+        },
+        Object::Points {
+            positions: vec![Vec3::new(0.0, -0.5, 1.3), Vec3::new(0.1, -0.45, 1.35)],
+            colors: vec![Vec4::new(0.6, 0.2, 0.05, 1.0), Vec4::new(0.2, 0.5, 0.8, 1.0)],
+            sizes: Vec::new(),
+            size: 0.45,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Additive,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Points {
+            positions: vec![Vec3::new(-0.9, -0.55, 0.6)],
+            colors: Vec::new(),
+            sizes: Vec::new(),
+            size: 0.5,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            texture: Some(tex),
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Points {
+            positions: vec![Vec3::new(1.0, 0.55, -1.0)],
+            colors: Vec::new(),
+            sizes: Vec::new(),
+            size: 18.0,
+            color: Vec4::new(0.9, 0.2, 0.8, 1.0),
+            size_attenuation: false,
+            blending: Blending::Normal,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+    ];
+
+    let cpu1 = render(&scene, 192, 144, 1)?;
+    let cpu4 = render(&scene, 192, 144, 4)?;
+    assert_eq!(cpu1.rgba, cpu4.rgba, "CPU points 1T == 4T");
+    let gpu1 = gpu_image(&device, &queue, &scene, 192, 144);
+    let gpu2 = gpu_image(&device, &queue, &scene, 192, 144);
+    assert_eq!(gpu1.rgba, gpu2.rgba, "GPU points deterministic");
+    let (db, similar) = (psnr(&cpu1.rgba, &gpu1.rgba), ssim(&cpu1.rgba, &gpu1.rgba, 192, 144));
+    eprintln!("points cloud parity: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 38.0 && similar >= 0.995, "points parity: {db:.2} dB, SSIM {similar:.5}");
+
+    let mut ortho_scene = scene.clone();
+    ortho_scene.camera.ortho_height = Some(3.0);
+    let ortho_cpu = render(&ortho_scene, 160, 120, 1)?;
+    let ortho_gpu = gpu_image(&device, &queue, &ortho_scene, 160, 120);
+    let (odb, osimilar) = (psnr(&ortho_cpu.rgba, &ortho_gpu.rgba), ssim(&ortho_cpu.rgba, &ortho_gpu.rgba, 160, 120));
+    eprintln!("points ortho parity: {odb:.2} dB, SSIM {osimilar:.5}");
+    assert!(odb >= 38.0 && osimilar >= 0.995, "points ortho parity: {odb:.2} dB, SSIM {osimilar:.5}");
+
+    let mut bad = Scene::default();
+    bad.objects = vec![Object::Points {
+        positions: vec![Vec3::ZERO],
+        colors: vec![Vec4::ONE, Vec4::ONE],
+        sizes: Vec::new(),
+        size: 0.1,
+        color: Vec4::ONE,
+        size_attenuation: true,
+        blending: Blending::Normal,
+        texture: None,
+        matrix: Mat4::IDENTITY,
+    }];
+    let err = render_gpu(&device, &queue, &bad, 32, 32).expect_err("GPU rejects invalid points");
+    assert!(err.message().contains("Points3D"), "GPU error names Points3D: {}", err.message());
     Ok(())
 }

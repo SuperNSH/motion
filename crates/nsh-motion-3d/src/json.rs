@@ -13,7 +13,7 @@ use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
     Blending, Bloom, Camera, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, Scene, Texture,
-    ToneMapping, check_clip_plane, check_transform, srgb_color,
+    ToneMapping, check_clip_plane, check_points, check_transform, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -126,7 +126,11 @@ fn scene_error(error: Error) -> Error {
 
 fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec<Object>) -> Result<()> {
     let fields = object(value, "object")?;
-    let component = fields.get("component").and_then(Value::as_str).unwrap_or("Mesh");
+    let kind_name = fields.get("kind").and_then(Value::as_str);
+    let component = fields
+        .get("component")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| if kind_name == Some("points") { "Points3D" } else { "Mesh" });
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
     let cast = flag(fields.get("castShadow"), "castShadow", true).map_err(fail)?;
     let receive = flag(fields.get("receiveShadow"), "receiveShadow", true).map_err(fail)?;
@@ -138,7 +142,7 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
                 material.cast_shadow &= cast;
                 material.receive_shadow &= receive;
             }
-            Object::Line { .. } => {}
+            Object::Line { .. } | Object::Points { .. } => {}
         }
     }
     Ok(())
@@ -416,6 +420,55 @@ fn shapes(
             let width = positive(fields.get("width"), "line width").map_err(fail)?;
             let color = color4(fields.get("color"), "line color").map_err(fail)?;
             out.push(Object::Line { points, width, color, matrix });
+            Ok(())
+        }
+        "points" => {
+            let positions = points3_any(fields.get("positions"), "positions").map_err(fail)?;
+            let colors = match fields.get("colors").filter(|v| !v.is_null()) {
+                Some(v) => rgba_list(v, "colors").map_err(fail)?,
+                None => Vec::new(),
+            };
+            let sizes = match fields.get("sizes").filter(|v| !v.is_null()) {
+                Some(v) => numbers(Some(v), "sizes").map_err(fail)?,
+                None => Vec::new(),
+            };
+            let size = match fields.get("size").filter(|v| !v.is_null()) {
+                Some(v) => positive(Some(v), "size").map_err(fail)?,
+                None => 0.1,
+            };
+            let base_color = match fields.get("color").filter(|v| !v.is_null()) {
+                Some(v) => color4(Some(v), "color").map_err(fail)?,
+                None => Vec4::ONE,
+            };
+            let opacity = match fields.get("opacity").filter(|v| !v.is_null()) {
+                Some(v) => unit(Some(v), "opacity").map_err(fail)?,
+                None => 1.0,
+            };
+            let color = Vec4::new(base_color.x, base_color.y, base_color.z, base_color.w * opacity);
+            let size_attenuation = flag(fields.get("sizeAttenuation"), "sizeAttenuation", true).map_err(fail)?;
+            let blending = match fields.get("blending").filter(|v| !v.is_null()) {
+                None => Blending::Normal,
+                Some(v) => match text(Some(v), "blending").map_err(fail)? {
+                    "normal" => Blending::Normal,
+                    "additive" => Blending::Additive,
+                    other => {
+                        return Err(fail(Error::new(format!("blending must be normal or additive, not \"{other}\""))));
+                    }
+                },
+            };
+            let texture = texture_field(fields.get("map"), "map", false, assets).map_err(fail)?;
+            check_points(&positions, &colors, &sizes, size, color, texture.as_deref(), &matrix)?;
+            out.push(Object::Points {
+                positions,
+                colors,
+                sizes,
+                size,
+                color,
+                size_attenuation,
+                blending,
+                texture,
+                matrix,
+            });
             Ok(())
         }
         "text" => {
@@ -1651,6 +1704,26 @@ mod tests {
             );
             let err = parse_scene(&bad_json, &mut assets).expect_err("invalid uv transform").to_string();
             assert!(err.contains(expected), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn points_json_parses_defaults_and_rejects_invalid_fields() -> Result<()> {
+        let json = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"points","component":"Points3D","positions":[0,0,0,1,0,0],"matrix":{IDENTITY_M}}}]}}"#
+        );
+        let scene = parse_scene(&json, &mut StubAssets)?;
+        assert_eq!(scene.objects.len(), 1);
+        for (bad_obj, label) in [
+            (r#"{"kind":"points","positions":[0,0,0,1,0,0],"colors":[[1,0,0]]}"#, "colors length"),
+            (r#"{"kind":"points","positions":[0,0,0,1,0,0],"sizes":[0.1]}"#, "sizes length"),
+            (r#"{"kind":"points","positions":[0,0,0],"size":-0.2}"#, "size"),
+            (r#"{"kind":"points","positions":[[0,0,0]],"matrix":[0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}"#, "singular"),
+        ] {
+            let bad = format!(r#"{{{SCENE_HEAD},"objects":[{bad_obj}]}}"#);
+            let err = parse_scene(&bad, &mut StubAssets).expect_err(label).to_string();
+            assert!(err.contains("Points3D"), "error for {label} should name Points3D: {err}");
         }
         Ok(())
     }
