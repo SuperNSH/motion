@@ -409,6 +409,9 @@ fn the_studio_page_carries_the_round_13_fixes() {
         "id=\"qa-run-note\"",
         "runNote.appendChild(progress);",
         ".qa-run-note:not([hidden]) { flex: none; display: grid; gap: 6px; }",
+        ".finding .msg-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; min-width: 0; flex: 1 1 160px; }",
+        "text.title = group.message;",
+        "node.title = node.textContent;",
     ];
     let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
     assert!(missing.is_empty(), "the page needs {missing:?}");

@@ -1218,10 +1218,14 @@ function renderFindings() {
     head.appendChild(element("span", "sev " + group.severity));
     const msg = element("span", "msg");
     msg.appendChild(element("span", "sev-label " + group.severity, group.severity));
-    msg.appendChild(document.createTextNode(group.message));
+    const text = element("span", "msg-text", group.message);
+    text.title = group.message;
+    msg.appendChild(text);
     head.appendChild(msg);
     head.appendChild(element("span", "where", group.first === Infinity ? "" : "frames " + group.first + "–" + group.last));
-    head.appendChild(element("span", "node", group.node || "frame"));
+    const node = element("span", "node", group.node || "frame");
+    node.title = node.textContent;
+    head.appendChild(node);
     head.appendChild(element("span", "count", group.count + (expanded ? " ▾" : " ▸")));
     head.addEventListener("click", () => {
       jumpToFinding(group.items[0]);
