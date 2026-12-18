@@ -382,7 +382,7 @@ fn wrap_nearest(coord: f32, size: u32, mode: TextureWrap) -> usize {
     ((u * size as f32).floor() as usize).min(size as usize - 1)
 }
 
-fn wrap_linear(coord: f32, size: u32, mode: TextureWrap) -> (usize, usize, f32) {
+pub(crate) fn wrap_linear(coord: f32, size: u32, mode: TextureWrap) -> (usize, usize, f32) {
     let size_i = size as i64;
     let size_f = size as f32;
     match mode {

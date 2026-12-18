@@ -1,8 +1,9 @@
 use std::f32::consts::PI;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use glam::Vec3;
 
+use crate::env_map::EnvMap;
 use crate::scene::{Environment, Light, LightKind};
 use crate::shadow::ShadowMap;
 
@@ -44,6 +45,7 @@ pub(crate) struct Lighting {
     hemispheres: Vec<Hemisphere>,
     ambient: Vec3,
     environment: Environment,
+    env_map: Option<Arc<EnvMap>>,
     env_intensity: f32,
     env_cos: f32,
     env_sin: f32,
@@ -56,6 +58,7 @@ impl Lighting {
     pub(crate) fn new(
         lights: &[Light],
         environment: Environment,
+        env_map: Option<Arc<EnvMap>>,
         env_intensity: f32,
         env_rotation: f32,
         shadow: Option<ShadowMap>,
@@ -96,10 +99,11 @@ impl Lighting {
             hemispheres,
             ambient,
             environment,
+            env_map: env_map.clone(),
             env_intensity: env_intensity.max(0.0),
             env_cos: env_rotation.cos(),
             env_sin: env_rotation.sin(),
-            sh: project(environment),
+            sh: env_map.map_or_else(|| project(environment), |map| map.sh),
             shadow_index: shadow.as_ref().and(shadow_index),
             shadow,
         }
@@ -180,7 +184,11 @@ impl Lighting {
             let fms = fss_ess * favg / (Vec3::ONE - ems * favg).max(Vec3::splat(1e-4));
             let reflected = (2.0 * nv * normal - view).normalize_or(normal);
             let env_reflected = self.rotate_env(reflected);
-            let env_spec = sky(self.environment, env_reflected, roughness) * env_scale;
+            let radiance = |blur: f32| match &self.env_map {
+                Some(map) => map.sample(env_reflected, blur * map.max_level()),
+                None => sky(self.environment, env_reflected, blur),
+            };
+            let env_spec = radiance(roughness) * env_scale;
             let env_blur = irradiance(&self.sh, env_reflected).max(Vec3::ZERO) / PI * env_scale;
             let prefiltered = env_spec.lerp(env_blur, roughness * roughness * roughness);
             let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
@@ -189,7 +197,7 @@ impl Lighting {
             if coat > 0.0 {
                 let coat_brdf = env_brdf(coat_roughness, nv);
                 let coat_f = (0.04 * coat_brdf.x + coat_brdf.y) * coat;
-                let coat_env = sky(self.environment, env_reflected, coat_roughness) * env_scale;
+                let coat_env = radiance(coat_roughness) * env_scale;
                 let coat_prefiltered = coat_env.lerp(env_blur, coat_roughness * coat_roughness * coat_roughness);
                 ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
             }
@@ -337,7 +345,7 @@ fn compute_project(environment: Environment) -> [Vec3; 9] {
     coefficients
 }
 
-fn basis(d: Vec3) -> [f32; 9] {
+pub(crate) fn basis(d: Vec3) -> [f32; 9] {
     [
         0.282_095,
         0.488_603 * d.y,
@@ -351,7 +359,7 @@ fn basis(d: Vec3) -> [f32; 9] {
     ]
 }
 
-fn irradiance(sh: &[Vec3; 9], n: Vec3) -> Vec3 {
+pub(crate) fn irradiance(sh: &[Vec3; 9], n: Vec3) -> Vec3 {
     const C1: f32 = 0.429_043;
     const C2: f32 = 0.511_664;
     const C3: f32 = 0.743_125;

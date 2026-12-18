@@ -1,13 +1,21 @@
+const PI: f32 = 3.14159265358979;
+
 struct Tone {
     background: vec4f,
     info: vec4u,
     grade: vec4f,
+    forward: vec4f,
+    right: vec4f,
+    up: vec4f,
+    env: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> tone: Tone;
 @group(0) @binding(1) var radiance: texture_2d<f32>;
 @group(0) @binding(2) var glow: texture_2d<f32>;
 @group(0) @binding(3) var linear_sampler: sampler;
+@group(1) @binding(0) var env_map: texture_2d<f32>;
+@group(1) @binding(1) var env_sampler: sampler;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -68,6 +76,14 @@ fn tone_map(color: vec3f) -> vec3f {
     }
 }
 
+fn normalize_or(value: vec3f, fallback: vec3f) -> vec3f {
+    let length_squared = dot(value, value);
+    if length_squared > 1e-20 && length_squared < 3.0e38 {
+        return value * inverseSqrt(length_squared);
+    }
+    return fallback;
+}
+
 fn to_srgb3(value: vec3f) -> vec3f {
     let linear = clamp(value, vec3f(0.0), vec3f(1.0));
     let high = 1.055 * pow(linear, vec3f(1.0 / 2.4)) - vec3f(0.055);
@@ -100,10 +116,29 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     if alpha > 0.0 {
         rgb = tone_map(light / alpha) * alpha;
     }
-    if tone.info.x != 0u {
+    if tone.info.x == 1u {
         let behind = 1.0 - alpha;
         rgb += tone.background.xyz * tone.background.w * behind;
         alpha += tone.background.w * behind;
+    } else if tone.info.x == 2u {
+        let ndc = vec2f(uv.x, 1.0 - uv.y) * 2.0 - 1.0;
+        var direction = tone.forward.xyz;
+        if tone.up.w == 0.0 {
+            let side = tone.right.xyz * (ndc.x * tone.forward.w) + tone.up.xyz * (ndc.y * tone.right.w);
+            direction = normalize_or(tone.forward.xyz + side, tone.forward.xyz);
+        }
+        let rotated = vec3f(
+            direction.x * tone.env.x - direction.z * tone.env.y,
+            direction.y,
+            direction.x * tone.env.y + direction.z * tone.env.x,
+        );
+        let sky_uv = vec2f(
+            atan2(rotated.z, rotated.x) * (1.0 / (2.0 * PI)) + 0.5,
+            acos(clamp(rotated.y, -1.0, 1.0)) * (1.0 / PI),
+        );
+        let radiance = textureSampleLevel(env_map, env_sampler, sky_uv, 0.0).xyz * tone.env.z * tone.grade.x;
+        rgb += tone_map(radiance) * (1.0 - alpha);
+        alpha = 1.0;
     }
     var straight = vec3f(0.0);
     if alpha > 0.0 {

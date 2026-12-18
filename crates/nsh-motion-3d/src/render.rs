@@ -1,10 +1,11 @@
 use std::sync::{
-    OnceLock,
+    Arc, OnceLock,
     atomic::{AtomicUsize, Ordering},
 };
 
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
+use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
@@ -51,7 +52,14 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
     }
     let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
-    let lighting = Lighting::new(&scene.lights, scene.environment, scene.env_intensity, scene.env_rotation, shadow);
+    let lighting = Lighting::new(
+        &scene.lights,
+        scene.environment,
+        scene.env_map.clone(),
+        scene.env_intensity,
+        scene.env_rotation,
+        shadow,
+    );
     let mut screen = raster::project(&triangles, &materials, view_projection, camera.position, (width, height));
     raster::order(&mut screen);
     let tiles_x = width.div_ceil(TILE);
@@ -75,8 +83,73 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     };
     let tiles = paint(&drawing, &bins, (width, height), tiles_x, threads);
     let radiance = compose(&tiles, (width, height));
-    let look = Look { tone: scene.tone_mapping, exposure: scene.exposure, background: scene.background };
+    let look = Look {
+        tone: scene.tone_mapping,
+        exposure: scene.exposure,
+        background: scene.background,
+        sky: scene
+            .background_environment
+            .then(|| {
+                scene
+                    .env_map
+                    .clone()
+                    .map(|map| SkyBackdrop::new(map, &camera, (width, height), scene.env_rotation, scene.env_intensity))
+            })
+            .flatten(),
+    };
     Ok(finish(&radiance, (width, height), look, scene.bloom, threads))
+}
+
+struct SkyBackdrop {
+    map: Arc<EnvMap>,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    spread: Vec2,
+    ortho: bool,
+    env_cos: f32,
+    env_sin: f32,
+    intensity: f32,
+}
+
+pub(crate) fn camera_basis(camera: &Camera) -> (Vec3, Vec3, Vec3) {
+    let forward = (camera.target - camera.position).normalize_or(Vec3::NEG_Z);
+    let right = forward.cross(camera_up(camera)).normalize_or(Vec3::X);
+    (forward, right, right.cross(forward))
+}
+
+impl SkyBackdrop {
+    fn new(map: Arc<EnvMap>, camera: &Camera, size: (u32, u32), rotation: f32, intensity: f32) -> Self {
+        let (forward, right, up) = camera_basis(camera);
+        let half_tangent = (camera.fov_y_degrees.to_radians() * 0.5).tan();
+        Self {
+            map,
+            forward,
+            right,
+            up,
+            spread: Vec2::new(half_tangent * size.0 as f32 / size.1 as f32, half_tangent),
+            ortho: camera.ortho_height.is_some(),
+            env_cos: rotation.cos(),
+            env_sin: rotation.sin(),
+            intensity: intensity.max(0.0),
+        }
+    }
+
+    fn radiance(&self, x: u32, y: u32, size: (u32, u32)) -> Vec3 {
+        let ndc = Vec2::new((x as f32 + 0.5) / size.0 as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / size.1 as f32 * 2.0);
+        let direction = if self.ortho {
+            self.forward
+        } else {
+            (self.forward + self.right * (ndc.x * self.spread.x) + self.up * (ndc.y * self.spread.y))
+                .normalize_or(self.forward)
+        };
+        let rotated = Vec3::new(
+            direction.x * self.env_cos - direction.z * self.env_sin,
+            direction.y,
+            direction.x * self.env_sin + direction.z * self.env_cos,
+        );
+        self.map.sample(rotated, 0.0) * self.intensity
+    }
 }
 
 pub(crate) fn camera_up(camera: &Camera) -> Vec3 {
@@ -317,11 +390,11 @@ fn resolve_tile(tile: Tile, color: &[[f32; 4]], samples: usize) -> Vec<[f32; 4]>
     pixels
 }
 
-#[derive(Clone, Copy)]
 struct Look {
     tone: ToneMapping,
     exposure: f32,
     background: Option<Vec4>,
+    sky: Option<SkyBackdrop>,
 }
 
 pub(crate) const BLOOM_TAPS: i32 = 16;
@@ -402,7 +475,8 @@ fn finish(radiance: &[[f32; 4]], size: (u32, u32), look: Look, bloom: Option<Blo
             rgb += light;
             alpha = (alpha + light.max_element() * (1.0 - alpha)).clamp(0.0, 1.0);
         }
-        out.copy_from_slice(&encode_pixel(rgb, alpha, look.background, look.tone));
+        let sky = look.sky.as_ref().map(|sky| sky.radiance(index as u32 % size.0, index as u32 / size.0, size));
+        out.copy_from_slice(&encode_pixel(rgb, alpha, &look, sky));
     }
     Image { width: size.0, height: size.1, rgba }
 }
@@ -416,14 +490,17 @@ fn srgb_curve() -> &'static [u8] {
     })
 }
 
-fn encode_pixel(premultiplied: Vec3, alpha: f32, background: Option<Vec4>, tone: ToneMapping) -> [u8; 4] {
-    let scene = if alpha > 0.0 { tone_map(tone, premultiplied / alpha) * alpha } else { Vec3::ZERO };
-    let (rgb, alpha) = match background {
-        Some(backdrop) => {
-            let behind = 1.0 - alpha;
-            (scene + backdrop.truncate() * backdrop.w * behind, alpha + backdrop.w * behind)
-        }
-        None => (scene, alpha),
+fn encode_pixel(premultiplied: Vec3, alpha: f32, look: &Look, sky: Option<Vec3>) -> [u8; 4] {
+    let scene = if alpha > 0.0 { tone_map(look.tone, premultiplied / alpha) * alpha } else { Vec3::ZERO };
+    let (rgb, alpha) = match sky {
+        Some(radiance) => (scene + tone_map(look.tone, radiance * look.exposure) * (1.0 - alpha), 1.0),
+        None => match look.background {
+            Some(backdrop) => {
+                let behind = 1.0 - alpha;
+                (scene + backdrop.truncate() * backdrop.w * behind, alpha + backdrop.w * behind)
+            }
+            None => (scene, alpha),
+        },
     };
     let straight = if alpha > 0.0 { rgb / alpha } else { Vec3::ZERO };
     let curve = srgb_curve();
