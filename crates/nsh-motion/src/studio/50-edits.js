@@ -294,13 +294,7 @@ studio.mutate = (label, mutate, coalesce) => {
   }
   mutate(studio.doc);
   studio.pending = { label, coalesce: coalesce || null, composition: studio.docComposition };
-  if (!studio.scheduled) {
-    studio.scheduled = true;
-    requestAnimationFrame(() => {
-      studio.scheduled = false;
-      postEdits();
-    });
-  }
+  scheduleEdits();
   afterEdit();
 };
 studio.endGesture = (key) => {
@@ -370,6 +364,15 @@ function flushEdits() {
   }
 }
 
+function scheduleEdits() {
+  if (studio.scheduled) return;
+  studio.scheduled = true;
+  requestAnimationFrame(() => {
+    studio.scheduled = false;
+    postEdits();
+  });
+}
+
 function editPayload(pending, composition, doc) {
   return JSON.stringify({ composition, document: wireDocument(doc), label: pending.label, coalesce: pending.coalesce });
 }
@@ -417,6 +420,8 @@ function postEdits() {
 }
 
 function rollbackEdits(message, refused) {
+  // why: an edit made while the refused post was in flight is not in its payload, so it gets its own post afterwards
+  const newer = studio.pending;
   studio.pending = null;
   studio.scheduled = false;
   studio.lastPost = null;
@@ -442,6 +447,10 @@ function rollbackEdits(message, refused) {
   logClientError(message);
   afterEdit();
   markRefusedField(message, refused);
+  if (newer) {
+    studio.pending = newer;
+    scheduleEdits();
+  }
 }
 
 function detectRefusedFeature(message) {

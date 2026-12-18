@@ -447,6 +447,27 @@ fn the_studio_page_carries_the_round_14_fixes() {
 }
 
 #[test]
+fn the_studio_page_carries_the_round_15_fixes() {
+    let dir = scratch("round-15");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hooks = [
+        "const newer = studio.pending;",
+        "if (newer) { studio.pending = newer; scheduleEdits(); }",
+        "function scheduleEdits() { if (studio.scheduled) return; studio.scheduled = true; requestAnimationFrame(() => { studio.scheduled = false; postEdits(); }); }",
+        "if (refused.markers && !sameJson(refused.markers, confirmedMarkers)) studio.doc.markers = copyObject(confirmedMarkers);",
+    ];
+    let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
+    assert!(missing.is_empty(), "the page needs {missing:?}");
+    assert!(
+        !flat.contains("function rollbackEdits(message, refused) { studio.pending = null; studio.scheduled = false;"),
+        "a rollback keeps the edit made after the refused payload was built and posts it on its own"
+    );
+    server.shutdown();
+}
+
+#[test]
 fn consecutive_frames_and_a_frame_behind_the_engine_match_the_stills() {
     let dir = scratch("sequence");
     let entry = entry_in(dir.path());
