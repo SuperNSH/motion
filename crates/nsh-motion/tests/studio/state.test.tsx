@@ -12,6 +12,7 @@ import {
 import { PLAYBACK_RATES } from "../../../../tsx/playback.ts";
 import * as S from "../../../../tsx/native-studio-state.ts";
 import { clipOf } from "../../../../tsx/native-studio-stage.tsx";
+import { saveStatusText } from "../../../../tsx/native-studio.tsx";
 import { isUndoable } from "./undoable.ts";
 import parity from "../fixtures/studio/export-parity.studio.json";
 import golden from "../fixtures/studio/export-parity.golden.json";
@@ -2842,8 +2843,8 @@ counted("exportStudioTsx names components from the layer names, keeps hidden lay
   check([tsx.includes("alignItems"), tsx.includes("flexShrink")]).toEqual([false, false]);
 });
 
-function runnerPlayer(): PlayerState {
-  const entries = [REEL, STILL].map((comp) => ({ id: comp.id, width: comp.width, height: comp.height, fps: comp.fps, durationInFrames: comp.duration, component: () => null, defaultProps: {} }));
+function runnerPlayer(comps: readonly S.StudioComp[] = [REEL, STILL]): PlayerState {
+  const entries = comps.map((comp) => ({ id: comp.id, width: comp.width, height: comp.height, fps: comp.fps, durationInFrames: comp.duration, component: () => null, defaultProps: {} }));
   return createPlayer({ entries: () => entries });
 }
 
@@ -2957,7 +2958,7 @@ counted("the store loads the sidecar, saves it and reports every status", async 
   const writes: string[] = [];
   const player = runnerPlayer();
   const loaded = createStudioStore(player, { read: async () => FIXTURE, write: async (_path, text) => { written = text; } });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(loaded);
   check([loaded.loadStatus(), loaded.loadError(), loaded.layers().length, loaded.selection()]).toEqual(["loaded", null, 6, []]);
   check([loaded.sidecarPath(), loaded.entryPath()]).toEqual(["/tmp/project/video.studio.json", "/tmp/project/video.tsx"]);
   check(outputSuggestions(loaded)).toEqual(["out/reel.mp4"]);
@@ -2968,7 +2969,7 @@ counted("the store loads the sidecar, saves it and reports every status", async 
   check([loaded.saveStatus(), loaded.saveError(), loaded.dirty()]).toEqual(["saved", null, false]);
   check(S.parseStudioSidecar(written, fpsOf).reel.layers.length).toBe(7);
   const failing = createStudioStore(runnerPlayer(), { read: async () => FIXTURE, write: async () => { throw Object.assign(new Error("disk full"), { code: "ENOSPC" }); } });
-  await Promise.resolve();
+  await settled(failing);
   failing.dispatch({ type: "ADD_MARKER", frame: 2 });
   await saveStudioSidecar(failing);
   check([failing.saveStatus(), failing.saveError(), failing.dirty()]).toEqual(["error", "disk full", true]);
@@ -2976,18 +2977,18 @@ counted("the store loads the sidecar, saves it and reports every status", async 
   const denied = createStudioStore(runnerPlayer(), { read: async () => { throw Object.assign(new Error("filesystem read of `/x` is not granted by capabilities.fs.read"), { code: "ERR_ACCESS_DENIED" }); } });
   const broken = createStudioStore(runnerPlayer(), { read: async () => "{ nope" });
   const noLoad = createStudioStore(runnerPlayer(), { load: false });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  for (const store of [missing, denied, broken, noLoad]) await settled(store);
   check([missing.loadStatus(), missing.loadError()]).toEqual(["missing", "no file"]);
   check([denied.loadStatus(), denied.loadError()]).toEqual(["error", "filesystem read of `/x` is not granted by capabilities.fs.read"]);
   check([broken.loadStatus(), broken.loadError()?.startsWith("the sidecar is not JSON")]).toEqual(["error", true]);
   check([noLoad.loadStatus(), broken.layers().length]).toEqual(["missing", 0]);
   check(writes.length).toBe(0);
   const reloaded = createStudioStore(runnerPlayer(), { read: async () => written });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(reloaded);
   check([reloaded.loadStatus(), reloaded.layers().length, reloaded.state().nextId]).toEqual(["loaded", 7, 2]);
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
   const bare = createStudioStore(runnerPlayer(), { read: async () => FIXTURE });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(bare);
   check([bare.loadStatus(), bare.sidecarPath()]).toEqual(["missing", null]);
   check(["written", "failed", "requested"]).toContain(await copyStudioTsx(loaded));
 });
@@ -2998,7 +2999,7 @@ counted("a sidecar that loads after an edit never wipes the edit", async () => {
   const store = createStudioStore(runnerPlayer(), { read: async () => FIXTURE, write: async () => { writes += 1; } });
   store.dispatch({ type: "ADD_LAYER", kind: "text" });
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(store);
   check([store.layers().length, store.layers()[0].id, store.state().undoStack.length, store.dirty()]).toEqual([1, "layer-1", 1, true]);
   check([store.loadStatus(), store.loadError()]).toEqual(["error", "edits began before /tmp/project/video.studio.json loaded, so it was not read; reopen to merge it"]);
   await saveStudioSidecar(store);
@@ -3011,7 +3012,7 @@ counted("Save after a failed load writes nothing and says why, while a missing s
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
   const writes: string[] = [];
   const broken = createStudioStore(runnerPlayer(), { read: async () => sidecarOf({ layers: [{ ...WEB_TEXT, fontSize: "big" }] }), write: async (_path, text) => { writes.push(text); } });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(broken);
   check([broken.loadStatus(), broken.layers().length, broken.dirty()]).toEqual(["error", 0, false]);
   await saveStudioSidecar(broken);
   check([writes.length, broken.saveStatus(), broken.dirty()]).toEqual([0, "error", false]);
@@ -3022,15 +3023,23 @@ counted("Save after a failed load writes nothing and says why, while a missing s
   check([writes.length, broken.saveStatus(), broken.saveError(), broken.dirty(), broken.layers().length, broken.markers().length]).toEqual([0, "error", "the sidecar could not be loaded, so it was left unchanged (reel: layers[0].fontSize must be a number)", true, 1, 1]);
   check(await copyStudioTsx(broken)).not.toBe("failed");
   const missing = createStudioStore(runnerPlayer(), { read: async () => { throw Object.assign(new Error("no file"), { code: "ENOENT" }); }, write: async (_path, text) => { writes.push(text); } });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(missing);
   missing.dispatch({ type: "ADD_LAYER", kind: "text" });
   await saveStudioSidecar(missing);
   check([writes.length, missing.saveStatus(), missing.loadStatus()]).toEqual([1, "saved", "missing"]);
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
 });
 
-const bulkDocument = (count: number, fill: string): unknown => ({ layers: Array.from({ length: count }, (_, index) => ({ ...WEB_TEXT, id: `l_${index}`, text: fill.repeat(4000) })) });
-const bulkSidecar = (counts: Record<string, number>, fill = "x"): string => JSON.stringify({ format: 1, compositions: Object.fromEntries(Object.entries(counts).map(([id, count]) => [id, bulkDocument(count, fill)])) });
+const bulkDocument = (count: number, fill: string, chars = 4000): unknown => ({ layers: Array.from({ length: count }, (_, index) => ({ ...WEB_TEXT, id: `l_${index}`, text: fill.repeat(chars) })) });
+const bulkSidecar = (counts: Record<string, number>, fill = "x", chars = 4000): string => JSON.stringify({ format: 1, compositions: Object.fromEntries(Object.entries(counts).map(([id, count]) => [id, bulkDocument(count, fill, chars)])) });
+const FIVE: S.StudioComp[] = ["reel", "still", "third", "fourth", "fifth"].map((id) => ({ id, width: 1920, height: 1080, fps: 30, duration: 120 }));
+const compositionSizes = (text: string): number[] => Object.values((JSON.parse(text).compositions as Record<string, unknown>)).map((document) => JSON.stringify(document).length);
+
+async function settled(store: StudioStore): Promise<void> {
+  const start = Date.now();
+  while (store.loadStatus() === "idle" && Date.now() - start < 20_000) await new Promise((resolve) => setTimeout(resolve, 10));
+  if (store.loadStatus() === "idle") throw new Error("the sidecar load did not settle within 20 s");
+}
 
 // why: a bulk document is ASCII except for its fill, and "€" is one UTF-16 unit and three UTF-8 bytes, so UTF-8 size is JSON length plus two per euro.
 const fileDocumentBytes = (text: string, id: string, euros = 0): number => JSON.stringify((JSON.parse(text).compositions as Record<string, unknown>)[id]).length + 2 * euros;
@@ -3047,7 +3056,8 @@ counted("a composition past MAX_DOCUMENT_BYTES fails to load by its UTF-8 size a
   const huge = opens(ascii);
   // why: "€" is one UTF-16 unit and three UTF-8 bytes, so a UTF-16 count would let this file through.
   const wide = opens(euro);
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(huge);
+  await settled(wide);
   check([huge.loadStatus(), huge.layers().length, huge.dirty()]).toEqual(["error", 0, false]);
   check(huge.loadError()).toBe(`reel: the document is ${fileDocumentBytes(ascii, "reel")} bytes; the limit is 2097152`);
   check([wide.loadStatus(), wide.loadError()]).toEqual(["error", `reel: the document is ${fileDocumentBytes(euro, "reel", 175 * 4000)} bytes; the limit is 2097152`]);
@@ -3057,14 +3067,14 @@ counted("a composition past MAX_DOCUMENT_BYTES fails to load by its UTF-8 size a
   check(huge.saveError()).toBe(`the sidecar could not be loaded, so it was left unchanged (reel: the document is ${fileDocumentBytes(ascii, "reel")} bytes; the limit is 2097152)`);
   check(await copyStudioTsx(huge)).not.toBe("failed");
   const fits = opens(bulkSidecar({ reel: 440 }));
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(fits);
   check([fits.loadStatus(), fits.layers().length, documentBytes(fits, "reel") < S.MAX_DOCUMENT_BYTES]).toEqual(["loaded", 440, true]);
   await saveStudioSidecar(fits);
   check([writes.length, fits.saveStatus(), fits.saveError()]).toEqual([1, "saved", null]);
   // why: the browser Studio posts each composition on its own, so a 2.4 MB file of two 1.1 MiB compositions is editable there and must load here.
   const pairText = bulkSidecar({ reel: 260, still: 260 });
   const pair = opens(pairText);
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(pair);
   check([pair.loadStatus(), pair.loadError(), pair.layers().length, pair.state().documents.still.layers.length]).toEqual(["loaded", null, 260, 260]);
   check([pairText.length > S.MAX_DOCUMENT_BYTES, fileDocumentBytes(pairText, "reel") < S.MAX_DOCUMENT_BYTES, fileDocumentBytes(pairText, "still") < S.MAX_DOCUMENT_BYTES]).toEqual([true, true, true]);
   pair.dispatch({ type: "ADD_LAYER", kind: "text" });
@@ -3079,7 +3089,7 @@ counted("an edit that pushes one composition past MAX_DOCUMENT_BYTES is refused 
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
   const writes: string[] = [];
   const store = createStudioStore(runnerPlayer(), { read: async () => bulkSidecar({ reel: 440, still: 460 }), write: async (_path, body) => { writes.push(body); } });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(store);
   store.dispatch({ type: "SWITCH_COMP", id: "still" });
   const before = documentBytes(store, "still");
   check([store.loadStatus(), store.comp()?.id, before < S.MAX_DOCUMENT_BYTES, documentBytes(store, "reel") < S.MAX_DOCUMENT_BYTES]).toEqual(["loaded", "still", true, true]);
@@ -3111,12 +3121,116 @@ counted("a compact file under MAX_DOCUMENT_BYTES whose pretty-printed form passe
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
   const writes: string[] = [];
   const wide = createStudioStore(runnerPlayer(), { read: async () => bulkSidecar({ reel: 450 }), write: async (_path, body) => { writes.push(body); } });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(wide);
   check([wide.loadStatus(), wide.dirty(), documentBytes(wide, "reel") < S.MAX_DOCUMENT_BYTES, S.serializeStudioSidecarText(wide.state()).length > S.MAX_DOCUMENT_BYTES]).toEqual(["loaded", false, true, true]);
   await saveStudioSidecar(wide);
   check([writes.length, wide.saveStatus(), wide.saveError(), wide.dirty(), writes[0].length > S.MAX_DOCUMENT_BYTES]).toEqual([1, "saved", null, false, true]);
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
 });
+
+// why: 1024 layers of 1660 characters come to about 2.08 MB, so each of the five compositions is just under MAX_DOCUMENT_BYTES and the file is past 10 MB.
+counted("a sidecar of five compositions near MAX_DOCUMENT_BYTES loads through the store, which parses between macrotasks, and saves again", async () => {
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+  const writes: string[] = [];
+  const text = bulkSidecar({ reel: 1024, still: 1024, third: 1024, fourth: 1024, fifth: 1024 }, "x", 1660);
+  const sizes = compositionSizes(text);
+  check([sizes.length, sizes.every((size) => size > 2_000_000 && size < S.MAX_DOCUMENT_BYTES), text.length > 4 * S.MAX_DOCUMENT_BYTES]).toEqual([5, true, true]);
+  const store = createStudioStore(runnerPlayer(FIVE), { read: async () => text, write: async (_path, body) => { writes.push(body); } });
+  await settled(store);
+  check([store.loadStatus(), store.loadError(), store.dirty()]).toEqual(["loaded", null, false]);
+  check(FIVE.map((comp) => store.state().documents[comp.id].layers.length)).toEqual([1024, 1024, 1024, 1024, 1024]);
+  check([store.layers()[0].id, store.layers()[1023].text?.text.length, store.selection(), store.canUndo(), store.state().nextId]).toEqual(["l_0", 1660, [], false, 1]);
+  check(saveStatusText(store).text).toBe("Loaded video.studio.json");
+  // why: every composition is at MAX_LAYERS, so the edit that Save carries is a marker.
+  store.dispatch({ type: "ADD_MARKER", frame: 2 });
+  await saveStudioSidecar(store);
+  check([writes.length, store.saveStatus(), store.saveError(), store.dirty()]).toEqual([1, "saved", null, false]);
+  const written = JSON.parse(writes[0]).compositions as Record<string, { layers: unknown[]; markers?: unknown[] }>;
+  check([writes[0].length > 4 * S.MAX_DOCUMENT_BYTES, Object.keys(written), Object.values(written).map((document) => document.layers.length), written.reel.markers]).toEqual([true, ["fifth", "fourth", "reel", "still", "third"], [1024, 1024, 1024, 1024, 1024], [{ frame: 2, label: "Marker 1" }]]);
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
+}, 60_000);
+
+counted("a 2 MiB composition of MAX_LAYERS layers loads through the store", async () => {
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+  const text = bulkSidecar({ reel: S.MAX_LAYERS }, "x", 1660);
+  const [size] = compositionSizes(text);
+  check(size > 2_000_000 && size < S.MAX_DOCUMENT_BYTES).toBe(true);
+  const store = createStudioStore(runnerPlayer(), { read: async () => text });
+  await settled(store);
+  check([store.loadStatus(), store.loadError(), store.layers().length, store.layers()[1023].id, store.dirty()]).toEqual(["loaded", null, S.MAX_LAYERS, "l_1023", false]);
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
+}, 60_000);
+
+// why: a timer due in 20 ms can only fire between two chunks of the parse, so on a load that never yields it lands after the sidecar is in.
+counted("an edit that begins while a large sidecar is still parsing is kept: the sidecar is not loaded over it, the status says so and Save writes nothing", async () => {
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+  const writes: string[] = [];
+  const store = createStudioStore(runnerPlayer(FIVE), { read: async () => bulkSidecar({ reel: 1024, still: 1024, third: 1024, fourth: 1024, fifth: 1024 }, "x", 1660), write: async (_path, body) => { writes.push(body); } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  store.dispatch({ type: "ADD_LAYER", kind: "text" });
+  await settled(store);
+  const reason = "edits began before /tmp/project/video.studio.json loaded, so it was not read; reopen to merge it";
+  check([store.loadStatus(), store.loadError()]).toEqual(["error", reason]);
+  check([store.layers().map((layer) => layer.id), store.dirty(), store.canUndo(), store.state().nextId]).toEqual([["layer-1"], true, true, 2]);
+  check(saveStatusText(store).text).toBe(`Not loaded: ${reason}. The file was left unchanged; Save and Export are off until it loads.`);
+  await saveStudioSidecar(store);
+  check([writes.length, store.saveStatus(), store.saveError(), store.dirty(), saveStatusText(store).text]).toEqual([0, "error", `the sidecar could not be loaded, so it was left unchanged (${reason})`, true, `Not saved: the sidecar could not be loaded, so it was left unchanged (${reason})`]);
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
+}, 60_000);
+
+counted("LOAD_SIDECAR with the documents of a chunked parse reaches the state its json payload reaches", async () => {
+  const moved = S.reduceStudio(S.reduceStudio(withLayers([layer("a"), layer("b")], { selectedIds: ["a"] }), { type: "MOVE_SELECTED", dx: 3, dy: 0 }), { type: "ADD_MARKER", frame: 4 });
+  const base = S.reduceStudio(moved, { type: "UNDO" });
+  check([base.undoStack.length, base.redoStack.length, base.dirty]).toEqual([1, 1, true]);
+  const text = JSON.stringify({ format: 1, compositions: { reel: { layers: [WEB_TEXT, WEB_RECT], markers: [{ frame: 3, label: "Intro" }] }, still: { layers: [{ ...WEB_BADGE, id: "layer-7" }] }, ghost: { layers: [WEB_TEXT] } } });
+  const parsed = await S.parseStudioSidecarText(text, fpsOf);
+  check([parsed.format, json(parsed.documents) === json(S.parseStudioSidecar(text, fpsOf))]).toEqual([1, true]);
+  const viaJson = S.reduceStudio(base, { type: "LOAD_SIDECAR", json: text });
+  const viaDocuments = S.reduceStudio(base, { type: "LOAD_SIDECAR", documents: parsed.documents, format: parsed.format });
+  check(viaDocuments).toEqual(viaJson);
+  check([Object.keys(viaDocuments.documents), viaDocuments.documents.reel.layers.map((layer) => layer.id), viaDocuments.documents.still.layers[0].id, viaDocuments.documents.reel.markers, viaDocuments.selectedIds, viaDocuments.undoStack, viaDocuments.redoStack, viaDocuments.dirty, viaDocuments.saved === viaDocuments.documents, viaDocuments.nextId]).toEqual([["reel", "still"], ["l_text01", "l_rect01"], "layer-7", [{ frame: 3, label: "Intro" }], [], [], [], false, true, 8]);
+  check(() => S.reduceStudio(base, { type: "LOAD_SIDECAR", documents: parsed.documents, format: 2 })).toThrow("the sidecar's format must be 1");
+  check(() => S.reduceStudio(base, { type: "LOAD_SIDECAR", json: { ...JSON.parse(text), format: 2 } })).toThrow("the sidecar's format must be 1");
+});
+
+counted("isStudioAction takes LOAD_SIDECAR with json or with documents and format, never both or neither", async () => {
+  const { documents, format } = await S.parseStudioSidecarText(FIXTURE, fpsOf);
+  check([S.isStudioAction({ type: "LOAD_SIDECAR", json: FIXTURE }), S.isStudioAction({ type: "LOAD_SIDECAR", documents, format })]).toEqual([true, true]);
+  const neither = 'invalid studio action "LOAD_SIDECAR": exactly one of json or documents and format is required';
+  for (const payload of [{}, { documents }, { format }, { json: FIXTURE, documents, format }, { json: FIXTURE, documents }, { json: FIXTURE, format }]) {
+    check(S.isStudioAction({ type: "LOAD_SIDECAR", ...payload })).toBe(false);
+    throws({ type: "LOAD_SIDECAR", ...payload }, neither);
+  }
+  check([S.isStudioAction({ type: "LOAD_SIDECAR", documents: [], format }), S.isStudioAction({ type: "LOAD_SIDECAR", documents, format: "1" })]).toEqual([false, false]);
+  throws({ type: "LOAD_SIDECAR", documents: [], format }, 'invalid studio action "LOAD_SIDECAR": documents must be an object');
+  throws({ type: "LOAD_SIDECAR", documents, format: "1" }, 'invalid studio action "LOAD_SIDECAR": format must be a number');
+});
+
+counted("a bad composition in a chunked load fails with the json path's message and the file is left unchanged", async () => {
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+  const writes: string[] = [];
+  const text = JSON.stringify({ format: 1, compositions: { reel: bulkDocument(200, "x"), still: bulkDocument(200, "x"), third: { layers: [...(bulkDocument(2, "x") as { layers: unknown[] }).layers, { ...WEB_TEXT, id: "bad", fontSize: "big" }] }, fourth: bulkDocument(200, "x") } });
+  const expected = (() => {
+    try {
+      S.parseStudioSidecar(text, fpsOf);
+      return "it loaded";
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  })();
+  check(expected).toBe("third: layers[2].fontSize must be a number");
+  const store = createStudioStore(runnerPlayer(FIVE), { read: async () => text, write: async (_path, body) => { writes.push(body); } });
+  await settled(store);
+  check([store.loadStatus(), store.loadError(), store.layers().length, store.dirty()]).toEqual(["error", expected, 0, false]);
+  store.dispatch({ type: "ADD_LAYER", kind: "text" });
+  await saveStudioSidecar(store);
+  check([writes.length, store.saveStatus(), store.saveError(), store.dirty(), store.layers().length]).toEqual([0, "error", `the sidecar could not be loaded, so it was left unchanged (${expected})`, true, 1]);
+  check(await copyStudioTsx(store)).not.toBe("failed");
+  await check(S.parseStudioSidecarText(text, fpsOf)).rejects.toThrow(expected);
+  await check(S.parseStudioSidecarText("{ nope", fpsOf)).rejects.toThrow("the sidecar is not JSON");
+  check(() => S.parseStudioSidecar("{ nope", fpsOf)).toThrow("the sidecar is not JSON");
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
+}, 60_000);
 
 counted("a Save while the sidecar's first read is pending writes nothing and says so; once the read settles, Save writes the loaded document with the edit", async () => {
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
@@ -3130,7 +3244,7 @@ counted("a Save while the sidecar's first read is pending writes nothing and say
   check([writes.length, store.saveStatus(), store.saveError(), store.dirty(), store.loadStatus()]).toEqual([0, "error", "the sidecar is still loading", false, "idle"]);
   check(await copyStudioTsx(store)).not.toBe("failed");
   settleRead!();
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(store);
   check([store.loadStatus(), store.layers()[0]?.id, store.markers()[0]?.label, store.saveStatus(), store.saveError()]).toEqual(["loaded", "original", "Keep me", "idle", null]);
   store.dispatch({ type: "ADD_LAYER", kind: "text" });
   await saveStudioSidecar(store);
@@ -3138,7 +3252,7 @@ counted("a Save while the sidecar's first read is pending writes nothing and say
   const written = S.parseStudioSidecar(writes[0], fpsOf).reel;
   check([written.layers.map((layer) => layer.id), written.markers]).toEqual([["original", "layer-1"], [{ frame: 5, label: "Keep me" }]]);
   const absent = createStudioStore(runnerPlayer(), { read: async () => { throw Object.assign(new Error("no file"), { code: "ENOENT" }); }, write: async (_path, body) => { writes.push(body); } });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(absent);
   absent.dispatch({ type: "ADD_LAYER", kind: "text" });
   await saveStudioSidecar(absent);
   check([absent.loadStatus(), writes.length, absent.saveStatus(), absent.dirty()]).toEqual(["missing", 2, "saved", false]);
@@ -3151,7 +3265,7 @@ counted("a store created with a known sidecar path starts reading it at once", a
   let reads = 0;
   const store = createStudioStore(runnerPlayer(), { read: async () => { reads += 1; return FIXTURE; } });
   check(reads).toBe(1);
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settled(store);
   check([store.loadStatus(), store.layers().length, store.dirty()]).toEqual(["loaded", 6, false]);
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
 });

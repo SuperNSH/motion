@@ -4,6 +4,7 @@ import type { PlayerState } from "./player";
 import {
   exportStudioTsx,
   initialStudioState,
+  parseStudioSidecarText,
   reduceStudio,
   serializeStudioSidecar,
   sidecarText,
@@ -267,14 +268,20 @@ const STILL_LOADING = "the sidecar is still loading";
 async function loadFrom(store: StudioStore, path: string): Promise<void> {
   const io = internals.get(store);
   if (io === undefined) return;
+  // why: the parse yields between macrotasks, so an edit can begin while it runs; loading over one would wipe it, so it is checked before and after.
+  const preempted = (): boolean => {
+    if (pristine(untracked(store.state))) return false;
+    io.loadError.set(`edits began before ${path} loaded, so it was not read; reopen to merge it`);
+    io.loadStatus.set("error");
+    return true;
+  };
   try {
     const text = await io.read(path);
-    if (!pristine(untracked(store.state))) {
-      io.loadError.set(`edits began before ${path} loaded, so it was not read; reopen to merge it`);
-      io.loadStatus.set("error");
-      return;
-    }
-    store.dispatch({ type: "LOAD_SIDECAR", json: text });
+    if (preempted()) return;
+    const fpsOf = (id: string): number => untracked(store.state).comps.find((item) => item.id === id)?.fps ?? 30;
+    const sidecar = await parseStudioSidecarText(text, fpsOf);
+    if (preempted()) return;
+    store.dispatch({ type: "LOAD_SIDECAR", documents: sidecar.documents, format: sidecar.format });
     io.loadError.set(null);
     io.loadStatus.set("loaded");
   } catch (error) {
@@ -310,7 +317,7 @@ export async function saveStudioSidecar(store: StudioStore): Promise<void> {
   io.saveError.set(null);
   try {
     const sidecar = serializeStudioSidecar(untracked(store.state));
-    const tooLarge = sidecarTooLarge(sidecar);
+    const tooLarge = await sidecarTooLarge(sidecar);
     if (tooLarge !== null) {
       io.saveError.set(tooLarge);
       io.saveStatus.set("error");

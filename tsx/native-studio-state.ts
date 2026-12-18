@@ -247,7 +247,8 @@ export type StudioAction =
   | { type: "SET_TAB"; tab: StudioTab }
   | { type: "TOGGLE_SAFE" }
   | { type: "TOGGLE_GRID" }
-  | { type: "LOAD_SIDECAR"; json: unknown }
+  | { type: "LOAD_SIDECAR"; json: unknown; documents?: undefined }
+  | { type: "LOAD_SIDECAR"; documents: StudioDocuments; format: number; json?: undefined }
   | { type: "MARK_SAVED" }
   | { type: "SYNC_PLAYBACK"; frame?: number; playing?: boolean; loop?: boolean; rate?: number; inFrame?: number | null; outFrame?: number | null; compId?: string }
   | { type: "LOAD_COMPS"; comps: StudioComp[] }
@@ -300,7 +301,8 @@ export function initialStudioState(overrides: Partial<StudioState> = {}): Studio
 }
 
 type FieldKind = "string" | "number" | "number|string" | "number|null" | "boolean" | "object" | "array" | "object|null" | "any";
-const ACTION_FIELDS: Record<StudioAction["type"], { required: [string, FieldKind][]; optional: [string, FieldKind][] }> = {
+type ActionFields = { required: [string, FieldKind][]; optional: [string, FieldKind][]; either?: readonly (readonly string[])[] };
+const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   SELECT_TOOL: { required: [["tool", "string"]], optional: [] },
   ADD_LAYER: { required: [["kind", "string"]], optional: [["shape", "string"], ["at", "object"]] },
   UPDATE_LAYER: { required: [["id", "string"], ["patch", "object"]], optional: [] },
@@ -346,7 +348,8 @@ const ACTION_FIELDS: Record<StudioAction["type"], { required: [string, FieldKind
   SET_TAB: { required: [["tab", "string"]], optional: [] },
   TOGGLE_SAFE: { required: [], optional: [] },
   TOGGLE_GRID: { required: [], optional: [] },
-  LOAD_SIDECAR: { required: [["json", "any"]], optional: [] },
+  // why: the store hands LOAD_SIDECAR documents it parsed between macrotasks; json stays for one-call callers such as the model-checker mirror and the tests.
+  LOAD_SIDECAR: { required: [], optional: [["json", "any"], ["documents", "object"], ["format", "number"]], either: [["json"], ["documents", "format"]] },
   MARK_SAVED: { required: [], optional: [] },
   SYNC_PLAYBACK: {
     required: [],
@@ -384,7 +387,7 @@ function fieldMatches(value: unknown, kind: FieldKind): boolean {
   }
 }
 
-function payloadProblem(action: Record<string, unknown>, fields: { required: [string, FieldKind][]; optional: [string, FieldKind][] }): string | null {
+function payloadProblem(action: Record<string, unknown>, fields: ActionFields): string | null {
   for (const [key, kind] of [...fields.required, ...fields.optional]) {
     if (!(key in action)) {
       if (fields.required.some(([name]) => name === key)) return `${key} is required`;
@@ -392,6 +395,10 @@ function payloadProblem(action: Record<string, unknown>, fields: { required: [st
     }
     if (!fieldMatches(action[key], kind)) return `${key} must be ${describeKind(kind)}`;
   }
+  const groups = fields.either ?? [];
+  const complete = groups.filter((keys) => keys.every((key) => key in action));
+  const touched = groups.filter((keys) => keys.some((key) => key in action));
+  if (groups.length > 0 && (complete.length !== 1 || touched.length !== 1)) return `exactly one of ${groups.map((keys) => keys.join(" and ")).join(" or ")} is required`;
   return null;
 }
 
@@ -420,7 +427,7 @@ function describeKind(kind: FieldKind): string {
 
 export function isStudioAction(value: unknown): value is StudioAction {
   if (!isRecord(value) || typeof value.type !== "string") return false;
-  const fields = (ACTION_FIELDS as Record<string, { required: [string, FieldKind][]; optional: [string, FieldKind][] }>)[value.type];
+  const fields = ACTION_FIELDS[value.type as StudioAction["type"]];
   return fields !== undefined && payloadProblem(value, fields) === null;
 }
 
@@ -1563,20 +1570,12 @@ function step(state: StudioState, action: StudioAction): StudioState {
       if (state.activeCompId === action.id || !state.comps.some((item) => item.id === action.id)) return state;
       return withActiveComp(state, action.id, state.comps.find((item) => item.id === action.id) ?? null, true);
     }
-    case "LOAD_SIDECAR": {
-      const parsed = parseStudioSidecar(action.json, (id) => state.comps.find((item) => item.id === id)?.fps ?? 30);
-      const documents: Record<string, StudioDocument> = {};
-      let highest = 0;
-      for (const item of state.comps) {
-        const parsedDocument = parsed[item.id];
-        documents[item.id] = { layers: parsedDocument?.layers ?? [], markers: parsedDocument?.markers ?? [] };
-        for (const layer of documents[item.id].layers) {
-          const match = /^layer-(\d+)$/.exec(layer.id);
-          if (match !== null) highest = Math.max(highest, Number(match[1]));
-        }
+    case "LOAD_SIDECAR":
+      if (action.documents !== undefined) {
+        if (action.format !== SIDECAR_FORMAT) fail(`the sidecar's format must be ${SIDECAR_FORMAT}`);
+        return loadSidecar(state, action.documents);
       }
-      return { ...state, documents, saved: documents, undoStack: [], redoStack: [], selectedIds: [], gesture: null, copies: 0, nextId: Math.max(1, highest + 1) };
-    }
+      return loadSidecar(state, parseStudioSidecar(action.json, (id) => state.comps.find((item) => item.id === id)?.fps ?? 30));
     case "MARK_SAVED":
       return state.saved !== null && documentsEqual(state.documents, state.saved) ? state : apply(state, { saved: state.documents });
     case "SYNC_PLAYBACK": {
@@ -1623,6 +1622,21 @@ function step(state: StudioState, action: StudioAction): StudioState {
     case "END_GESTURE":
       return apply(state, { gesture: null });
   }
+}
+
+// why: both LOAD_SIDECAR payloads share this tail, so LoadSidecar in docs/specs/native_studio.tla stays one step.
+function loadSidecar(state: StudioState, parsed: StudioDocuments): StudioState {
+  const documents: StudioDocuments = {};
+  let highest = 0;
+  for (const item of state.comps) {
+    const parsedDocument = parsed[item.id];
+    documents[item.id] = { layers: parsedDocument?.layers ?? [], markers: parsedDocument?.markers ?? [] };
+    for (const layer of documents[item.id].layers) {
+      const match = /^layer-(\d+)$/.exec(layer.id);
+      if (match !== null) highest = Math.max(highest, Number(match[1]));
+    }
+  }
+  return { ...state, documents, saved: documents, undoStack: [], redoStack: [], selectedIds: [], gesture: null, copies: 0, nextId: Math.max(1, highest + 1) };
 }
 
 function nextMarkerNumber(markers: readonly StudioMarker[]): number {
@@ -2005,9 +2019,15 @@ function documentTooLarge(subject: string, document: unknown): string | null {
   return bytes > MAX_DOCUMENT_BYTES ? `${subject} is ${bytes} bytes; the limit is ${MAX_DOCUMENT_BYTES}` : null;
 }
 
+// why: nsh stops a JS call that runs 2000 ms, and parsing or UTF-8-counting several 2 MiB compositions in one call runs past that on a loaded machine, so each long step gets its own macrotask.
+const breathe = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+const CHUNK_LAYERS = 64;
+const CHUNK_MS = 250;
+
 // why: the browser Studio's 2 MiB is the body limit of POST /api/edits, whose body is one composition's document (50-edits.js editPayload), so it is counted per composition and never on the file.
-export function sidecarTooLarge(sidecar: ReturnType<typeof serializeStudioSidecar>): string | null {
+export async function sidecarTooLarge(sidecar: ReturnType<typeof serializeStudioSidecar>): Promise<string | null> {
   for (const [id, document] of Object.entries(sidecar.compositions)) {
+    await breathe();
     const tooLarge = documentTooLarge(`composition ${id}`, document);
     if (tooLarge !== null) return tooLarge;
   }
@@ -2423,7 +2443,8 @@ function parseMarkers(value: unknown, at: string): StudioMarker[] {
   return markers;
 }
 
-export function parseStudioDocument(value: unknown, fps: number): StudioDocument {
+// why: the yields are the checkpoints parseStudioSidecarText hops at; the synchronous codec drains them without hopping, so both paths parse and fail the same.
+function* documentSteps(value: unknown, fps: number): Generator<void, StudioDocument, void> {
   const fields = objectAt(value, "document");
   noUnknown(fields, ["layers", "markers"], "document");
   const raw = fields.layers;
@@ -2431,35 +2452,70 @@ export function parseStudioDocument(value: unknown, fps: number): StudioDocument
   if (!Array.isArray(layers)) fail("document.layers must be an array");
   if (layers.length > MAX_LAYERS) fail(`document.layers holds more than ${MAX_LAYERS} layers`);
   const ids = new Set<string>();
-  const parsed = layers.map((entry, index) => {
-    const layer = parseLayer(entry, `layers[${index}]`, fps);
+  const parsed: StudioLayer[] = [];
+  for (let index = 0; index < layers.length; index += 1) {
+    const layer = parseLayer(layers[index], `layers[${index}]`, fps);
     if (ids.has(layer.id)) fail(`layers[${index}].id ${quoted(layer.id)} is used by an earlier layer`);
     ids.add(layer.id);
-    return layer;
-  });
+    parsed.push(layer);
+    yield;
+  }
   const rawMarkers = fields.markers;
   const markers = rawMarkers === undefined || rawMarkers === null ? [] : parseMarkers(rawMarkers, "document.markers");
   return { layers: parsed, markers };
 }
 
-export function parseStudioSidecar(json: unknown, fpsOf: (id: string) => number): Record<string, StudioDocument> {
+function* sidecarSteps(json: unknown, fpsOf: (id: string) => number): Generator<"composition" | void, StudioDocuments, void> {
   const value = typeof json === "string" ? parseJson(json, "the sidecar is not JSON") : json;
   const fields = objectAt(value, "sidecar");
   if (fields.format !== SIDECAR_FORMAT) fail(`the sidecar's format must be ${SIDECAR_FORMAT}`);
   const compositions = fields.compositions;
   if (!isRecord(compositions)) fail("the sidecar names no compositions");
-  const out: Record<string, StudioDocument> = {};
+  const out: StudioDocuments = {};
   for (const id of Object.keys(compositions)) {
+    yield "composition";
     try {
       const tooLarge = documentTooLarge("the document", compositions[id]);
       if (tooLarge !== null) fail(tooLarge);
-      out[id] = parseStudioDocument(compositions[id], fpsOf(id));
+      out[id] = yield* documentSteps(compositions[id], fpsOf(id));
     } catch (error) {
       if (error instanceof SidecarError) fail(`${id}: ${error.message}`);
       throw error;
     }
   }
   return out;
+}
+
+function drained<T>(steps: Generator<unknown, T, void>): T {
+  let next = steps.next();
+  while (!next.done) next = steps.next();
+  return next.value;
+}
+
+export function parseStudioDocument(value: unknown, fps: number): StudioDocument {
+  return drained(documentSteps(value, fps));
+}
+
+export function parseStudioSidecar(json: unknown, fpsOf: (id: string) => number): StudioDocuments {
+  return drained(sidecarSteps(json, fpsOf));
+}
+
+export async function parseStudioSidecarText(json: unknown, fpsOf: (id: string) => number): Promise<{ format: number; documents: StudioDocuments }> {
+  const steps = sidecarSteps(json, fpsOf);
+  let next = steps.next();
+  let layers = 0;
+  let resumedAt = Date.now();
+  while (!next.done) {
+    if (next.value === "composition" || layers >= CHUNK_LAYERS || Date.now() - resumedAt >= CHUNK_MS) {
+      await breathe();
+      layers = 0;
+      resumedAt = Date.now();
+    } else {
+      layers += 1;
+    }
+    next = steps.next();
+  }
+  return { format: SIDECAR_FORMAT, documents: next.value };
 }
 
 function parseJson(text: string, message: string): unknown {
