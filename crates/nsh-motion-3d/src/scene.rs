@@ -432,6 +432,9 @@ pub struct Material {
     pub sheen_color: Vec3,
     pub sheen_roughness: f32,
     pub toon_steps: u32,
+    pub iridescence: f32,
+    pub iridescence_ior: f32,
+    pub iridescence_thickness: f32,
     pub emissive: Vec3,
     pub wireframe: bool,
     pub flat_shading: bool,
@@ -465,6 +468,9 @@ impl Default for Material {
             sheen_color: Vec3::ONE,
             sheen_roughness: 0.5,
             toon_steps: 0,
+            iridescence: 0.0,
+            iridescence_ior: 1.3,
+            iridescence_thickness: 380.0,
             emissive: Vec3::ZERO,
             wireframe: false,
             flat_shading: false,
@@ -522,6 +528,21 @@ impl Material {
         }
         if self.toon_steps == 1 || self.toon_steps > 16 {
             return Err(Error::new(format!("material toonSteps must be 0 or from 2 to 16, not {}", self.toon_steps)));
+        }
+        if !self.iridescence.is_finite() || !(0.0..=1.0).contains(&self.iridescence) {
+            return Err(Error::new(format!("material iridescence must be from 0 to 1, not {}", self.iridescence)));
+        }
+        if !self.iridescence_ior.is_finite() || !(1.0..=2.5).contains(&self.iridescence_ior) {
+            return Err(Error::new(format!(
+                "material iridescenceIor must be from 1 to 2.5, not {}",
+                self.iridescence_ior
+            )));
+        }
+        if !self.iridescence_thickness.is_finite() || !(0.0..=1200.0).contains(&self.iridescence_thickness) {
+            return Err(Error::new(format!(
+                "material iridescenceThickness must be from 0 to 1200, not {}",
+                self.iridescence_thickness
+            )));
         }
         for (slot, texture) in [
             ("material map", self.texture.as_deref()),

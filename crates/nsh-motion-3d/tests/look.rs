@@ -971,3 +971,118 @@ fn sheen_and_toon_reject_invalid_values_and_parse_json() -> Result<()> {
     check_bad(|m| m.toon_steps = 99, "toonSteps");
     Ok(())
 }
+
+#[test]
+fn iridescence_shifts_hue_with_angle_and_thickness_and_zero_matches_baseline() -> Result<()> {
+    let make_scene = |iridescence: f32, ior: f32, thickness: f32| -> Result<Scene> {
+        let mut mat = Material::default();
+        mat.color = srgb_color(0.82, 0.82, 0.82).extend(1.0);
+        mat.metalness = 1.0;
+        mat.roughness = 0.16;
+        mat.iridescence = iridescence;
+        mat.iridescence_ior = ior;
+        mat.iridescence_thickness = thickness;
+        let mut key = Light::default();
+        key.kind = LightKind::Directional;
+        key.position = Vec3::new(0.2, 0.4, 4.0);
+        key.intensity = 1.8;
+        let mut scene = dark_scene(vec![Object::Mesh {
+            mesh: Arc::new(primitive("sphere", &[1.0])?),
+            matrix: Mat4::IDENTITY,
+            material: mat,
+        }]);
+        scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.lights = vec![key];
+        scene.environment = Environment::Studio;
+        scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+        Ok(scene)
+    };
+
+    let base_img = render(&make_scene(0.0, 1.3, 380.0)?, 160, 160, 1)?;
+    let explicit_zero = render(&make_scene(0.0, 1.8, 520.0)?, 160, 160, 1)?;
+    assert_eq!(base_img.rgba, explicit_zero.rgba, "iridescence 0 matches baseline bit-identically");
+
+    let irid_400_scene = make_scene(1.0, 1.3, 400.0)?;
+    let irid_400 = render(&irid_400_scene, 160, 160, 1)?;
+    let irid_400_4t = render(&irid_400_scene, 160, 160, 4)?;
+    assert_eq!(irid_400.rgba, irid_400_4t.rgba, "CPU iridescence 1T == 4T");
+
+    let irid_200 = render(&make_scene(1.0, 1.3, 200.0)?, 160, 160, 1)?;
+    let irid_500 = render(&make_scene(1.0, 1.3, 500.0)?, 160, 160, 1)?;
+    assert_ne!(base_img.rgba, irid_400.rgba, "iridescence changes rendered sphere");
+    assert_ne!(irid_200.rgba, irid_500.rgba, "iridescenceThickness shifts interference tint");
+
+    let chroma = |p: [u8; 4]| {
+        let sum = (f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])).max(1.0);
+        [f32::from(p[0]) / sum, f32::from(p[1]) / sum, f32::from(p[2]) / sum]
+    };
+    let chroma_dist = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
+
+    let base_center = chroma(pixel(&base_img, 80, 80));
+    let base_rim = chroma(pixel(&base_img, 124, 80));
+    let irid_center = chroma(pixel(&irid_400, 80, 80));
+    let irid_rim = chroma(pixel(&irid_400, 124, 80));
+    let base_shift = chroma_dist(base_center, base_rim);
+    let irid_shift = chroma_dist(irid_center, irid_rim);
+    assert!(
+        irid_shift > base_shift + 0.08,
+        "iridescence increases center-to-rim hue shift: base={base_shift:.3} ({base_center:?}->{base_rim:?}), irid={irid_shift:.3} ({irid_center:?}->{irid_rim:?})"
+    );
+
+    let tint_200 = chroma(pixel(&irid_200, 122, 80));
+    let tint_500 = chroma(pixel(&irid_500, 122, 80));
+    let thickness_shift = chroma_dist(tint_200, tint_500);
+    assert!(
+        thickness_shift > 0.06,
+        "200nm vs 500nm shifts rim chromaticity: 200={tint_200:?}, 500={tint_500:?}, dist={thickness_shift:.3}"
+    );
+    Ok(())
+}
+
+#[test]
+fn iridescence_rejects_invalid_values_and_parses_json() -> Result<()> {
+    let json = format!(
+        r#"{{{CAMERA},"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","matrix":{IDENTITY},"material":{{"iridescence":0.75,"iridescenceIor":1.5,"iridescenceThickness":420}}}}]}}"#
+    );
+    let scene = parse_scene(&json, &mut NoAssets)?;
+    let Object::Mesh { material, .. } = &scene.objects[0] else { panic!("mesh") };
+    assert!((material.iridescence - 0.75).abs() < 1e-6);
+    assert!((material.iridescence_ior - 1.5).abs() < 1e-6);
+    assert!((material.iridescence_thickness - 420.0).abs() < 1e-6);
+
+    for (mat_json, expected_key) in [
+        (r#""iridescence":2"#, "iridescence"),
+        (r#""iridescence":-0.1"#, "iridescence"),
+        (r#""iridescenceIor":0.5"#, "iridescenceIor"),
+        (r#""iridescenceIor":3.0"#, "iridescenceIor"),
+        (r#""iridescenceThickness":-10"#, "iridescenceThickness"),
+        (r#""iridescenceThickness":1500"#, "iridescenceThickness"),
+    ] {
+        let bad = format!(
+            r#"{{{CAMERA},"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","matrix":{IDENTITY},"material":{{{mat_json}}}}}]}}"#
+        );
+        let msg = parse_scene(&bad, &mut NoAssets).expect_err("invalid iridescence JSON").to_string();
+        assert!(msg.contains(expected_key), "expected {expected_key} in {msg}");
+    }
+
+    let check_bad = |mutate: fn(&mut Material), needle: &str| {
+        let mut mat = Material::default();
+        mutate(&mut mat);
+        let mut s = dark_scene(vec![Object::Mesh {
+            mesh: Arc::new(primitive("sphere", &[0.5]).expect("sphere")),
+            matrix: Mat4::IDENTITY,
+            material: mat,
+        }]);
+        s.camera.position = Vec3::new(0.0, 0.0, 3.0);
+        let msg = render(&s, 32, 32, 1).expect_err("invalid Material struct must fail").to_string();
+        assert!(msg.contains(needle), "expected {needle} in {msg}");
+    };
+    check_bad(|m| m.iridescence = 2.0, "iridescence");
+    check_bad(|m| m.iridescence = f32::NAN, "iridescence");
+    check_bad(|m| m.iridescence_ior = 0.5, "iridescenceIor");
+    check_bad(|m| m.iridescence_ior = f32::INFINITY, "iridescenceIor");
+    check_bad(|m| m.iridescence_thickness = -10.0, "iridescenceThickness");
+    check_bad(|m| m.iridescence_thickness = f32::NAN, "iridescenceThickness");
+    Ok(())
+}

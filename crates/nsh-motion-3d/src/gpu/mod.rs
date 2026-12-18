@@ -30,7 +30,7 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 15;
 const INSTANCE_FLOATS: usize = 29;
-const DRAW_BYTES: u64 = 352;
+const DRAW_BYTES: u64 = 368;
 const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 5 + 80 * MAX_LIGHTS;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
@@ -3519,7 +3519,8 @@ fn pipeline_kind(
         return PipelineKind::AlphaTest;
     }
     let plain = material.texture.is_none() && !has_vertex_color;
-    let no_coat = material.clearcoat <= 0.0 && material.sheen <= 0.0 && material.toon_steps == 0;
+    let no_coat =
+        material.clearcoat <= 0.0 && material.sheen <= 0.0 && material.toon_steps == 0 && material.iridescence <= 0.0;
     if material.double_sided {
         if plain && no_coat {
             PipelineKind::OpaquePlainNoCoatDouble
@@ -3585,6 +3586,9 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.sheen_color.to_array().map(f32::to_bits) == b.sheen_color.to_array().map(f32::to_bits)
         && a.sheen_roughness.to_bits() == b.sheen_roughness.to_bits()
         && a.toon_steps == b.toon_steps
+        && a.iridescence.to_bits() == b.iridescence.to_bits()
+        && a.iridescence_ior.to_bits() == b.iridescence_ior.to_bits()
+        && a.iridescence_thickness.to_bits() == b.iridescence_thickness.to_bits()
         && a.emissive.to_array().map(f32::to_bits) == b.emissive.to_array().map(f32::to_bits)
         && a.wireframe == b.wireframe
         && a.flat_shading == b.flat_shading
@@ -3944,6 +3948,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
     let ao_repeat = material.ao_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     draw.f32s(&[material.clearcoat, material.clearcoat_roughness, ao_repeat.x, ao_repeat.y]);
     draw.vec4(material.sheen_color.extend(material.sheen));
+    draw.vec4(Vec4::new(material.iridescence, material.iridescence_ior, material.iridescence_thickness, 0.0));
     let albedo_repeat = material.texture.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     let emissive_repeat = material.emissive_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     let normal_repeat = material.normal_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
@@ -4707,6 +4712,8 @@ mod tests {
         let coat_mesh = Arc::new(primitive("box", &[0.3, 0.3, 0.3]).expect("box"));
         let mat = Material { color: Vec4::new(0.8, 0.4, 0.2, 1.0), roughness: 0.4, ..Material::default() };
         let coat_mat = Material { clearcoat: 0.8, ..mat.clone() };
+        let irid_mesh = Arc::new(primitive("box", &[0.3, 0.3, 0.3]).expect("box"));
+        let irid_mat = Material { iridescence: 0.7, ..mat.clone() };
         scene.objects = vec![
             Object::Mesh {
                 mesh: far_mesh,
@@ -4719,13 +4726,19 @@ mod tests {
                 matrix: Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0)),
                 material: coat_mat,
             },
+            Object::Mesh {
+                mesh: irid_mesh,
+                matrix: Mat4::from_translation(Vec3::new(-1.0, 0.0, 0.0)),
+                material: irid_mat,
+            },
         ];
         let renderer = GpuRenderer::new(&device, &queue).expect("renderer");
         let prepared = renderer.prepare(&scene, (128, 96), 1, 1).expect("prepare");
-        assert_eq!(prepared.draws.len(), 3);
+        assert_eq!(prepared.draws.len(), 4);
         assert_eq!(prepared.draws[0].pipeline, super::PipelineKind::OpaquePlainNoCoatBack);
         assert_eq!(prepared.draws[1].pipeline, super::PipelineKind::OpaquePlainNoCoatBack);
         assert_eq!(prepared.draws[2].pipeline, super::PipelineKind::OpaquePlainBack);
+        assert_eq!(prepared.draws[3].pipeline, super::PipelineKind::OpaquePlainBack);
         assert!(prepared.draws[0].camera_dist_sq <= prepared.draws[1].camera_dist_sq);
     }
 
