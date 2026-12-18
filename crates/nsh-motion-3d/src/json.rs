@@ -12,8 +12,8 @@ use crate::extrude;
 use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
-    Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, Scene, Ssao,
-    Texture, ToneMapping, check_clip_plane, check_points, check_transform, rect_area_basis, srgb_color,
+    Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, PostFx, Scene,
+    Ssao, Texture, ToneMapping, check_clip_plane, check_points, check_transform, rect_area_basis, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -105,6 +105,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         bloom: bloom(root.get("bloom")).map_err(scene_error)?,
         ssao: ssao(root.get("ssao")).map_err(scene_error)?,
         dof: dof(root.get("dof")).map_err(scene_error)?,
+        post: post(root.get("post")).map_err(scene_error)?,
         ..Scene::default()
     };
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
@@ -1136,13 +1137,38 @@ fn dof(value: Option<&Value>) -> Result<Option<Dof>> {
         dof.aperture = positive_or_zero(Some(value), "dof aperture")?;
     }
     if let Some(value) = fields.get("maxBlur").filter(|value| !value.is_null()) {
-        let max_blur = number(Some(value), "dof maxBlur")?;
-        if !(0.0..=0.1).contains(&max_blur) {
-            return Err(Error::new(format!("dof maxBlur must be from 0 to 0.1, not {max_blur}")));
-        }
-        dof.max_blur = max_blur;
+        dof.max_blur = ranged(Some(value), "dof maxBlur", 0.0, 0.1)?;
     }
     Ok(Some(dof))
+}
+
+fn post(value: Option<&Value>) -> Result<Option<PostFx>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let fields = object(value, "post")?;
+    let mut post = PostFx::default();
+    if let Some(value) = fields.get("vignette").filter(|value| !value.is_null()) {
+        post.vignette = unit(Some(value), "post vignette")?;
+    }
+    if let Some(value) = fields.get("chromaticAberration").filter(|value| !value.is_null()) {
+        post.chromatic_aberration = ranged(Some(value), "post chromaticAberration", 0.0, 0.05)?;
+    }
+    if let Some(value) = fields.get("saturation").filter(|value| !value.is_null()) {
+        post.saturation = ranged(Some(value), "post saturation", 0.0, 3.0)?;
+    }
+    if let Some(value) = fields.get("contrast").filter(|value| !value.is_null()) {
+        post.contrast = ranged(Some(value), "post contrast", 0.0, 3.0)?;
+    }
+    if let Some(value) = fields.get("grain").filter(|value| !value.is_null()) {
+        post.grain = ranged(Some(value), "post grain", 0.0, 0.5)?;
+    }
+    if let Some(value) = fields.get("grainSeed").filter(|value| !value.is_null()) {
+        post.grain_seed = value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| {
+            Error::new(format!("post grainSeed must be a whole number from 0 to {}, not {value}", u32::MAX))
+        })?;
+    }
+    Ok(Some(post))
 }
 
 fn antialias(value: Option<&Value>) -> Result<u32> {
@@ -1276,13 +1302,17 @@ fn positive_or_zero(value: Option<&Value>, what: &str) -> Result<f32> {
     if number >= 0.0 { Ok(number) } else { Err(Error::new(format!("{what} must be 0 or more, not {number}"))) }
 }
 
-fn unit(value: Option<&Value>, what: &str) -> Result<f32> {
+fn ranged(value: Option<&Value>, what: &str, min: f32, max: f32) -> Result<f32> {
     let number = number(value, what)?;
-    if (0.0..=1.0).contains(&number) {
+    if (min..=max).contains(&number) {
         Ok(number)
     } else {
-        Err(Error::new(format!("{what} must be from 0 to 1, not {number}")))
+        Err(Error::new(format!("{what} must be from {min} to {max}, not {number}")))
     }
+}
+
+fn unit(value: Option<&Value>, what: &str) -> Result<f32> {
+    ranged(value, what, 0.0, 1.0)
 }
 
 fn unit_or(value: Option<&Value>, what: &str, default: f32) -> Result<f32> {

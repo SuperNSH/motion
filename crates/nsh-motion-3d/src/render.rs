@@ -10,8 +10,8 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Light, LightKind, Material, Object, Scene, Ssao, Texture, ToneMapping,
-    check_clip_plane, check_lights, check_points, check_transform, linear_to_srgb,
+    AlphaMode, Blending, Bloom, Camera, Dof, Light, LightKind, Material, Object, PostFx, Scene, Ssao, Texture,
+    ToneMapping, check_clip_plane, check_lights, check_points, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{DEFAULT_SIZE as DEFAULT_SHADOW_SIZE, ShadowMap};
@@ -59,8 +59,12 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     if let Some(dof) = scene.dof {
         dof.check()?;
     }
+    if let Some(post) = scene.post {
+        post.check()?;
+    }
     let active_ssao = scene.ssao.filter(|ssao| ssao.intensity > 0.0);
     let active_dof = scene.dof.filter(Dof::is_active);
+    let active_post = scene.post.filter(PostFx::is_active);
     check_lights(&scene.lights)?;
     let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
     let lighting = Lighting::new(
@@ -116,7 +120,11 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
             })
             .flatten(),
     };
-    Ok(finish(&radiance, (width, height), look, scene.bloom, threads))
+    let image = finish(&radiance, (width, height), look, scene.bloom, threads);
+    Ok(match active_post {
+        Some(post) => apply_post(&image, post, threads),
+        None => image,
+    })
 }
 
 struct SkyBackdrop {
@@ -743,6 +751,100 @@ fn finish(radiance: &[[f32; 4]], size: (u32, u32), look: Look, bloom: Option<Blo
     Image { width: size.0, height: size.1, rgba }
 }
 
+fn grain_hash(px: u32, py: u32, seed: u32) -> f32 {
+    let mut h = px.wrapping_mul(0x9E37_79B1) ^ py.wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^= h >> 16;
+    (h >> 8) as f32 * (2.0 / 16_777_215.0) - 1.0
+}
+
+fn sample_post_channel(rgba: &[u8], width: usize, height: usize, uv: Vec2, channel: usize) -> f32 {
+    let fx = uv.x * width as f32 - 0.5;
+    let fy = uv.y * height as f32 - 0.5;
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let max_x = width as i32 - 1;
+    let max_y = height as i32 - 1;
+    let fetch = |x: i32, y: i32| {
+        let cx = x.clamp(0, max_x) as usize;
+        let cy = y.clamp(0, max_y) as usize;
+        f32::from(rgba[(cy * width + cx) * 4 + channel]) / 255.0
+    };
+    let c00 = fetch(x0, y0);
+    let c10 = fetch(x0 + 1, y0);
+    let c01 = fetch(x0, y0 + 1);
+    let c11 = fetch(x0 + 1, y0 + 1);
+    let top = c00 + (c10 - c00) * tx;
+    let bottom = c01 + (c11 - c01) * tx;
+    top + (bottom - top) * ty
+}
+
+fn apply_post(image: &Image, post: PostFx, threads: usize) -> Image {
+    let (width, height) = (image.width as usize, image.height as usize);
+    let src = &image.rgba;
+    let mut out = vec![0u8; src.len()];
+    let rows = height.div_ceil(threads.clamp(1, height));
+    let inv_size = Vec2::new(1.0 / width as f32, 1.0 / height as f32);
+    let sqrt2 = std::f32::consts::SQRT_2;
+    std::thread::scope(|scope| {
+        for (band, chunk) in out.chunks_mut(rows * width * 4).enumerate() {
+            scope.spawn(move || {
+                let start_y = band * rows;
+                for (row_offset, dst_row) in chunk.chunks_exact_mut(width * 4).enumerate() {
+                    let py = start_y + row_offset;
+                    for (px, dst) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let idx = (py * width + px) * 4;
+                        let center_r = f32::from(src[idx]) / 255.0;
+                        let center_g = f32::from(src[idx + 1]) / 255.0;
+                        let center_b = f32::from(src[idx + 2]) / 255.0;
+                        let uv = Vec2::new(px as f32 + 0.5, py as f32 + 0.5) * inv_size;
+                        let mut rgb = if post.chromatic_aberration > 0.0 {
+                            let dir = uv - Vec2::splat(0.5);
+                            let uv_r = (uv + dir * post.chromatic_aberration).clamp(Vec2::ZERO, Vec2::ONE);
+                            let uv_b = (uv - dir * post.chromatic_aberration).clamp(Vec2::ZERO, Vec2::ONE);
+                            Vec3::new(
+                                sample_post_channel(src, width, height, uv_r, 0),
+                                center_g,
+                                sample_post_channel(src, width, height, uv_b, 2),
+                            )
+                        } else {
+                            Vec3::new(center_r, center_g, center_b)
+                        };
+                        if post.contrast != 1.0 {
+                            rgb = ((rgb - Vec3::splat(0.5)) * post.contrast + Vec3::splat(0.5))
+                                .clamp(Vec3::ZERO, Vec3::ONE);
+                        }
+                        if post.saturation != 1.0 {
+                            let luma = rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                            rgb = (Vec3::splat(luma) + (rgb - Vec3::splat(luma)) * post.saturation)
+                                .clamp(Vec3::ZERO, Vec3::ONE);
+                        }
+                        if post.vignette > 0.0 {
+                            let radius = (uv * 2.0 - Vec2::ONE).length() / sqrt2;
+                            let factor = 1.0 - post.vignette * smoothstep(0.35, 1.0, radius);
+                            rgb *= factor;
+                        }
+                        if post.grain > 0.0 {
+                            let noise = grain_hash(px as u32, py as u32, post.grain_seed) * post.grain;
+                            rgb = (rgb + Vec3::splat(noise)).clamp(Vec3::ZERO, Vec3::ONE);
+                        }
+                        dst[0] = (rgb.x * 255.0).round() as u8;
+                        dst[1] = (rgb.y * 255.0).round() as u8;
+                        dst[2] = (rgb.z * 255.0).round() as u8;
+                        dst[3] = src[idx + 3];
+                    }
+                }
+            });
+        }
+    });
+    Image { width: image.width, height: image.height, rgba: out }
+}
+
 const SRGB_STEPS: usize = 1 << 15;
 
 fn srgb_curve() -> &'static [u8] {
@@ -972,7 +1074,6 @@ fn apply_ssao(
         }
     });
 }
-
 
 fn aces(color: Vec3) -> Vec3 {
     let input = Mat3::from_cols(

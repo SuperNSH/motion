@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::{
-    Assets, Bloom, Dof, Environment, Fog, Image, Light, LightKind, Material, ModelPart, Object, Result, Scene, Ssao,
-    Texture, ToneMapping, linear_to_srgb, parse_scene, primitive, render, srgb_color, srgb_to_linear,
+    Assets, Bloom, Dof, Environment, Fog, Image, Light, LightKind, Material, ModelPart, Object, PostFx, Result, Scene,
+    Ssao, Texture, ToneMapping, linear_to_srgb, parse_scene, primitive, render, srgb_color, srgb_to_linear,
 };
 
 #[path = "support/look_scene.rs"]
@@ -595,6 +595,196 @@ fn dof_rejects_invalid_values_and_parses_json() -> Result<()> {
         let scene = dof_test_scene(None, Some(bad))?;
         let msg = render(&scene, 32, 32, 1).expect_err("invalid Dof struct must fail").to_string();
         assert!(msg.contains("Scene3D") && msg.contains("dof"), "{msg}");
+    }
+    Ok(())
+}
+
+fn make_post(
+    vignette: f32,
+    chromatic_aberration: f32,
+    saturation: f32,
+    contrast: f32,
+    grain: f32,
+    grain_seed: u32,
+) -> PostFx {
+    let mut p = PostFx::default();
+    p.vignette = vignette;
+    p.chromatic_aberration = chromatic_aberration;
+    p.saturation = saturation;
+    p.contrast = contrast;
+    p.grain = grain;
+    p.grain_seed = grain_seed;
+    p
+}
+
+fn post_flat_scene(color: Vec4, post: Option<PostFx>) -> Result<Scene> {
+    let mut scene = dark_scene(vec![Object::Mesh {
+        mesh: Arc::new(primitive("plane", &[12.0, 12.0])?),
+        matrix: Mat4::IDENTITY,
+        material: unlit_color(color),
+    }]);
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.antialias = 1;
+    scene.post = post;
+    Ok(scene)
+}
+
+#[test]
+fn post_vignette_darkens_corners_while_keeping_center_bright() -> Result<()> {
+    let base = render(&post_flat_scene(Vec4::new(0.8, 0.8, 0.8, 1.0), None)?, 128, 128, 1)?;
+    let vig = render(
+        &post_flat_scene(Vec4::new(0.8, 0.8, 0.8, 1.0), Some(make_post(0.8, 0.0, 1.0, 1.0, 0.0, 0)))?,
+        128,
+        128,
+        1,
+    )?;
+    assert_eq!(pixel(&vig, 64, 64), pixel(&base, 64, 64), "center pixel stays unchanged");
+    let center = pixel(&vig, 64, 64)[0];
+    let corner = pixel(&vig, 2, 2)[0];
+    assert!(i32::from(center) > i32::from(corner) + 120, "corner ({corner}) darkens strongly vs center ({center})");
+    Ok(())
+}
+
+#[test]
+fn post_saturation_zero_yields_monochrome() -> Result<()> {
+    let img = render(
+        &post_flat_scene(Vec4::new(0.9, 0.25, 0.1, 1.0), Some(make_post(0.0, 0.0, 0.0, 1.0, 0.0, 0)))?,
+        64,
+        64,
+        1,
+    )?;
+    let p = pixel(&img, 32, 32);
+    assert!(p[0] == p[1] && p[1] == p[2], "saturation=0 makes R==G==B: {p:?}");
+    assert!(p[0] > 40 && p[0] < 240, "luma preserved in mid range: {p:?}");
+    Ok(())
+}
+
+#[test]
+fn post_contrast_expands_midtone_spread() -> Result<()> {
+    let mut scene = dark_scene(vec![
+        Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[2.5, 4.0])?),
+            matrix: Mat4::from_translation(Vec3::new(-1.8, 0.0, 0.0)),
+            material: unlit_color(Vec4::new(0.35, 0.35, 0.35, 1.0)),
+        },
+        Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[2.5, 4.0])?),
+            matrix: Mat4::from_translation(Vec3::new(1.8, 0.0, 0.0)),
+            material: unlit_color(Vec4::new(0.15, 0.15, 0.15, 1.0)),
+        },
+    ]);
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.antialias = 1;
+    let base = render(&scene, 128, 64, 1)?;
+    scene.post = Some(make_post(0.0, 0.0, 1.0, 2.0, 0.0, 0));
+    let high_c = render(&scene, 128, 64, 1)?;
+    let base_spread = i32::from(pixel(&base, 32, 32)[0]) - i32::from(pixel(&base, 96, 32)[0]);
+    let high_spread = i32::from(pixel(&high_c, 32, 32)[0]) - i32::from(pixel(&high_c, 96, 32)[0]);
+    assert!(high_spread > base_spread + 30, "contrast=2 expands spread: base={base_spread}, high={high_spread}");
+    Ok(())
+}
+
+#[test]
+fn post_chromatic_aberration_shifts_rb_radially_on_white_bar() -> Result<()> {
+    let mut scene = dark_scene(vec![Object::Mesh {
+        mesh: Arc::new(primitive("plane", &[0.5, 4.0])?),
+        matrix: Mat4::from_translation(Vec3::new(-1.4, 0.0, 0.0)),
+        material: unlit_color(Vec4::ONE),
+    }]);
+    scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.antialias = 1;
+    scene.post = Some(make_post(0.0, 0.04, 1.0, 1.0, 0.0, 0));
+    let img = render(&scene, 160, 120, 1)?;
+    let mut red_fringe = false;
+    let mut blue_fringe = false;
+    for x in 0..80 {
+        let p = pixel(&img, x, 60);
+        if i32::from(p[0]) - i32::from(p[2]) > 80 {
+            red_fringe = true;
+        }
+        if i32::from(p[2]) - i32::from(p[0]) > 80 {
+            blue_fringe = true;
+        }
+    }
+    assert!(red_fringe && blue_fringe, "CA produces both red and blue radial fringes on off-center white bar");
+    Ok(())
+}
+
+#[test]
+fn post_grain_is_deterministic_across_threads_and_varies_with_seed() -> Result<()> {
+    let scene_a = post_flat_scene(Vec4::new(0.3, 0.3, 0.3, 1.0), Some(make_post(0.0, 0.0, 1.0, 1.0, 0.15, 7)))?;
+    let scene_b = post_flat_scene(Vec4::new(0.3, 0.3, 0.3, 1.0), Some(make_post(0.0, 0.0, 1.0, 1.0, 0.15, 8)))?;
+    let a1 = render(&scene_a, 96, 96, 1)?;
+    let a4 = render(&scene_a, 96, 96, 4)?;
+    let b1 = render(&scene_b, 96, 96, 1)?;
+    assert_eq!(a1.rgba, a4.rgba, "CPU grain 1T == 4T");
+    assert_ne!(a1.rgba, b1.rgba, "different grainSeed produces different noise");
+    assert!(a1.rgba.as_chunks::<4>().0.windows(2).any(|w| w[0] != w[1]), "grain varies across pixels");
+    Ok(())
+}
+
+#[test]
+fn post_none_and_defaults_match_baseline_bit_identically() -> Result<()> {
+    let base = render(&post_flat_scene(Vec4::new(0.4, 0.6, 0.8, 1.0), None)?, 96, 96, 1)?;
+    let defaults = render(&post_flat_scene(Vec4::new(0.4, 0.6, 0.8, 1.0), Some(PostFx::default()))?, 96, 96, 1)?;
+    let seeded_zero = render(
+        &post_flat_scene(Vec4::new(0.4, 0.6, 0.8, 1.0), Some(make_post(0.0, 0.0, 1.0, 1.0, 0.0, 99)))?,
+        96,
+        96,
+        1,
+    )?;
+    assert_eq!(base.rgba, defaults.rgba, "PostFx::default() matches None bit-identically");
+    assert_eq!(base.rgba, seeded_zero.rgba, "inactive PostFx with non-zero seed matches None bit-identically");
+    Ok(())
+}
+
+#[test]
+fn post_rejects_invalid_values_and_parses_json() -> Result<()> {
+    let json = format!(
+        r#"{{{CAMERA},"post":{{"vignette":0.4,"chromaticAberration":0.015,"saturation":1.2,"contrast":1.3,"grain":0.08,"grainSeed":42}},"objects":[]}}"#
+    );
+    let scene = parse_scene(&json, &mut NoAssets)?;
+    let post = scene.post.expect("parsed post");
+    assert!((post.vignette - 0.4).abs() < 1e-6);
+    assert!((post.chromatic_aberration - 0.015).abs() < 1e-6);
+    assert!((post.saturation - 1.2).abs() < 1e-6);
+    assert!((post.contrast - 1.3).abs() < 1e-6);
+    assert!((post.grain - 0.08).abs() < 1e-6);
+    assert_eq!(post.grain_seed, 42);
+
+    for bad_json in [
+        r#""post":{"vignette":-0.1}"#,
+        r#""post":{"vignette":1.2}"#,
+        r#""post":{"chromaticAberration":-0.01}"#,
+        r#""post":{"chromaticAberration":0.06}"#,
+        r#""post":{"saturation":-0.1}"#,
+        r#""post":{"saturation":3.5}"#,
+        r#""post":{"contrast":-0.1}"#,
+        r#""post":{"contrast":3.5}"#,
+        r#""post":{"grain":-0.01}"#,
+        r#""post":{"grain":0.6}"#,
+        r#""post":{"grainSeed":-1}"#,
+        r#""post":{"grainSeed":1.5}"#,
+    ] {
+        let bad = format!(r#"{{{CAMERA},{bad_json},"objects":[]}}"#);
+        let msg = parse_scene(&bad, &mut NoAssets).expect_err("invalid post JSON must fail").to_string();
+        assert!(msg.contains("Scene3D") && msg.contains("post"), "{msg}");
+    }
+
+    for bad in [
+        make_post(-0.1, 0.0, 1.0, 1.0, 0.0, 0),
+        make_post(1.1, 0.0, 1.0, 1.0, 0.0, 0),
+        make_post(f32::NAN, 0.0, 1.0, 1.0, 0.0, 0),
+        make_post(0.0, 0.06, 1.0, 1.0, 0.0, 0),
+        make_post(0.0, 0.0, 3.5, 1.0, 0.0, 0),
+        make_post(0.0, 0.0, 1.0, -0.2, 0.0, 0),
+        make_post(0.0, 0.0, 1.0, 1.0, 0.6, 0),
+        make_post(0.0, 0.0, 1.0, 1.0, f32::INFINITY, 0),
+    ] {
+        let scene = post_flat_scene(Vec4::ONE, Some(bad))?;
+        let msg = render(&scene, 32, 32, 1).expect_err("invalid PostFx struct must fail").to_string();
+        assert!(msg.contains("Scene3D") && msg.contains("post"), "{msg}");
     }
     Ok(())
 }

@@ -917,3 +917,80 @@ fn invalid_dof_in_tsx_fails_naming_dof() {
         assert!(msg.contains("dof") && msg.contains("Scene3D"), "expected Scene3D/dof error for {mode}, got: {msg}");
     }
 }
+
+#[test]
+fn reactive_post_fx_animates_across_frames_with_parity_and_determinism() {
+    let still_post = |composition: &str, props: Option<serde_json::Value>, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("post.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/post.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some(composition.to_owned());
+        job.props = props;
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (w, f0_cpu) = still_post("post-reactive", None, 0, Renderer::Cpu).expect("CPU frame 0");
+    let (_, f3_cpu) = still_post("post-reactive", None, 3, Renderer::Cpu).expect("CPU frame 3");
+    assert_ne!(f0_cpu, f3_cpu, "reactive post vignette & grainSeed animate across frames");
+    let corner0 = pixel_at(w, &f0_cpu, 2, 2);
+    let corner3 = pixel_at(w, &f3_cpu, 2, 2);
+    assert!(
+        i32::from(corner0[0]) + i32::from(corner0[2]) > i32::from(corner3[0]) + i32::from(corner3[2]) + 10,
+        "frame 3 higher vignette darkens corner vs frame 0: f0={corner0:?} f3={corner3:?}"
+    );
+
+    let (_, baseline) =
+        still_post("post-baseline", Some(json!({ "mode": "none" })), 0, Renderer::Cpu).expect("baseline");
+    for mode in ["null", "defaults"] {
+        let (_, variant) =
+            still_post("post-baseline", Some(json!({ "mode": mode })), 0, Renderer::Cpu).expect("variant");
+        assert_eq!(baseline, variant, "post {mode} matches baseline bit-identically");
+    }
+
+    match still_post("post-reactive", None, 2, Renderer::Gpu) {
+        Ok((_, gpu)) => {
+            let (_, cpu) = still_post("post-reactive", None, 2, Renderer::Cpu).expect("CPU frame 2");
+            let db = psnr(&cpu, &gpu);
+            eprintln!("tsx post frame 2 GPU vs CPU: {db:.2} dB");
+            assert!(db >= 45.0, "TSX post GPU matches CPU: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    }
+
+    let one = video_hashes("post.tsx", "post-reactive", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("post.tsx", "post-reactive", 4), "reactive post CPU 1T == 4T");
+
+    if cfg!(target_os = "macos") {
+        let gpu_hashes = |workers: usize| {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let hashes = dir.path().join("hashes.txt");
+            let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/post.tsx");
+            let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+            job.composition = Some("post-reactive".to_owned());
+            job.concurrency = Some(workers);
+            job.renderer = Renderer::Gpu;
+            job.frame_hashes = Some(hashes.clone());
+            job.hardware = nsh_media::Hardware::Software;
+            nsh_motion::render(&job, |_| {}).expect("renders");
+            std::fs::read_to_string(&hashes).expect("the hash file")
+        };
+        let gpu_one = gpu_hashes(1);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(gpu_one, gpu_hashes(4), "reactive post GPU 1T == 4T");
+    }
+}
+
+#[test]
+fn invalid_post_fx_in_tsx_fails_naming_post() {
+    for mode in ["bad-vignette", "bad-ca", "bad-saturation", "bad-contrast", "bad-grain", "bad-seed", "nan"] {
+        let err = still_in("post.tsx", Some("post-baseline"), Some(json!({ "mode": mode })), 0)
+            .expect_err("invalid post should fail");
+        let msg = err.to_string();
+        assert!(msg.contains("post") && msg.contains("Scene3D"), "expected Scene3D/post error for {mode}, got: {msg}");
+    }
+}
