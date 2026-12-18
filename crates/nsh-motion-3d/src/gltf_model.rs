@@ -48,8 +48,11 @@ pub fn load_asset(bytes: &[u8]) -> Result<ModelAsset> {
     let nodes: Vec<AssetNode> = nodes
         .iter()
         .enumerate()
-        .map(|(index, node)| AssetNode { parent: parent[index], rest: rest_trs(node) })
-        .collect();
+        .map(|(index, node)| {
+            Ok(AssetNode { parent: parent[index], rest: Pose { trs: rest_trs(node), weights: node_weights(node)? } })
+        })
+        .collect::<Result<_>>()?;
+    let morph_targets: Vec<usize> = nodes.iter().map(|node| node.rest.weights.len()).collect();
     let mut parts = Vec::new();
     for node in scene_roots(&gltf.document) {
         collect_parts(&node, &buffers, &mut cache, &mut parts)?;
@@ -66,7 +69,11 @@ pub fn load_asset(bytes: &[u8]) -> Result<ModelAsset> {
             }
         }
     }
-    let clips = gltf.document.animations().map(|animation| parse_clip(animation, &buffers)).collect::<Result<_>>()?;
+    let clips = gltf
+        .document
+        .animations()
+        .map(|animation| parse_clip(animation, &buffers, &morph_targets))
+        .collect::<Result<_>>()?;
     Ok(ModelAsset { nodes, order, parts, skins, clips })
 }
 
@@ -109,7 +116,13 @@ struct AnimationClip {
 
 struct AssetNode {
     parent: Option<usize>,
-    rest: Trs,
+    rest: Pose,
+}
+
+#[derive(Clone)]
+struct Pose {
+    trs: Trs,
+    weights: Vec<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +143,7 @@ struct AssetPart {
     material: Material,
     node: usize,
     skin: Option<SkinWeights>,
+    morph: Option<MorphTargets>,
 }
 
 struct SkinWeights {
@@ -141,6 +155,17 @@ struct SkinWeights {
 struct Skeleton {
     joints: Vec<usize>,
     inverse_bind: Vec<Mat4>,
+}
+
+const MAX_MORPH_TARGETS: usize = 64;
+const MAX_MORPH_BYTES: usize = 64 << 20;
+
+/// Position and normal deltas indexed like the primitive's vertices, one target after another; a flat-shaded
+/// primitive has no normal deltas and recomputes its face normals after displacing.
+struct MorphTargets {
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    flat: bool,
 }
 
 enum Property {
@@ -173,6 +198,13 @@ enum Keys {
         property: Property,
         values: Vec<Vec3>,
     },
+    Weights {
+        step: bool,
+        values: Vec<Vec<f32>>,
+    },
+    WeightSpline {
+        values: Vec<[Vec<f32>; 3]>,
+    },
 }
 
 impl ModelAsset {
@@ -187,7 +219,7 @@ impl ModelAsset {
         if !time_seconds.is_finite() {
             return Err(Error::new(format!("a model animation time must be finite, not {time_seconds}")));
         }
-        let mut pose: Vec<Trs> = self.nodes.iter().map(|node| node.rest).collect();
+        let mut pose: Vec<Pose> = self.nodes.iter().map(|node| node.rest.clone()).collect();
         if let Some(selector) = selector {
             let clip = self.clip(selector)?;
             let time = if looping && clip.duration > 0.0 {
@@ -201,16 +233,22 @@ impl ModelAsset {
         }
         let mut world = vec![Mat4::ZERO; self.nodes.len()];
         for &node in &self.order {
-            world[node] = self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent]) * pose[node].matrix();
+            world[node] =
+                self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| world[parent]) * pose[node].trs.matrix();
         }
         let mut parts = Vec::with_capacity(self.parts.len());
         for part in &self.parts {
             let matrix = world[part.node];
+            let weights = &pose[part.node].weights;
+            let mesh = match &part.morph {
+                Some(morph) if active(weights) => Arc::new(morph.apply(&part.mesh, weights)),
+                _ => part.mesh.clone(),
+            };
             let mesh = match &part.skin {
-                None => part.mesh.clone(),
+                None => mesh,
                 // why: glTF ignores a skinned mesh node's transform, so the joints are brought back into its space
                 // here and the renderer applies that transform again on top
-                Some(skin) => Arc::new(skin_mesh(&part.mesh, skin, &self.skins[skin.skeleton], &world, matrix)),
+                Some(skin) => Arc::new(skin_mesh(&mesh, skin, &self.skins[skin.skeleton], &world, matrix)),
             };
             parts.push(ModelPart { mesh, material: part.material.clone(), matrix });
         }
@@ -242,7 +280,7 @@ impl ModelAsset {
 }
 
 impl Channel {
-    fn sample(&self, time: f32, trs: &mut Trs) {
+    fn sample(&self, time: f32, pose: &mut Pose) {
         let next = self.times.partition_point(|&key| key <= time);
         let (left, right, t) = match next {
             0 => (0, 0, 0.0),
@@ -254,24 +292,46 @@ impl Channel {
         };
         match &self.keys {
             Keys::Translation { step, values } => {
-                trs.translation = blend(*step, values[left], values[right], t);
+                pose.trs.translation = blend(*step, values[left], values[right], t);
             }
             Keys::Rotation { step, values } => {
-                trs.rotation = if *step { values[left] } else { values[left].slerp(values[right], t) };
+                pose.trs.rotation = if *step { values[left] } else { values[left].slerp(values[right], t) };
             }
             Keys::Scale { step, values } => {
-                trs.scale = blend(*step, values[left], values[right], t);
+                pose.trs.scale = blend(*step, values[left], values[right], t);
             }
             Keys::Spline { property, values } => {
-                let value = hermite(values, left, right, t, self.times[right] - self.times[left]);
+                let span = self.times[right] - self.times[left];
+                let [h00, h10, h01, h11] = hermite(t);
+                let value = h00 * values[3 * left + 1]
+                    + h10 * (span * values[3 * left + 2])
+                    + h01 * values[3 * right + 1]
+                    + h11 * (span * values[3 * right]);
                 match property {
-                    Property::Translation => trs.translation = value,
+                    Property::Translation => pose.trs.translation = value,
                     Property::Rotation => {
                         // why: cubic spline rotations store x, y and z only; w is the positive remainder
-                        trs.rotation =
+                        pose.trs.rotation =
                             Quat::from_xyzw(value.x, value.y, value.z, (1.0 - value.dot(value)).max(0.0).sqrt());
                     }
-                    Property::Scale => trs.scale = value,
+                    Property::Scale => pose.trs.scale = value,
+                }
+            }
+            Keys::Weights { step, values } => {
+                for (weight, (from, to)) in pose.weights.iter_mut().zip(values[left].iter().zip(&values[right])) {
+                    *weight = if *step { *from } else { from + (to - from) * t };
+                }
+            }
+            Keys::WeightSpline { values } => {
+                let [_, from, out_from] = &values[left];
+                let [in_to, to, _] = &values[right];
+                let span = self.times[right] - self.times[left];
+                let [h00, h10, h01, h11] = hermite(t);
+                for (index, weight) in pose.weights.iter_mut().enumerate() {
+                    *weight = h00 * from[index]
+                        + h10 * (span * out_from[index])
+                        + h01 * to[index]
+                        + h11 * (span * in_to[index]);
                 }
             }
         }
@@ -282,15 +342,10 @@ fn blend(step: bool, from: Vec3, to: Vec3, t: f32) -> Vec3 {
     if step { from } else { from.lerp(to, t) }
 }
 
-fn hermite(values: &[Vec3], left: usize, right: usize, t: f32, span: f32) -> Vec3 {
-    let (start, out_tangent) = (values[3 * left + 1], values[3 * left + 2]);
-    let (in_tangent, end) = (values[3 * right], values[3 * right + 1]);
+fn hermite(t: f32) -> [f32; 4] {
     let t2 = t * t;
     let t3 = t2 * t;
-    (2.0 * t3 - 3.0 * t2 + 1.0) * start
-        + (t3 - 2.0 * t2 + t) * (span * out_tangent)
-        + (-2.0 * t3 + 3.0 * t2) * end
-        + (t3 - t2) * (span * in_tangent)
+    [2.0 * t3 - 3.0 * t2 + 1.0, t3 - 2.0 * t2 + t, -2.0 * t3 + 3.0 * t2, t3 - t2]
 }
 
 fn skin_mesh(source: &Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Mat4], mesh_world: Mat4) -> Mesh {
@@ -363,19 +418,18 @@ fn skeleton(skin: gltf::Skin, buffers: &[gltf::buffer::Data]) -> Result<Skeleton
     Ok(Skeleton { joints, inverse_bind })
 }
 
-fn parse_clip(animation: gltf::Animation, buffers: &[gltf::buffer::Data]) -> Result<AnimationClip> {
+fn parse_clip(
+    animation: gltf::Animation,
+    buffers: &[gltf::buffer::Data],
+    morph_targets: &[usize],
+) -> Result<AnimationClip> {
     let name = animation.name().map(str::to_owned);
     let label = || name.clone().unwrap_or_else(|| format!("#{}", animation.index()));
     let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(|data| &data.0[..]);
     let mut channels = Vec::new();
     let mut duration: f32 = 0.0;
     for channel in animation.channels() {
-        let property = match channel.target().property() {
-            gltf::animation::Property::Translation => Property::Translation,
-            gltf::animation::Property::Rotation => Property::Rotation,
-            gltf::animation::Property::Scale => Property::Scale,
-            gltf::animation::Property::MorphTargetWeights => continue,
-        };
+        let (node, property) = (channel.target().node().index(), channel.target().property());
         let sampler = channel.sampler();
         let Some(times) = gltf::accessor::Iter::<f32>::new(sampler.input(), get_buffer_data) else {
             continue;
@@ -388,37 +442,101 @@ fn parse_clip(animation: gltf::Animation, buffers: &[gltf::buffer::Data]) -> Res
             return Err(Error::new(format!("a model animation {} has keyframe times out of order", label())));
         }
         duration = duration.max(times[times.len() - 1]);
-        let keys = match sampler.interpolation() {
-            gltf::animation::Interpolation::CubicSpline => Keys::Spline {
-                property,
-                values: values::<[f32; 3], _>(sampler.output(), get_buffer_data, 3 * times.len(), &label())?
-                    .into_iter()
-                    .map(Vec3::from_array)
-                    .collect(),
-            },
-            interpolation => {
-                let step = interpolation == gltf::animation::Interpolation::Step;
-                let vec3s = || {
-                    values::<[f32; 3], _>(sampler.output(), get_buffer_data, times.len(), &label())
-                        .map(|found| found.into_iter().map(Vec3::from_array).collect())
-                };
-                match property {
-                    Property::Rotation => Keys::Rotation {
-                        step,
-                        values: values::<[f32; 4], _>(sampler.output(), get_buffer_data, times.len(), &label())?
-                            .into_iter()
-                            .map(Quat::from_array)
-                            .map(Quat::normalize)
-                            .collect(),
-                    },
-                    Property::Translation => Keys::Translation { step, values: vec3s()? },
-                    Property::Scale => Keys::Scale { step, values: vec3s()? },
-                }
+        let keys = match property {
+            gltf::animation::Property::MorphTargetWeights => {
+                weight_keys(sampler, &times, morph_targets[node], get_buffer_data, &label())?
+            }
+            gltf::animation::Property::Translation => {
+                trs_keys(Property::Translation, sampler, times.len(), get_buffer_data, &label())?
+            }
+            gltf::animation::Property::Rotation => {
+                trs_keys(Property::Rotation, sampler, times.len(), get_buffer_data, &label())?
+            }
+            gltf::animation::Property::Scale => {
+                trs_keys(Property::Scale, sampler, times.len(), get_buffer_data, &label())?
             }
         };
-        channels.push(Channel { node: channel.target().node().index(), times, keys });
+        channels.push(Channel { node, times, keys });
     }
     Ok(AnimationClip { name, duration, channels })
+}
+
+fn trs_keys<'a, 's, F>(
+    property: Property,
+    sampler: gltf::animation::Sampler<'a>,
+    keys: usize,
+    get_buffer_data: F,
+    label: &str,
+) -> Result<Keys>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    match sampler.interpolation() {
+        gltf::animation::Interpolation::CubicSpline => Ok(Keys::Spline {
+            property,
+            values: values::<[f32; 3], _>(sampler.output(), get_buffer_data, 3 * keys, label, "values")?
+                .into_iter()
+                .map(Vec3::from_array)
+                .collect(),
+        }),
+        interpolation => {
+            let step = interpolation == gltf::animation::Interpolation::Step;
+            let rotations = || {
+                values::<[f32; 4], F>(sampler.output(), get_buffer_data.clone(), keys, label, "values")
+                    .map(|found| found.into_iter().map(Quat::from_array).map(Quat::normalize).collect())
+            };
+            let vec3s = || {
+                values::<[f32; 3], F>(sampler.output(), get_buffer_data.clone(), keys, label, "values")
+                    .map(|found| found.into_iter().map(Vec3::from_array).collect())
+            };
+            match property {
+                Property::Rotation => Ok(Keys::Rotation { step, values: rotations()? }),
+                Property::Translation => Ok(Keys::Translation { step, values: vec3s()? }),
+                Property::Scale => Ok(Keys::Scale { step, values: vec3s()? }),
+            }
+        }
+    }
+}
+
+fn weight_keys<'a, 's, F>(
+    sampler: gltf::animation::Sampler<'a>,
+    times: &[f32],
+    targets: usize,
+    get_buffer_data: F,
+    label: &str,
+) -> Result<Keys>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    if targets == 0 {
+        return Err(Error::new(format!(
+            "a model animation {label} animates the weights of a mesh without morph targets"
+        )));
+    }
+    let interpolation = sampler.interpolation();
+    let spline = interpolation == gltf::animation::Interpolation::CubicSpline;
+    let per_key = if spline { 3 * targets } else { targets };
+    let values = values::<f32, F>(sampler.output(), get_buffer_data, per_key * times.len(), label, "weights")?;
+    if values.iter().any(|weight| !weight.is_finite()) {
+        return Err(Error::new(format!("a model animation {label} has a non-finite weight")));
+    }
+    Ok(if spline {
+        Keys::WeightSpline {
+            values: values
+                .chunks_exact(per_key)
+                .map(|key| {
+                    let (in_tangents, rest) = key.split_at(targets);
+                    let (weights, out_tangents) = rest.split_at(targets);
+                    [in_tangents, weights, out_tangents].map(<[f32]>::to_vec)
+                })
+                .collect(),
+        }
+    } else {
+        Keys::Weights {
+            step: interpolation == gltf::animation::Interpolation::Step,
+            values: values.chunks_exact(targets).map(<[f32]>::to_vec).collect(),
+        }
+    })
 }
 
 fn values<'a, 's, T: gltf::accessor::Item, F>(
@@ -426,21 +544,19 @@ fn values<'a, 's, T: gltf::accessor::Item, F>(
     get_buffer_data: F,
     expected: usize,
     label: &str,
+    what: &str,
 ) -> Result<Vec<T>>
 where
     F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
 {
+    let found = accessor.count();
+    if found != expected {
+        return Err(Error::new(format!("a model animation {label} has {found} {what} where {expected} are needed")));
+    }
     let Some(items) = gltf::accessor::Iter::<T>::new(accessor, get_buffer_data) else {
         return Err(Error::new(format!("a model animation {label} has a sampler without values")));
     };
-    let items: Vec<T> = items.collect();
-    if items.len() != expected {
-        return Err(Error::new(format!(
-            "a model animation {label} has {} values where {expected} are needed",
-            items.len()
-        )));
-    }
-    Ok(items)
+    Ok(items.collect())
 }
 
 type SamplerKey = (usize, bool, u8, u8, u8);
@@ -585,8 +701,13 @@ fn visit(
 ) -> Result<()> {
     let matrix = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
     if let Some(mesh) = node.mesh() {
+        let weights = default_weights(node.weights(), mesh.weights(), mesh_morph_targets(&mesh)?)?;
         for primitive in mesh.primitives() {
-            let (mesh, material) = load_primitive(&primitive, buffers, cache)?;
+            let (mesh, material, morph) = load_primitive(&primitive, buffers, cache)?;
+            let mesh = match morph {
+                Some(morph) if active(&weights) => Arc::new(morph.apply(&mesh, &weights)),
+                _ => mesh,
+            };
             parts.push(ModelPart { mesh, material, matrix });
         }
     }
@@ -604,12 +725,12 @@ fn collect_parts(
 ) -> Result<()> {
     if let Some(mesh) = node.mesh() {
         for primitive in mesh.primitives() {
-            let (mesh, material) = load_primitive(&primitive, buffers, cache)?;
+            let (mesh, material, morph) = load_primitive(&primitive, buffers, cache)?;
             let skin = match node.skin() {
-                Some(skin) => skin_weights(&primitive, skin.index(), buffers)?,
+                Some(skin) => skin_weights(&primitive, skin.index(), buffers, mesh.positions.len())?,
                 None => None,
             };
-            parts.push(AssetPart { mesh, material, node: node.index(), skin });
+            parts.push(AssetPart { mesh, material, node: node.index(), skin, morph });
         }
     }
     for child in node.children() {
@@ -622,15 +743,20 @@ fn load_primitive(
     primitive: &gltf::Primitive,
     buffers: &[gltf::buffer::Data],
     cache: &mut TextureCache<'_>,
-) -> Result<(Arc<Mesh>, Material)> {
+) -> Result<(Arc<Mesh>, Material, Option<MorphTargets>)> {
     if primitive.mode() != gltf::mesh::Mode::Triangles {
         return Err(Error::new("a model uses a primitive that is not a triangle list"));
     }
     let (material, tex_coord) = primitive_material(primitive, cache)?;
-    Ok((Arc::new(primitive_mesh(primitive, buffers, tex_coord)?), material))
+    let (mesh, morph) = primitive_mesh(primitive, buffers, tex_coord)?;
+    Ok((Arc::new(mesh), material, morph))
 }
 
-fn primitive_mesh(primitive: &gltf::Primitive, buffers: &[gltf::buffer::Data], tex_coord: u32) -> Result<Mesh> {
+fn primitive_mesh(
+    primitive: &gltf::Primitive,
+    buffers: &[gltf::buffer::Data],
+    tex_coord: u32,
+) -> Result<(Mesh, Option<MorphTargets>)> {
     let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(|data| &data.0[..]));
     let positions: Vec<Vec3> = reader
         .read_positions()
@@ -648,31 +774,231 @@ fn primitive_mesh(primitive: &gltf::Primitive, buffers: &[gltf::buffer::Data], t
         .unwrap_or_default();
     let colors =
         reader.read_colors(0).map(|colors| colors.into_rgba_f32().map(Vec4::from_array).collect()).unwrap_or_default();
-    let mesh = match reader.read_normals() {
+    let normals = reader.read_normals();
+    let flat = normals.is_none();
+    let morph = morph_targets(primitive, buffers, positions.len(), flat.then_some(indices.as_slice()))?;
+    let mesh = match normals {
         Some(normals) => Mesh { normals: normals.map(Vec3::from_array).collect(), positions, uvs, colors, indices },
         None => flat_shaded(&Mesh { positions, uvs, colors, indices, ..Mesh::default() })?,
     };
     mesh.check()?;
-    Ok(mesh)
+    Ok((mesh, morph))
+}
+
+fn morph_targets(
+    primitive: &gltf::Primitive,
+    buffers: &[gltf::buffer::Data],
+    vertices: usize,
+    gather: Option<&[u32]>,
+) -> Result<Option<MorphTargets>> {
+    let targets: Vec<(Option<gltf::Accessor>, Option<gltf::Accessor>)> =
+        primitive.morph_targets().map(|target| (target.positions(), target.normals())).collect();
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    if targets.len() > MAX_MORPH_TARGETS {
+        return Err(Error::new(format!(
+            "a model primitive has {} morph targets, more than the {MAX_MORPH_TARGETS} supported",
+            targets.len()
+        )));
+    }
+    let stored = gather.map_or(vertices, <[u32]>::len);
+    let normals = gather.is_none() && targets.iter().any(|(_, normals)| normals.is_some());
+    let bytes = targets.len() * stored * size_of::<Vec3>() * (1 + usize::from(normals));
+    if bytes > MAX_MORPH_BYTES {
+        return Err(Error::new(format!(
+            "a model primitive's {} morph targets over {stored} vertices take {} MiB, over the {} MiB limit",
+            targets.len(),
+            bytes.div_ceil(1 << 20),
+            MAX_MORPH_BYTES >> 20
+        )));
+    }
+    let mut positions = Vec::with_capacity(targets.len() * stored);
+    let mut normal_deltas = Vec::new();
+    for (index, (deltas, deltas_normals)) in targets.iter().enumerate() {
+        let Some(deltas) = deltas else {
+            return Err(Error::new(format!("a model primitive's morph target {index} has no position deltas")));
+        };
+        positions.extend(displacements(deltas, buffers, vertices, gather, index, "position")?);
+        if normals {
+            let count = normal_deltas.len();
+            match deltas_normals {
+                Some(deltas) => {
+                    normal_deltas.extend(displacements(deltas, buffers, vertices, gather, index, "normal")?)
+                }
+                None => normal_deltas.resize(count + stored, Vec3::ZERO),
+            }
+        }
+    }
+    Ok(Some(MorphTargets { positions, normals: normal_deltas, flat: gather.is_some() }))
+}
+
+fn displacements(
+    accessor: &gltf::Accessor,
+    buffers: &[gltf::buffer::Data],
+    vertices: usize,
+    gather: Option<&[u32]>,
+    target: usize,
+    kind: &str,
+) -> Result<Vec<Vec3>> {
+    if accessor.data_type() != gltf::accessor::DataType::F32
+        || accessor.dimensions() != gltf::accessor::Dimensions::Vec3
+    {
+        return Err(Error::new(format!(
+            "a model primitive's morph target {target} has {kind} deltas that are not VEC3 float"
+        )));
+    }
+    let count = accessor.count();
+    if count == 0 || count != vertices {
+        return Err(Error::new(format!(
+            "a model primitive's morph target {target} has {count} {kind} deltas where the primitive has {vertices} vertices"
+        )));
+    }
+    let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(|data| &data.0[..]);
+    let Some(items) = gltf::accessor::Iter::<[f32; 3]>::new(accessor.clone(), get_buffer_data) else {
+        return Err(Error::new(format!(
+            "a model primitive's morph target {target} has {kind} deltas outside its buffer"
+        )));
+    };
+    let values: Vec<Vec3> = items.map(Vec3::from_array).collect();
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(Error::new(format!("a model primitive's morph target {target} has a non-finite {kind} delta")));
+    }
+    Ok(match gather {
+        None => values,
+        Some(indices) => gathered(&values, indices, "vertices")?,
+    })
+}
+
+fn gathered<T: Copy>(values: &[T], indices: &[u32], what: &str) -> Result<Vec<T>> {
+    indices
+        .iter()
+        .map(|&index| {
+            values.get(index as usize).copied().ok_or_else(|| {
+                Error::new(format!("a model primitive has an index {index} past its {} {what}", values.len()))
+            })
+        })
+        .collect()
+}
+
+impl MorphTargets {
+    fn apply(&self, base: &Mesh, weights: &[f32]) -> Mesh {
+        let vertices = base.positions.len();
+        let mut mesh = Mesh {
+            positions: base.positions.clone(),
+            normals: base.normals.clone(),
+            uvs: base.uvs.clone(),
+            colors: base.colors.clone(),
+            indices: base.indices.clone(),
+        };
+        for (target, &weight) in self.positions.chunks_exact(vertices).zip(weights) {
+            if weight == 0.0 {
+                continue;
+            }
+            for (position, &delta) in mesh.positions.iter_mut().zip(target) {
+                *position += weight * delta;
+            }
+        }
+        for (target, &weight) in self.normals.chunks_exact(vertices).zip(weights) {
+            if weight == 0.0 {
+                continue;
+            }
+            for (normal, &delta) in mesh.normals.iter_mut().zip(target) {
+                *normal += weight * delta;
+            }
+        }
+        if self.flat {
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                let normal = face_normal(triangle.map(|corner| mesh.positions[corner as usize]));
+                for &corner in triangle {
+                    mesh.normals[corner as usize] = normal;
+                }
+            }
+        } else if !self.normals.is_empty() {
+            for normal in &mut mesh.normals {
+                *normal = normal.normalize_or(Vec3::Y);
+            }
+        }
+        mesh
+    }
+}
+
+fn mesh_morph_targets(mesh: &gltf::Mesh) -> Result<usize> {
+    let counts: Vec<usize> =
+        mesh.primitives().map(|primitive| primitive.morph_targets().count()).filter(|&count| count > 0).collect();
+    if let Some(&other) = counts.iter().find(|&&count| count != counts[0]) {
+        return Err(Error::new(format!("a model mesh has primitives with {} and {other} morph targets", counts[0])));
+    }
+    Ok(counts.first().copied().unwrap_or(0))
+}
+
+fn node_weights(node: &gltf::Node) -> Result<Vec<f32>> {
+    let mesh = node.mesh();
+    let targets = mesh.as_ref().map(mesh_morph_targets).transpose()?.unwrap_or(0);
+    default_weights(node.weights(), mesh.as_ref().and_then(gltf::Mesh::weights), targets)
+}
+
+fn default_weights(node: Option<&[f32]>, mesh: Option<&[f32]>, targets: usize) -> Result<Vec<f32>> {
+    let Some((holder, weights)) =
+        node.map(|weights| ("node", weights)).or_else(|| mesh.map(|weights| ("mesh", weights)))
+    else {
+        return Ok(vec![0.0; targets]);
+    };
+    if targets == 0 {
+        return Err(Error::new(format!(
+            "a model {holder} has {} weights, but its mesh has no morph targets",
+            weights.len()
+        )));
+    }
+    check_weights(weights, targets, holder)?;
+    Ok(weights.to_vec())
+}
+
+fn check_weights(weights: &[f32], targets: usize, holder: &str) -> Result<()> {
+    if weights.len() != targets {
+        return Err(Error::new(format!(
+            "a model {holder} has {} weights, but its mesh has {targets} morph targets",
+            weights.len()
+        )));
+    }
+    if weights.iter().any(|weight| !weight.is_finite()) {
+        return Err(Error::new(format!("a model {holder} has a non-finite weight")));
+    }
+    Ok(())
+}
+
+fn active(weights: &[f32]) -> bool {
+    weights.iter().any(|&weight| weight != 0.0)
 }
 
 fn skin_weights(
     primitive: &gltf::Primitive,
     skeleton: usize,
     buffers: &[gltf::buffer::Data],
+    vertices: usize,
 ) -> Result<Option<SkinWeights>> {
     let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(|data| &data.0[..]));
     let (Some(joints), Some(weights)) = (reader.read_joints(0), reader.read_weights(0)) else {
         return Ok(None);
     };
-    let joints: Vec<[u16; 4]> = joints.into_u16().collect();
-    let weights: Vec<Vec4> = weights.into_f32().map(Vec4::from_array).map(normalized_weights).collect();
+    let mut joints: Vec<[u16; 4]> = joints.into_u16().collect();
+    let mut weights: Vec<Vec4> = weights.into_f32().map(Vec4::from_array).map(normalized_weights).collect();
     if joints.len() != weights.len() {
         return Err(Error::new(format!(
             "a model primitive has {} joint sets and {} weight sets",
             joints.len(),
             weights.len()
         )));
+    }
+    let corners = reader.read_indices().map(|indices| indices.into_u32().collect::<Vec<u32>>());
+    if joints.len() != vertices
+        && let Some(corners) = corners.filter(|corners| corners.len() == vertices)
+    {
+        joints = gathered(&joints, &corners, "joint sets")?;
+        weights = gathered(&weights, &corners, "weight sets")?;
+    }
+    if joints.len() != vertices {
+        return Err(Error::new(format!("a model primitive has {} joint sets and {vertices} vertices", joints.len())));
     }
     Ok(Some(SkinWeights { skeleton, joints, weights }))
 }
@@ -765,8 +1091,7 @@ fn flat_shaded(source: &Mesh) -> Result<Mesh> {
     let mut mesh = Mesh::default();
     for tri in source.indices.as_chunks::<3>().0 {
         let corners = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-        let [a, b, c] = corners.map(|corner| source.positions[corner]);
-        let normal = (b - a).cross(c - a).normalize_or(Vec3::Y);
+        let normal = face_normal(corners.map(|corner| source.positions[corner]));
         for corner in corners {
             mesh.positions.push(source.positions[corner]);
             mesh.normals.push(normal);
@@ -780,6 +1105,10 @@ fn flat_shaded(source: &Mesh) -> Result<Mesh> {
         }
     }
     Ok(mesh)
+}
+
+fn face_normal([a, b, c]: [Vec3; 3]) -> Vec3 {
+    (b - a).cross(c - a).normalize_or(Vec3::Y)
 }
 
 #[cfg(test)]
@@ -1164,6 +1493,7 @@ mod tests {
         fn f32(&mut self, kind: &str, values: &[f32]) -> usize {
             let components = match kind {
                 "SCALAR" => 1,
+                "VEC2" => 2,
                 "VEC3" => 3,
                 "VEC4" => 4,
                 "MAT4" => 16,
@@ -1204,14 +1534,18 @@ mod tests {
         json!({"pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.0, 0.0, 1.0]}})
     }
 
-    fn quad(bin: &mut Bin, positions: &[f32], extra: &[(&str, usize)]) -> Value {
+    fn quad_primitive(bin: &mut Bin, positions: &[f32], extra: &[(&str, usize)]) -> Value {
         let positions = bin.positions(positions);
         let indices = bin.u16("SCALAR", &[0, 2, 1, 0, 3, 2]);
         let mut attributes = json!({"POSITION": positions});
         for (name, accessor) in extra {
             attributes[*name] = json!(accessor);
         }
-        json!({"primitives": [{"attributes": attributes, "indices": indices, "material": 0, "mode": 4}]})
+        json!({"attributes": attributes, "indices": indices, "material": 0, "mode": 4})
+    }
+
+    fn quad(bin: &mut Bin, positions: &[f32], extra: &[(&str, usize)]) -> Value {
+        json!({"primitives": [quad_primitive(bin, positions, extra)]})
     }
 
     /// A quad on `node 0`, a child of `node 1`, with the clips "Bounce" (a linear translation and rotation and a
@@ -1336,12 +1670,18 @@ mod tests {
     }
 
     const STRIP_POSITIONS: [f32; 12] = [-0.25, 1.0, 0.0, 0.25, 1.0, 0.0, 0.25, 0.0, 0.0, -0.25, 0.0, 0.0];
+    const SHIFT_POSITIONS: [f32; 12] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    const X_NORMALS: [f32; 12] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
     /// A quad skinned to a two-joint chain beside it in the scene: the top vertices are half `joint 0` and half
-    /// `joint 1`, the bottom ones follow `joint 0`; the clip "Swing" turns `joint 1` 45° about Z.
-    fn skinned_model(mesh_x: f32) -> Vec<u8> {
+    /// `joint 1`, the bottom ones follow `joint 0`; "Swing" turns `joint 1` 45° about Z. `morph` adds a target that
+    /// shifts every vertex one unit along X (node weight 1); without `normals` the primitive is flat-shaded.
+    fn skinned_model(mesh_x: f32, morph: bool, normals: bool) -> Vec<u8> {
         let mut bin = Bin::new();
-        let normals = bin.f32("VEC3", &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let mut attributes = Vec::new();
+        if normals {
+            attributes.push(("NORMAL", bin.f32("VEC3", &X_NORMALS)));
+        }
         let joints = bin.u16("VEC4", &[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         let weights =
             bin.f32("VEC4", &[0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
@@ -1355,14 +1695,19 @@ mod tests {
         let times = bin.f32("SCALAR", &[0.0, 1.0]);
         let (sin, cos) = (22.5f32.to_radians().sin(), 22.5f32.to_radians().cos());
         let swing = bin.f32("VEC4", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, sin, cos]);
-        let mesh =
-            quad(&mut bin, &STRIP_POSITIONS, &[("NORMAL", normals), ("JOINTS_0", joints), ("WEIGHTS_0", weights)]);
+        attributes.extend([("JOINTS_0", joints), ("WEIGHTS_0", weights)]);
+        let mut mesh = quad(&mut bin, &STRIP_POSITIONS, &attributes);
+        let mut node = json!({"mesh": 0, "skin": 0, "translation": [mesh_x, 0.0, 0.0]});
+        if morph {
+            mesh["primitives"][0]["targets"] = json!([{"POSITION": bin.positions(&SHIFT_POSITIONS)}]);
+            node["weights"] = json!([1.0]);
+        }
         bin.glb(json!({
             "asset": {"version": "2.0"},
             "scene": 0,
             "scenes": [{"nodes": [0, 1]}],
             "nodes": [
-                {"mesh": 0, "skin": 0, "translation": [mesh_x, 0.0, 0.0]},
+                node,
                 {"children": [2]},
                 {"translation": [0.0, 1.0, 0.0]}
             ],
@@ -1384,7 +1729,7 @@ mod tests {
 
     #[test]
     fn skinned_mesh_blends_joint_matrices_for_positions_and_normals() -> Result<()> {
-        let asset = load_asset(&skinned_model(10.0))?;
+        let asset = load_asset(&skinned_model(10.0, false, true))?;
         let bind = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.0, true)?;
         assert_eq!(
             bind[0].matrix,
@@ -1417,7 +1762,7 @@ mod tests {
         assert_eq!(half[0].mesh.indices, bind[0].mesh.indices);
         assert_eq!(half[0].mesh.triangle_count(), 2);
 
-        let moved = load_asset(&skinned_model(0.0))?.evaluate(Some(ClipSelector::Index(0)), 0.5, true)?;
+        let moved = load_asset(&skinned_model(0.0, false, true))?.evaluate(Some(ClipSelector::Index(0)), 0.5, true)?;
         assert_eq!(moved[0].matrix, Mat4::IDENTITY, "without a node transform the part sits at the origin");
         for vertex in 0..4 {
             near(world(&half, vertex), world(&moved, vertex), "the mesh node's transform is ignored for skinning");
@@ -1474,6 +1819,410 @@ mod tests {
         Ok(())
     }
 
+    const QUAD_NORMALS: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+    const TALL_POSITIONS: [f32; 12] = [0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    const TALL_NORMALS: [f32; 12] = [0.6, 0.0, 0.0, 0.6, 0.0, 0.0, 0.6, 0.0, 0.0, 0.6, 0.0, 0.0];
+    const WIDE_POSITIONS: [f32; 12] = [-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0, -0.5, 0.0, 0.0];
+    const LIFT_POSITIONS: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    /// The quad facing the camera with two morph targets: "Tall" lifts its top edge by 0.5 and tilts every normal
+    /// towards +X, "Wide" moves its side edges out by 0.5; the TANGENT deltas are ignored.
+    fn morph_primitive(bin: &mut Bin) -> Value {
+        let (tall, tall_normals, tangent, wide) = (
+            bin.positions(&TALL_POSITIONS),
+            bin.f32("VEC3", &TALL_NORMALS),
+            bin.f32("VEC3", &[0.0; 12]),
+            bin.positions(&WIDE_POSITIONS),
+        );
+        let normals = bin.f32("VEC3", &QUAD_NORMALS);
+        let mut primitive = quad_primitive(bin, &QUAD_POSITIONS, &[("NORMAL", normals)]);
+        primitive["targets"] =
+            json!([{ "POSITION": tall, "NORMAL": tall_normals, "TANGENT": tangent }, { "POSITION": wide }]);
+        primitive
+    }
+
+    fn glb_of(bin: Bin, nodes: Value, mesh: Value, animations: Option<Value>) -> Vec<u8> {
+        let roots: Vec<usize> = (0..nodes.as_array().expect("nodes").len()).collect();
+        let mut document = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": roots}],
+            "nodes": nodes,
+            "meshes": [mesh],
+            "materials": [red_material()]
+        });
+        if let Some(animations) = animations {
+            document["animations"] = animations;
+        }
+        bin.glb(document)
+    }
+
+    fn weights_clip(bin: &mut Bin, name: &str, interpolation: &str, output: Vec<f32>) -> Value {
+        let (times, output) = (bin.f32("SCALAR", &[0.0, 1.0]), bin.f32("SCALAR", &output));
+        json!({
+            "name": name,
+            "samplers": [{"input": times, "interpolation": interpolation, "output": output}],
+            "channels": [{"sampler": 0, "target": {"node": 0, "path": "weights"}}]
+        })
+    }
+
+    /// The clips "Fade" (LINEAR, keys `[0, 0]`, `[1, 0.5]`, `[0, 0]`), "Hold" (STEP, two keys) and "Spline"
+    /// (CUBICSPLINE, out-tangent `[2, 0]` at the first key and in-tangent `[0, 1]` at the second).
+    fn morph_clips(bin: &mut Bin) -> Vec<Value> {
+        let three_keys = bin.f32("SCALAR", &[0.0, 1.0, 2.0]);
+        let two_keys = bin.f32("SCALAR", &[0.0, 1.0]);
+        let channel = json!([{"sampler": 0, "target": {"node": 0, "path": "weights"}}]);
+        vec![
+            json!({"name": "Fade", "samplers": [{"input": three_keys, "interpolation": "LINEAR", "output": bin.f32("SCALAR", &[0.0, 0.0, 1.0, 0.5, 0.0, 0.0])}], "channels": channel}),
+            json!({"name": "Hold", "samplers": [{"input": two_keys, "interpolation": "STEP", "output": bin.f32("SCALAR", &[0.0, 0.0, 1.0, 0.5])}], "channels": channel}),
+            json!({"name": "Spline", "samplers": [{"input": two_keys, "interpolation": "CUBICSPLINE", "output": bin.f32("SCALAR", &[0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 1.0, 1.0, 0.5, 0.0, 0.0])}], "channels": channel}),
+        ]
+    }
+
+    fn morph_quad(
+        mesh_weights: Option<Value>,
+        node_weights: Option<Value>,
+        extra_clip: Option<&dyn Fn(&mut Bin) -> Value>,
+    ) -> Vec<u8> {
+        let mut bin = Bin::new();
+        let primitive = morph_primitive(&mut bin);
+        let mut animations = morph_clips(&mut bin);
+        if let Some(extra) = extra_clip {
+            animations.push(extra(&mut bin));
+        }
+        let mut mesh = json!({"primitives": [primitive]});
+        if let Some(weights) = mesh_weights {
+            mesh["weights"] = weights;
+        }
+        let mut node = json!({"mesh": 0});
+        if let Some(weights) = node_weights {
+            node["weights"] = weights;
+        }
+        glb_of(bin, json!([node]), mesh, Some(json!(animations)))
+    }
+
+    #[test]
+    fn static_morph_weights_displace_a_still_model_and_node_weights_override_mesh_weights() -> Result<()> {
+        let plain = load(&morph_quad(None, None, None))?;
+        for (vertex, source) in plain[0].mesh.positions.iter().zip(QUAD_POSITIONS.as_chunks::<3>().0) {
+            assert_eq!(*vertex, Vec3::from_array(*source), "no weights, no displacement");
+        }
+        assert_eq!(plain[0].mesh.normals, [Vec3::Z; 4]);
+        let zero = load(&morph_quad(Some(json!([0.0, 0.0])), None, None))?;
+        assert_eq!(zero[0].mesh.positions, plain[0].mesh.positions, "zero weights displace nothing");
+
+        let tall = load(&morph_quad(Some(json!([1.0, 0.0])), None, None))?;
+        assert_eq!(tall[0].mesh.positions[0], Vec3::new(-0.5, 1.0, 0.0), "the Tall target lifts the top edge");
+        assert_eq!(tall[0].mesh.positions[2], Vec3::new(0.5, -0.5, 0.0), "and leaves the bottom edge");
+        assert_eq!(tall[0].mesh.normals, [Vec3::new(0.6, 0.0, 1.0).normalize(); 4], "tilted, renormalized normals");
+        assert_eq!(tall[0].mesh.indices, plain[0].mesh.indices);
+
+        let wide = load(&morph_quad(Some(json!([1.0, 0.0])), Some(json!([0.0, 1.0])), None))?;
+        assert_eq!(wide[0].mesh.positions[0], Vec3::new(-1.0, 0.5, 0.0), "node weights replace the mesh weights");
+        assert_eq!(wide[0].mesh.positions[1], Vec3::new(1.0, 0.5, 0.0));
+        assert_eq!(wide[0].mesh.normals, [Vec3::Z; 4], "a zero weight leaves the normals alone");
+
+        let both = load(&morph_quad(Some(json!([0.5, 0.25])), None, None))?;
+        assert_eq!(both[0].mesh.positions[0], Vec3::new(-0.625, 0.75, 0.0), "weights scale each target");
+        assert_eq!(both[0].mesh.normals, [Vec3::new(0.3, 0.0, 1.0).normalize(); 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_weights_channel_drives_morph_targets_with_linear_step_and_cubic_spline_keys() -> Result<()> {
+        let asset = load_asset(&morph_quad(None, None, None))?;
+        let corner =
+            |selector, time| asset.evaluate(Some(selector), time, false).map(|parts| parts[0].mesh.positions[0]);
+        near(
+            corner(ClipSelector::Name("Fade"), 0.5)?,
+            Vec3::new(-0.625, 0.75, 0.0),
+            "LINEAR half way from [0, 0] to [1, 0.5]",
+        );
+        near(
+            corner(ClipSelector::Name("Fade"), 1.5)?,
+            Vec3::new(-0.625, 0.75, 0.0),
+            "and half way back down its second segment",
+        );
+        near(corner(ClipSelector::Name("Hold"), 0.5)?, Vec3::new(-0.5, 0.5, 0.0), "STEP holds its first key");
+        near(corner(ClipSelector::Name("Hold"), 1.0)?, Vec3::new(-0.75, 1.0, 0.0), "until the next one");
+        near(
+            corner(ClipSelector::Name("Spline"), 0.5)?,
+            Vec3::new(-0.5625, 0.875, 0.0),
+            "Hermite: half way each weight is 0.5·(p0 + p1) + span/8·(out0 − in1) = [0.75, 0.125]",
+        );
+        near(corner(ClipSelector::Name("Spline"), 0.0)?, Vec3::new(-0.5, 0.5, 0.0), "a spline passes through its keys");
+        assert_eq!(
+            corner(ClipSelector::Index(2), 0.5)?,
+            corner(ClipSelector::Name("Spline"), 0.5)?,
+            "index 2 is Spline"
+        );
+
+        let faded = asset.evaluate(Some(ClipSelector::Name("Fade")), 0.5, false)?;
+        assert_eq!(
+            faded[0].mesh.normals,
+            [Vec3::new(0.3, 0.0, 1.0).normalize(); 4],
+            "normal deltas scale by the weight and renormalize"
+        );
+        assert_eq!(faded[0].mesh.indices, plain_indices(), "morphing keeps the triangles");
+        Ok(())
+    }
+
+    fn plain_indices() -> Vec<u32> {
+        vec![0, 2, 1, 0, 3, 2]
+    }
+
+    #[test]
+    fn a_weights_channel_wraps_or_clamps_like_a_trs_channel_and_replaces_the_static_weights() -> Result<()> {
+        let asset = load_asset(&morph_quad(Some(json!([1.0, 0.0])), Some(json!([0.0, 1.0])), None))?;
+        let corner =
+            |selector, time, looping| asset.evaluate(selector, time, looping).map(|parts| parts[0].mesh.positions[0]);
+        near(corner(None, 0.0, true)?, Vec3::new(-1.0, 0.5, 0.0), "the rest pose keeps the node weights");
+        near(
+            corner(Some(ClipSelector::Name("Fade")), 0.0, true)?,
+            Vec3::new(-0.5, 0.5, 0.0),
+            "a channel's first key replaces them",
+        );
+        near(
+            corner(Some(ClipSelector::Name("Fade")), 2.5, true)?,
+            Vec3::new(-0.625, 0.75, 0.0),
+            "a looping clip wraps 2.5 s of a 2 s clip to 0.5 s",
+        );
+        near(
+            corner(Some(ClipSelector::Name("Hold")), -0.5, true)?,
+            Vec3::new(-0.5, 0.5, 0.0),
+            "a negative time wraps into the loop",
+        );
+        near(
+            corner(Some(ClipSelector::Name("Fade")), 2.5, false)?,
+            Vec3::new(-0.5, 0.5, 0.0),
+            "a clamped clip holds its last key",
+        );
+        near(corner(Some(ClipSelector::Name("Fade")), -0.5, false)?, Vec3::new(-0.5, 0.5, 0.0), "and its first");
+        assert!(error_of(asset.evaluate(Some(ClipSelector::Name("Fade")), f32::NAN, true)).contains("finite"));
+        Ok(())
+    }
+
+    #[test]
+    fn morph_targets_are_applied_before_skinning() -> Result<()> {
+        let asset = load_asset(&skinned_model(0.0, true, true))?;
+        let rest = asset.evaluate(None, 0.0, true)?;
+        for (posed, source) in rest[0].mesh.positions.iter().zip(STRIP_POSITIONS.as_chunks::<3>().0) {
+            near(
+                *posed,
+                Vec3::from_array(*source) + Vec3::X,
+                "the morph shifts every vertex and the bind pose keeps it",
+            );
+        }
+        let half = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.5, true)?;
+        let world = |vertex: usize| half[0].matrix.transform_point3(half[0].mesh.positions[vertex]);
+        near(world(2), Vec3::new(1.25, 0.0, 0.0), "a vertex on joint 0 alone moves by the morph only");
+        let (sin, cos) = (22.5f32.to_radians().sin(), 22.5f32.to_radians().cos());
+        let morphed_first = (Vec3::new(1.25, 1.0, 0.0) + Vec3::new(1.25 * cos, 1.0 + 1.25 * sin, 0.0)) * 0.5;
+        near(world(1), morphed_first, "the morphed vertex is skinned");
+        let skinned_first = (Vec3::new(0.25, 1.0, 0.0) + Vec3::new(0.25 * cos, 1.0 + 0.25 * sin, 0.0)) * 0.5 + Vec3::X;
+        assert!((world(1) - skinned_first).length() > 0.05, "skinning first would give {skinned_first}");
+        let (sin, cos) = (11.25f32.to_radians().sin(), 11.25f32.to_radians().cos());
+        near(half[0].mesh.normals[1], Vec3::new(cos, sin, 0.0), "the morph leaves the normals to the skin");
+        Ok(())
+    }
+
+    #[test]
+    fn a_flat_shaded_skinned_primitive_poses_instead_of_running_past_its_joint_sets() -> Result<()> {
+        let asset = load_asset(&skinned_model(0.0, false, false))?;
+        let bind = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.0, true)?;
+        assert_eq!(bind[0].mesh.positions.len(), 6, "flat shading splits the quad's corners");
+        assert_eq!(bind[0].mesh.normals, [Vec3::Z; 6], "a flat primitive carries face normals");
+        let half = asset.evaluate(Some(ClipSelector::Name("Swing")), 0.5, true)?;
+        assert_eq!(half[0].mesh.normals, [Vec3::Z; 6], "a turn about Z leaves them on Z");
+        let top = half[0].matrix.transform_point3(half[0].mesh.positions[2]);
+        assert!(top.y > 1.0 && top.x < 0.25, "a top corner is carried towards joint 1's turn: {top}");
+        let bottom = half[0].matrix.transform_point3(half[0].mesh.positions[1]);
+        assert_eq!(bottom, Vec3::new(0.25, 0.0, 0.0), "a bottom corner stays on joint 0");
+        Ok(())
+    }
+
+    #[test]
+    fn every_primitive_of_a_morphed_node_moves_and_primitives_without_targets_keep_their_mesh() -> Result<()> {
+        let model = |node_weights: &[f32]| {
+            let mut bin = Bin::new();
+            let morphed = morph_primitive(&mut bin);
+            let normals = bin.f32("VEC3", &QUAD_NORMALS);
+            let plain = quad_primitive(&mut bin, &QUAD_POSITIONS, &[("NORMAL", normals)]);
+            let clips = morph_clips(&mut bin);
+            glb_of(
+                bin,
+                json!([{"mesh": 0, "weights": node_weights}]),
+                json!({"primitives": [morphed, plain], "weights": [1.0, 0.0]}),
+                Some(json!(clips)),
+            )
+        };
+        let still = load(&model(&[0.0, 1.0]))?;
+        assert_eq!(still.len(), 2);
+        assert_eq!(
+            still[0].mesh.positions[0],
+            Vec3::new(-1.0, 0.5, 0.0),
+            "the morphed primitive follows the node weights"
+        );
+        assert_eq!(still[1].mesh.positions[0], Vec3::new(-0.5, 0.5, 0.0), "a primitive without targets is untouched");
+
+        let asset = load_asset(&model(&[0.0, 0.0]))?;
+        let rest = asset.evaluate(None, 0.0, true)?;
+        let posed = asset.evaluate(Some(ClipSelector::Name("Hold")), 1.0, false)?;
+        assert!(Arc::ptr_eq(&asset.parts[0].mesh, &rest[0].mesh), "zero weights reuse the parsed mesh");
+        assert!(Arc::ptr_eq(&asset.parts[1].mesh, &posed[1].mesh), "a primitive without targets always does");
+        assert_eq!(posed[0].mesh.positions[0], Vec3::new(-0.75, 1.0, 0.0), "the node's weights animate");
+        assert_eq!(posed[1].mesh.positions[0], Vec3::new(-0.5, 0.5, 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_primitive_without_normals_morphs_and_keeps_flat_face_normals() -> Result<()> {
+        let model = |weights: &[f32]| {
+            let mut bin = Bin::new();
+            let lift = bin.positions(&LIFT_POSITIONS);
+            let mut primitive = quad_primitive(&mut bin, &QUAD_POSITIONS, &[]);
+            primitive["targets"] = json!([{"POSITION": lift}]);
+            glb_of(bin, json!([{"mesh": 0, "weights": weights}]), json!({"primitives": [primitive]}), None)
+        };
+        let lifted = load(&model(&[1.0]))?;
+        let (top_left, top_right, bottom_right, bottom_left) = (
+            Vec3::new(-0.5, 0.5, 1.0),
+            Vec3::new(0.5, 0.5, 1.0),
+            Vec3::new(0.5, -0.5, 0.0),
+            Vec3::new(-0.5, -0.5, 0.0),
+        );
+        assert_eq!(
+            lifted[0].mesh.positions,
+            [top_left, bottom_right, top_right, top_left, bottom_left, bottom_right],
+            "every flat-shaded corner follows its vertex's displacement"
+        );
+        let face = (bottom_right - top_left).cross(top_right - top_left).normalize();
+        assert_eq!(lifted[0].mesh.normals, [face; 6], "the face normals follow the morphed triangles");
+        let plain = load(&model(&[0.0]))?;
+        assert_eq!(plain[0].mesh.normals, [Vec3::Z; 6], "zero weights keep the flat quad");
+        assert_eq!(
+            plain[0].mesh.positions,
+            [top_left, bottom_right, top_right, top_left, bottom_left, bottom_right]
+                .map(|position| Vec3::new(position.x, position.y, 0.0)),
+            "and its corners"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn broken_morph_targets_and_weights_are_errors_naming_the_issue() -> Result<()> {
+        let still = |glb: Vec<u8>| error_of(load(&glb));
+        let animated = |glb: Vec<u8>| error_of(load_asset(&glb));
+        assert!(
+            still(morph_quad(Some(json!([1.0])), None, None))
+                .contains("a model mesh has 1 weights, but its mesh has 2 morph targets")
+        );
+        assert!(
+            still(morph_quad(Some(json!([1.0])), Some(json!([1.0, 0.0, 0.0])), None))
+                .contains("a model node has 3 weights, but its mesh has 2 morph targets")
+        );
+        assert!(
+            still(morph_quad(Some(json!([1e39, 0.0])), None, None)).contains("a model mesh has a non-finite weight")
+        );
+        assert!(
+            still(morph_quad(None, Some(json!([0.0, -1e39])), None)).contains("a model node has a non-finite weight")
+        );
+
+        let mut bin = Bin::new();
+        let plain = quad_primitive(&mut bin, &QUAD_POSITIONS, &[]);
+        let no_targets = glb_of(bin, json!([{"mesh": 0, "weights": [0.0]}]), json!({"primitives": [plain]}), None);
+        assert!(still(no_targets).contains("a model node has 1 weights, but its mesh has no morph targets"));
+
+        let with_targets = |targets: &dyn Fn(&mut Bin) -> Value, weights: &[f32]| {
+            let mut bin = Bin::new();
+            let normals = bin.f32("VEC3", &QUAD_NORMALS);
+            let mut primitive = quad_primitive(&mut bin, &QUAD_POSITIONS, &[("NORMAL", normals)]);
+            primitive["targets"] = targets(&mut bin);
+            glb_of(bin, json!([{"mesh": 0, "weights": weights}]), json!({"primitives": [primitive]}), None)
+        };
+        let tall = |bin: &mut Bin| bin.positions(&TALL_POSITIONS);
+        let tall_normals = |bin: &mut Bin| bin.f32("VEC3", &TALL_NORMALS);
+        let wide = |bin: &mut Bin| bin.positions(&WIDE_POSITIONS);
+        let short = |bin: &mut Bin| bin.positions(&[0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0]);
+        let vec2 = |bin: &mut Bin| bin.f32("VEC2", &[0.0, 0.5, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0]);
+        let nan = |bin: &mut Bin| bin.f32("VEC3", &[0.0, 0.5, 0.0, 0.0, 0.5, f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let both = [1.0, 1.0];
+        let error = |targets: &dyn Fn(&mut Bin) -> Value| still(with_targets(targets, &both));
+        let message = error(&|bin| json!([{"POSITION": short(bin)}, {"POSITION": wide(bin)}]));
+        assert!(
+            message.contains("morph target 0 has 3 position deltas where the primitive has 4 vertices"),
+            "{message}"
+        );
+        assert!(
+            error(&|bin| json!([{"POSITION": nan(bin)}, {"POSITION": wide(bin)}]))
+                .contains("morph target 0 has a non-finite position delta")
+        );
+        assert!(
+            error(&|bin| json!([{"POSITION": tall(bin), "NORMAL": nan(bin)}, {"POSITION": wide(bin)}]))
+                .contains("morph target 0 has a non-finite normal delta")
+        );
+        assert!(
+            error(&|bin| json!([{"POSITION": vec2(bin)}, {"POSITION": wide(bin)}]))
+                .contains("morph target 0 has position deltas that are not VEC3 float")
+        );
+        assert!(
+            error(&|bin| json!([{"POSITION": tall(bin), "NORMAL": tall_normals(bin)}, {"NORMAL": tall_normals(bin)}]))
+                .contains("morph target 1 has no position deltas")
+        );
+        let message = still(with_targets(&|bin| json!(vec![json!({"POSITION": tall(bin)}); 65]), &vec![0.0; 65]));
+        assert!(message.contains("a model primitive has 65 morph targets, more than the 64 supported"), "{message}");
+
+        let mut bin = Bin::new();
+        let mut two = morph_primitive(&mut bin);
+        two["targets"] = json!(two["targets"].as_array().expect("targets")[..1]);
+        let three = morph_primitive(&mut bin);
+        let inconsistent = glb_of(bin, json!([{"mesh": 0}]), json!({"primitives": [two, three]}), None);
+        assert!(still(inconsistent).contains("a model mesh has primitives with 1 and 2 morph targets"));
+
+        let mut bin = Bin::new();
+        let vertices = 90_000;
+        let positions: Vec<f32> = (0..vertices).flat_map(|index| [index as f32 * 0.001, 0.0, 0.0]).collect();
+        let positions = bin.positions(&positions);
+        let normals = bin.f32("VEC3", &vec![0.0; 3 * vertices]);
+        let targets: Vec<Value> = vec![json!({"POSITION": positions}); 64];
+        let huge = glb_of(
+            bin,
+            json!([{"mesh": 0}]),
+            json!({"primitives": [{"attributes": {"POSITION": positions, "NORMAL": normals}, "mode": 4, "targets": targets}]}),
+            None,
+        );
+        assert!(
+            still(huge).contains(
+                "a model primitive's 64 morph targets over 90000 vertices take 66 MiB, over the 64 MiB limit"
+            )
+        );
+
+        let short_clip = |bin: &mut Bin| weights_clip(bin, "Blink", "LINEAR", vec![0.0, 0.0, 1.0]);
+        let short_spline = |bin: &mut Bin| weights_clip(bin, "Blink", "CUBICSPLINE", vec![0.0; 5]);
+        let nan_clip = |bin: &mut Bin| weights_clip(bin, "Blink", "LINEAR", vec![0.0, 0.0, f32::NAN, 0.0]);
+        assert!(
+            animated(morph_quad(None, None, Some(&short_clip)))
+                .contains("a model animation Blink has 3 weights where 4 are needed")
+        );
+        assert!(
+            animated(morph_quad(None, None, Some(&short_spline)))
+                .contains("a model animation Blink has 5 weights where 12 are needed")
+        );
+        assert!(
+            animated(morph_quad(None, None, Some(&nan_clip)))
+                .contains("a model animation Blink has a non-finite weight")
+        );
+        let mut bin = Bin::new();
+        let plain = quad_primitive(&mut bin, &QUAD_POSITIONS, &[]);
+        let clip = weights_clip(&mut bin, "Blink", "LINEAR", vec![0.0, 1.0]);
+        let no_targets = glb_of(bin, json!([{"mesh": 0}]), json!({"primitives": [plain]}), Some(json!([clip])));
+        assert!(
+            animated(no_targets)
+                .contains("a model animation Blink animates the weights of a mesh without morph targets")
+        );
+        Ok(())
+    }
+
     fn psnr(a: &[u8], b: &[u8]) -> f64 {
         let squared: f64 = a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum();
         let mse = squared / a.len() as f64;
@@ -1482,13 +2231,18 @@ mod tests {
 
     fn animated_scenes() -> Result<Vec<Scene>> {
         let rigid = load_asset(&bounce_model(0.0))?;
-        let skinned = load_asset(&skinned_model(0.0))?;
+        let skinned = load_asset(&skinned_model(0.0, false, true))?;
+        let morphed = load_asset(&morph_quad(None, None, None))?;
+        let morphed_skin = load_asset(&skinned_model(0.0, true, true))?;
         Ok([
             rigid.evaluate(Some(ClipSelector::Name("Bounce")), 0.0, true)?,
             rigid.evaluate(Some(ClipSelector::Name("Bounce")), 0.5, true)?,
             rigid.evaluate(Some(ClipSelector::Name("Bounce")), 1.0, true)?,
             skinned.evaluate(Some(ClipSelector::Index(0)), 0.0, true)?,
             skinned.evaluate(Some(ClipSelector::Index(0)), 0.5, true)?,
+            morphed.evaluate(Some(ClipSelector::Name("Fade")), 0.5, true)?,
+            morphed.evaluate(Some(ClipSelector::Name("Spline")), 0.5, true)?,
+            morphed_skin.evaluate(Some(ClipSelector::Name("Swing")), 0.5, true)?,
         ]
         .map(scene_of)
         .to_vec())
@@ -1508,6 +2262,8 @@ mod tests {
             .collect::<Result<_>>()?;
         assert_ne!(frames[0], frames[2], "the pose changes between frames");
         assert_ne!(frames[3], frames[4], "the skin deforms between frames");
+        assert_ne!(frames[5], frames[6], "the morph weights change between clips");
+        assert_ne!(frames[4], frames[7], "the morph moves the skinned strip");
         Ok(())
     }
 
@@ -1530,19 +2286,27 @@ mod tests {
             let image = renderer.encode_and_submit(scene, 96, 96).expect("encodes");
             blake3::hash(&image.read(&device, &queue).expect("a readback").rgba)
         };
-        let one = paint(&renderer, &scenes[4]);
-        let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..4)
-                .map(|index| {
-                    let (renderer, scene) = (renderer.clone(), &scenes[3 + index % 2]);
-                    let paint = &paint;
-                    scope.spawn(move || paint(&renderer, scene))
-                })
-                .collect();
-            handles.into_iter().map(|handle| handle.join().expect("a thread")).collect()
-        });
-        assert_eq!(hashes[1], one, "a skinned pose paints the same bytes from any thread");
-        assert_ne!(hashes[0], hashes[1], "the two poses differ");
+        let mut singles = Vec::new();
+        for scene in &scenes[3..] {
+            let one = paint(&renderer, scene);
+            let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..4)
+                    .map(|_| {
+                        let (renderer, paint) = (renderer.clone(), &paint);
+                        scope.spawn(move || paint(&renderer, scene))
+                    })
+                    .collect();
+                handles.into_iter().map(|handle| handle.join().expect("a thread")).collect()
+            });
+            assert!(
+                hashes.iter().all(|hash| *hash == one),
+                "a skinned or morphed pose paints the same bytes from any thread"
+            );
+            singles.push(one);
+        }
+        assert_ne!(singles[0], singles[1], "the two skin poses differ");
+        assert_ne!(singles[2], singles[3], "the two morph poses differ");
+        assert_ne!(singles[1], singles[4], "the morph moves the skinned strip");
         Ok(())
     }
 

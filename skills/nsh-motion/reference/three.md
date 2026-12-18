@@ -160,7 +160,7 @@ mount(() => <Composition id="studio" width={1920} height={1080} fps={30} duratio
 - Camera view parallel to `up` automatically falls back to `Z` (or `X`), so straight-down top views render cleanly.
 - Live preview draws an empty box for `<Scene3D>`; use `nsh-motion still` (or the legacy, deprecated `preview --exact`) to view 3D frames.
 - GPU vs CPU bloom matches to ~48 dB (float texture vs f32), not byte-for-byte; a scene lit by an environment map with a sky backdrop matched to 65-68 dB on the test maps. Errors fail the render naming the component (`Mesh: unknown geometry "blob"`).
-- glTF animation plays node TRS clips and skins; morph target `weights` channels are ignored, and a model without clips fails the render when `animationTime` is given.
+- glTF animation plays node TRS clips, morph target `weights` channels and skins; a model without clips fails the render when `animationTime` is given. A primitive takes at most 64 morph targets and 64 MiB of position and normal deltas; a `mesh.weights` or `node.weights` array whose length differs from the mesh's morph target count, and a `weights` channel whose output is not one weight per target per keyframe (three for `CUBICSPLINE`), fail the render naming the clip, node or mesh.
 
 ## 7. External Assets: Sculta CAD and Baku Blender
 
@@ -209,12 +209,13 @@ The rasterizers have no refraction, so `KHR_materials_transmission` maps to alph
 
 ## 8. glTF Animation Playback
 
-`<Mesh src="hero.glb" animation="Walk" animationTime={() => frame() / fps} />` plays a glTF 2.0 clip: node `translation`, `rotation` and `scale` keyframes (`LINEAR` with slerp, `STEP`, `CUBICSPLINE` with Hermite tangents) through the node hierarchy, and skinned meshes (`skins` with `JOINTS_0`, `WEIGHTS_0` and `inverseBindMatrices`) with linear-blend skinning of positions and normals. The model is parsed once per `src` and posed per frame on the host, before the scene reaches the CPU rasterizer or the GPU renderer, so the frames are byte-identical at any worker count and the GPU matches the CPU as for any 3D scene.
+`<Mesh src="hero.glb" animation="Walk" animationTime={() => frame() / fps} />` plays a glTF 2.0 clip: node `translation`, `rotation` and `scale` keyframes (`LINEAR` with slerp, `STEP`, `CUBICSPLINE` with Hermite tangents) through the node hierarchy, morph target `weights` keyframes (`LINEAR`, `STEP`, `CUBICSPLINE`), and skinned meshes (`skins` with `JOINTS_0`, `WEIGHTS_0` and `inverseBindMatrices`) with linear-blend skinning of positions and normals. The model is parsed once per `src` and posed per frame on the host, before the scene reaches the CPU rasterizer or the GPU renderer, so the frames are byte-identical at any worker count and the GPU matches the CPU as for any 3D scene.
 
 - `animation`: a clip name (`"Walk"`) or its index (`0`); without it the first clip plays. A name the file lacks fails the render listing its clips (`Mesh: a model has no animation named "Run"; its animations are Idle, Walk`); an index past the end names the count.
 - `animationTime`: seconds into the clip, read on every frame when it is a function, so `() => frame() / fps` plays the clip at the composition's frame rate and `() => interpolate(frame(), [30, 90], [0, 2], { extrapolate: "clamp" })` scrubs it. `animation` without `animationTime` fails the render.
 - `animationLoop` (default `true`): wraps the time into `[0, duration)`, so `t = duration` shows the first pose again; `false` holds the first and last keyframes outside the clip.
-- `position`, `rotation`, `scale` and `material` apply on top of the pose, and the material replaces every glTF material. Rigid node animation reuses the parsed mesh; only skinned meshes are deformed per frame.
+- `position`, `rotation`, `scale` and `material` apply on top of the pose, and the material replaces every glTF material. Rigid node animation reuses the parsed mesh; only skinned meshes and morphed meshes with a non-zero weight are deformed per frame.
+- Morph targets: a still `<Mesh src="face.glb" />` bakes the file's default weights (`node.weights` replaces `mesh.weights`; without either, every weight is 0), displacing positions and normals by `weight × delta` and renormalizing the normals. A `weights` channel drives the same weights per frame and replaces the static ones from its first key on. Displacements are applied before skinning, so a morphed skinned mesh is skinned in its morphed shape; a primitive without normals is flat-shaded, so its face normals follow the morphed triangles. `TANGENT` deltas are ignored. Primitives of one mesh must agree on their morph target count (primitives without targets are fine), and every primitive with targets follows the node's weights.
 - Blender's glTF exporter (*Animation* on) and Sketchfab downloads keep their clips inside the `.glb`; a file with several clips needs `animation` to pick one, otherwise the first plays. Convert an FBX with Blender first.
 
 ```tsx
