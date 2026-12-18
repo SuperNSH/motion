@@ -1184,15 +1184,18 @@ function filteredFindings() {
 
 function renderFindings() {
   const list = $("qa-findings");
+  const runNote = $("qa-run-note");
   const busy = checkBusy();
+  runNote.textContent = "";
+  runNote.hidden = !busy;
   list.textContent = "";
   if (busy) {
     const progress = element("div", "qa-progress");
     const bar = element("i");
     bar.style.width = "40%";
     progress.appendChild(bar);
-    list.appendChild(progress);
-    list.appendChild(element("p", "note", "Checking " + (check.composition || "") + "… " + (check.findings.length ? "Showing the previous result until the new one lands." : "")));
+    runNote.appendChild(progress);
+    runNote.appendChild(element("p", "note", "Checking " + (check.composition || "") + "… " + (check.findings.length ? "Showing the previous result until the new one lands." : "")));
   }
   if (check.state === "done" && !check.findings.length) {
     list.appendChild(element("p", "note", "No findings."));

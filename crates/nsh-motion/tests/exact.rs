@@ -406,6 +406,9 @@ fn the_studio_page_carries_the_round_13_fixes() {
         "if (!studio.doc.layers.some((other) => other.id === layer.id)) studio.doc.layers.splice(index, 0, layer);",
         "const posted = studio.doc.layers.filter((layer) => !isImagePlaceholder(layer));",
         "const layer = match ? posted[Number(match[1])] : null;",
+        "id=\"qa-run-note\"",
+        "runNote.appendChild(progress);",
+        ".qa-run-note:not([hidden]) { flex: none; display: grid; gap: 6px; }",
     ];
     let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
     assert!(missing.is_empty(), "the page needs {missing:?}");

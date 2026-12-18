@@ -322,6 +322,7 @@
 .finding-item > span:first-child { white-space: nowrap; flex: none; }
 .finding-item:hover { background: var(--raise); color: var(--text); }
 .finding-item-list { display: flex; flex-direction: column; gap: 2px; padding-left: 22px; }
+.qa-run-note:not([hidden]) { flex: none; display: grid; gap: 6px; }
 .qa-progress { flex: none; height: 4px; border-radius: 2px; background: var(--raise); overflow: hidden; }
 .qa-progress i { display: block; height: 100%; background: var(--accent); width: 0; }
 .kf-tooltip { position: fixed; z-index: 35; padding: 3px 8px; border-radius: 5px; background: var(--panel-2); border: 1px solid var(--line-2); color: var(--text); font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; pointer-events: none; white-space: nowrap; }
