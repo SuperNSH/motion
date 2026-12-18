@@ -82,6 +82,9 @@ export type ObjectDesc3D = ShadowFlags3D & {
   geometry?: Geometry;
   args?: number[];
   src?: string;
+  animation?: string | number;
+  animationTime?: number;
+  animationLoop?: boolean;
   points?: Vec2[] | Vec3[];
   path?: Vec3[];
   contours?: Vec2[][];
@@ -176,6 +179,9 @@ export type MeshProps = ShadowFlags3D & {
   geometry?: Geometry;
   args?: number[];
   src?: string;
+  animation?: string | number;
+  animationTime?: Value<number>;
+  animationLoop?: boolean;
   colors?: ColorInput3D[];
   instances?: Value<Instances3D>;
   position?: Vec3Input;
@@ -523,6 +529,33 @@ function colorListJson(component: string, prop: string, list: ColorInput3D[] | n
   return list.map((item) => colorInputJson(component, item));
 }
 
+function animationJson(
+  component: string,
+  animation: string | number | undefined,
+  time: number | undefined,
+  loop: boolean | undefined,
+): string {
+  if (time === undefined) {
+    if (animation !== undefined) throw new Error(`${component}: animation needs animationTime`);
+    return "";
+  }
+  let clip = "null";
+  if (typeof animation === "string") {
+    clip = JSON.stringify(animation);
+  } else if (typeof animation === "number") {
+    if (!Number.isInteger(animation) || animation < 0) {
+      throw new Error(`${component}: animation must be a clip name or index, got ${animation}`);
+    }
+    clip = String(animation);
+  } else if (animation !== undefined) {
+    throw new Error(`${component}: animation must be a clip name or index, got ${JSON.stringify(animation)}`);
+  }
+  if (loop !== undefined && typeof loop !== "boolean") {
+    throw new Error(`${component}: animationLoop must be true or false, got ${String(loop)}`);
+  }
+  return `,"animation":${clip},"animationTime":${finite(component, "animationTime", time)}${loop === undefined ? "" : `,"animationLoop":${loop}`}`;
+}
+
 function instancesJson(component: string, instances: Instances3D | null | undefined): Record<string, unknown> | null {
   if (instances === undefined || instances === null) return null;
   if (!Array.isArray(instances.matrices)) {
@@ -639,6 +672,9 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (obj.geometry !== undefined) out.geometry = obj.geometry;
     if (obj.args !== undefined) out.args = obj.args.map((v) => finite(label, "args", v));
     if (obj.src !== undefined) out.src = obj.src;
+    if (obj.animation !== undefined) out.animation = obj.animation;
+    if (obj.animationTime !== undefined) out.animationTime = finite(label, "animationTime", obj.animationTime);
+    if (obj.animationLoop !== undefined) out.animationLoop = Boolean(obj.animationLoop);
     if (obj.points !== undefined) {
       out.points =
         obj.kind === "line" && Array.isArray(obj.points) && Array.isArray(obj.points[0])
@@ -868,11 +904,13 @@ export function Mesh(props: MeshProps): null {
   const dynamicTransform = hasDynamicLocal(props);
   const dynamicMaterial = typeof props.material === "function";
   const dynamicInstances = typeof props.instances === "function";
+  const dynamicAnimation = typeof props.animationTime === "function";
   let initialized = false;
   let staticPrefix = "";
   let staticSuffix = "";
   let staticMaterialJson = "";
   let staticInstancesJson = "null";
+  let staticAnimationJson = "";
   let staticLocal: Matrix = IDENTITY;
   let cachedWorld: Matrix | null = null;
   let cachedJson = "";
@@ -894,12 +932,20 @@ export function Mesh(props: MeshProps): null {
       if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
       if (!dynamicInstances) staticInstancesJson = JSON.stringify(instancesJson(component, props.instances as Instances3D | undefined));
       if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      if (!dynamicAnimation) {
+        staticAnimationJson = animationJson(
+          component,
+          props.animation,
+          props.animationTime as number | undefined,
+          props.animationLoop,
+        );
+      }
       initialized = true;
     }
-    if (!dynamicTransform && !dynamicMaterial && !dynamicInstances) {
+    if (!dynamicTransform && !dynamicMaterial && !dynamicInstances && !dynamicAnimation) {
       if (world !== cachedWorld) {
         cachedWorld = world;
-        cachedJson = `${staticPrefix}${formatMatrix(multiply(world, staticLocal))},"instances":${staticInstancesJson},"material":${staticMaterialJson}${staticSuffix}`;
+        cachedJson = `${staticPrefix}${formatMatrix(multiply(world, staticLocal))},"instances":${staticInstancesJson},"material":${staticMaterialJson}${staticAnimationJson}${staticSuffix}`;
       }
       objects.push(cachedJson);
       return;
@@ -908,7 +954,10 @@ export function Mesh(props: MeshProps): null {
     const matrix = multiply(world, local);
     const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
     const instJson = dynamicInstances ? JSON.stringify(instancesJson(component, read(props.instances))) : staticInstancesJson;
-    objects.push(`${staticPrefix}${formatMatrix(matrix)},"instances":${instJson},"material":${matJson}${staticSuffix}`);
+    const animJson = dynamicAnimation
+      ? animationJson(component, props.animation, read(props.animationTime as () => number), props.animationLoop)
+      : staticAnimationJson;
+    objects.push(`${staticPrefix}${formatMatrix(matrix)},"instances":${instJson},"material":${matJson}${animJson}${staticSuffix}`);
   });
   cleanup(remove);
   return null;

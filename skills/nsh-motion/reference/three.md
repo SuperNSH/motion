@@ -59,7 +59,7 @@ Format callouts as crisp 2-line spec badges (`TITLE` uppercase mono + `MATERIAL 
 | Export | Signature | Purpose |
 |---|---|---|
 | `Scene3D` | `({ width, height, camera, background?, environment?, envIntensity?, envRotation?, shadows?, antialias?, toneMapping?, exposure?, fog?, bloom?, children })` | Renders its 3D children at `width x height` points (`antialias`: `1`, `2` preview, `4` final). `envIntensity` scales environment IBL (`0` disables it); reactive `envRotation` (radians around `+Y`) rotates studio reflections. Set `camera.orthoHeight` for orthographic/isometric projection. Omit `background` for transparency over 2D layers. |
-| `Mesh` | `({ geometry \| src, args?, colors?, instances?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Primitive geometry or glTF/GLB model from `src` (loads PBR `baseColor`, `metallicRoughness`, `normal`, `emissive`, `occlusion` textures plus `KHR_materials_transmission`, `clearcoat`, `emissive_strength`, `unlit`), with optional per-vertex `colors` and GPU-instanced `instances`. `rotation` in degrees. |
+| `Mesh` | `({ geometry \| src, args?, colors?, instances?, position?, rotation?, scale?, material?, animation?, animationTime?, animationLoop?, castShadow?, receiveShadow? })` | Primitive geometry or glTF/GLB model from `src` (loads PBR `baseColor`, `metallicRoughness`, `normal`, `emissive`, `occlusion` textures plus `KHR_materials_transmission`, `clearcoat`, `emissive_strength`, `unlit`), with optional per-vertex `colors` and GPU-instanced `instances`. `rotation` in degrees. `animationTime` plays a glTF animation clip (Section 8). |
 | `Lathe3D` | `({ points, segments?, phiStart?, phiLength?, colors?, instances?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Revolves a 2D `[radius, y]` profile around `+Y` with optional per-ring or per-vertex `colors`. |
 | `Ring3D` | `({ innerRadius?, outerRadius?, segments?, instances?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Annulus disc in the XY plane (`+Z` normal). |
 | `Polygon3D` | `({ points, instances?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Ear-clipped 2D polygon mesh in the XY plane. |
@@ -92,7 +92,7 @@ Types: `Vec2`, `Vec3`, `ColorInput3D`, `Blending3D`, `Camera3D` (`position`, `ta
 - **Shadow catcher & tuning:** `material={{ shadowCatcher: 0.4 }}` (`0..1` opacity) on a floor plane (`rotation={[-90, 0, 0]}`) draws only the shadow in black and stays transparent where lit. Tune the first directional light's shadow map with `shadowMapSize` (`64..4096`, default `2048`), `shadowSoftness` (default `1`), `shadowStrength` (`0..1`), and `shadowBounds` (world radius).
 - **Bloom:** `bloom={{ threshold: 1, intensity: 0.6, radius: 0.02 }}` extracts bright pixels above `threshold` (after exposure) with a hue-preserving soft knee and 33-tap Gaussian (`radius` as fraction of viewport height; keep `0.015–0.04`). Glow spills cleanly onto transparent pixels. Push emissive meshes past threshold with `emissiveIntensity`.
 - **Fog:** `{ type: "linear", near, far, color? }` or `{ type: "exp2", density, color? }` (white default), applied before exposure/tone mapping.
-- **glTF & textures:** `material.map` accepts PNG, JPEG, and WebP (asset/file paths or `data:` URIs). glTF/GLB models keep base-color textures (embedded bufferViews, `data:` URIs, external URIs), sampler wrap/filter modes, `alphaMode` (`Auto`/`Opaque`/`Mask`/`Blend`), metalness, roughness, emissive factors, node transforms and multi-primitive meshes. `KHR_materials_transmission` becomes opacity and `KHR_materials_clearcoat` becomes `clearcoat` (Section 7). Passing `material` on `<Mesh src={...} />` overrides all glTF materials.
+- **glTF & textures:** `material.map` accepts PNG, JPEG, and WebP (asset/file paths or `data:` URIs). glTF/GLB models keep base-color textures (embedded bufferViews, `data:` URIs, external URIs), sampler wrap/filter modes, `alphaMode` (`Auto`/`Opaque`/`Mask`/`Blend`), metalness, roughness, emissive factors, node transforms and multi-primitive meshes. `KHR_materials_transmission` becomes opacity and `KHR_materials_clearcoat` becomes `clearcoat` (Section 7). Passing `material` on `<Mesh src={...} />` overrides all glTF materials. `animation` and `animationTime` play the file's animation clips, skinned ones included (Section 8).
 
 ## 5. Complete Studio Example
 
@@ -149,6 +149,7 @@ mount(() => <Composition id="studio" width={1920} height={1080} fps={30} duratio
 - Camera view parallel to `up` automatically falls back to `Z` (or `X`), so straight-down top views render cleanly.
 - Live preview draws an empty box for `<Scene3D>`; use `nsh-motion still` or `preview --exact` to view 3D frames.
 - GPU vs CPU bloom matches to ~48 dB (float texture vs f32), not byte-for-byte. Errors fail the render naming the component (`Mesh: unknown geometry "blob"`).
+- glTF animation plays node TRS clips and skins; morph target `weights` channels are ignored, and a model without clips fails the render when `animationTime` is given.
 
 ## 7. External Assets: Sculta CAD and Baku Blender
 
@@ -194,3 +195,22 @@ ba --session knot session.shutdown
 
 ### glTF glass in `nsh-motion-3d`
 The rasterizers have no refraction, so `KHR_materials_transmission` maps to alpha blending: `opacity = 1 − transmissionFactor`, `alphaMode` is forced to `Blend`, and the diffuse albedo scales by `1 − transmissionFactor` (transmitted light is not diffusely re-emitted). `KHR_materials_clearcoat` maps to `clearcoat` and `clearcoatRoughness`; `KHR_materials_ior` and `KHR_materials_volume` are ignored. Clear glass (`transmissionFactor: 1`) is therefore invisible in `<Scene3D>`: export with Transmission Weight around `0.55` for a smoked-glass look, and use the Cycles RGBA pass when the shot needs real refraction.
+
+## 8. glTF Animation Playback
+
+`<Mesh src="hero.glb" animation="Walk" animationTime={() => frame() / fps} />` plays a glTF 2.0 clip: node `translation`, `rotation` and `scale` keyframes (`LINEAR` with slerp, `STEP`, `CUBICSPLINE` with Hermite tangents) through the node hierarchy, and skinned meshes (`skins` with `JOINTS_0`, `WEIGHTS_0` and `inverseBindMatrices`) with linear-blend skinning of positions and normals. The model is parsed once per `src` and posed per frame on the host, before the scene reaches the CPU rasterizer or the GPU renderer, so the frames are byte-identical at any worker count and the GPU matches the CPU as for any 3D scene.
+
+- `animation`: a clip name (`"Walk"`) or its index (`0`); without it the first clip plays. A name the file lacks fails the render listing its clips (`Mesh: a model has no animation named "Run"; its animations are Idle, Walk`); an index past the end names the count.
+- `animationTime`: seconds into the clip, read on every frame when it is a function, so `() => frame() / fps` plays the clip at the composition's frame rate and `() => interpolate(frame(), [30, 90], [0, 2], { extrapolate: "clamp" })` scrubs it. `animation` without `animationTime` fails the render.
+- `animationLoop` (default `true`): wraps the time into `[0, duration)`, so `t = duration` shows the first pose again; `false` holds the first and last keyframes outside the clip.
+- `position`, `rotation`, `scale` and `material` apply on top of the pose, and the material replaces every glTF material. Rigid node animation reuses the parsed mesh; only skinned meshes are deformed per frame.
+- Blender's glTF exporter (*Animation* on) and Sketchfab downloads keep their clips inside the `.glb`; a file with several clips needs `animation` to pick one, otherwise the first plays. Convert an FBX with Blender first.
+
+```tsx
+const frame = useCurrentFrame();
+const { fps } = useVideoConfig();
+<Scene3D width={1920} height={1080} camera={cam} environment="studio" shadows antialias={4}>
+  <Light type="directional" intensity={2.5} position={[4, 7, 4]} />
+  <Mesh src="assets/hero.glb" animation="Walk" animationTime={() => frame() / fps} />
+</Scene3D>
+```

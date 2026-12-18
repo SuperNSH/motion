@@ -1,21 +1,35 @@
 use std::path::PathBuf;
 
-use nsh_motion::{StillJob, render_still};
+use nsh_motion::{Renderer, StillJob, render_still};
 use serde_json::json;
 
-fn still_of(name: &str, props: Option<serde_json::Value>, frame: u32) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
+fn decode_still(path: &std::path::Path) -> (usize, Vec<u8>) {
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).expect("the still")));
+    let mut reader = decoder.read_info().expect("a PNG");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+    let info = reader.next_frame(&mut pixels).expect("pixels");
+    (info.width as usize, pixels)
+}
+
+fn still_in(
+    name: &str,
+    composition: Option<&str>,
+    props: Option<serde_json::Value>,
+    frame: u32,
+) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
     let dir = tempfile::tempdir().expect("a temp dir");
     let out = dir.path().join("three.png");
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(name);
     let mut job = StillJob::new(entry, &out);
+    job.composition = composition.map(str::to_owned);
     job.props = props;
     job.frame = frame;
     render_still(&job)?;
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(out).expect("the still")));
-    let mut reader = decoder.read_info().expect("a PNG");
-    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
-    let info = reader.next_frame(&mut pixels).expect("pixels");
-    Ok((info.width as usize, pixels))
+    Ok(decode_still(&out))
+}
+
+fn still_of(name: &str, props: Option<serde_json::Value>, frame: u32) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
+    still_in(name, None, props, frame)
 }
 
 fn still(props: Option<serde_json::Value>) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
@@ -227,18 +241,14 @@ fn a_scene_with_fog_bloom_and_a_shadow_catcher_renders_the_same_frames_at_any_wo
     assert_eq!(one, hashes(4));
 }
 
-fn still_with_renderer(name: &str, renderer: nsh_motion::Renderer) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
+fn still_with_renderer(name: &str, renderer: Renderer) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
     let dir = tempfile::tempdir().expect("a temp dir");
     let out = dir.path().join("three.png");
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(name);
     let mut job = StillJob::new(entry, &out);
     job.renderer = renderer;
     render_still(&job)?;
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(out).expect("the still")));
-    let mut reader = decoder.read_info().expect("a PNG");
-    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
-    let info = reader.next_frame(&mut pixels).expect("pixels");
-    Ok((info.width as usize, pixels))
+    Ok(decode_still(&out))
 }
 
 fn psnr(a: &[u8], b: &[u8]) -> f64 {
@@ -262,7 +272,7 @@ fn video_hashes(fixture: &str, composition: &str, workers: usize) -> String {
 
 #[test]
 fn nested_four_level_svg_and_sub_scene_matches_cpu_and_gpu_and_stays_deterministic() {
-    let (_w, cpu) = still_with_renderer("nested.tsx", nsh_motion::Renderer::Cpu).expect("CPU renders nested");
+    let (_w, cpu) = still_with_renderer("nested.tsx", Renderer::Cpu).expect("CPU renders nested");
     let amber_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 180 && p[1] > 100 && p[2] < 80).count();
     let green_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[1] > 160 && p[0] < 90 && p[2] < 120).count();
     let white_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200).count();
@@ -270,7 +280,7 @@ fn nested_four_level_svg_and_sub_scene_matches_cpu_and_gpu_and_stays_determinist
     assert!(green_hits > 30, "level-2 UI SVG badge rendered: {green_hits}");
     assert!(white_hits > 10, "level-2 UI SVG text rendered: {white_hits}");
 
-    if let Ok((_, gpu)) = still_with_renderer("nested.tsx", nsh_motion::Renderer::Gpu) {
+    if let Ok((_, gpu)) = still_with_renderer("nested.tsx", Renderer::Gpu) {
         let db = psnr(&cpu, &gpu);
         assert!(db >= 34.0, "4-level nested GPU matches CPU: {db:.2} dB");
     } else if cfg!(target_os = "macos") {
@@ -284,7 +294,7 @@ fn nested_four_level_svg_and_sub_scene_matches_cpu_and_gpu_and_stays_determinist
 
 #[test]
 fn cinema_3d_features_render_with_cpu_gpu_parity_and_determinism() {
-    let (width, cpu) = still_with_renderer("cinema.tsx", nsh_motion::Renderer::Cpu).expect("CPU renders cinema");
+    let (width, cpu) = still_with_renderer("cinema.tsx", Renderer::Cpu).expect("CPU renders cinema");
     let expected_px = (180.0 / (2.0 * (4.8_f64.hypot(1.4)) * (22.5_f64.to_radians()).tan())).round() as usize;
     let marker_rows = (4..180)
         .filter(|&y| {
@@ -297,7 +307,7 @@ fn cinema_3d_features_render_with_cpu_gpu_parity_and_determinism() {
         "pixelSize marker height {marker_rows} matches analytical {expected_px}"
     );
 
-    if let Ok((_, gpu)) = still_with_renderer("cinema.tsx", nsh_motion::Renderer::Gpu) {
+    if let Ok((_, gpu)) = still_with_renderer("cinema.tsx", Renderer::Gpu) {
         let db = psnr(&cpu, &gpu);
         assert!(db >= 34.0, "cinema 3D GPU matches CPU: {db:.2} dB");
     } else if cfg!(target_os = "macos") {
@@ -307,4 +317,109 @@ fn cinema_3d_features_render_with_cpu_gpu_parity_and_determinism() {
     let one = video_hashes("cinema.tsx", "cinema-spin", 1);
     assert_eq!(one.lines().count(), 4);
     assert_eq!(one, video_hashes("cinema.tsx", "cinema-spin", 4), "cinema 1T == 4T");
+}
+
+/// `animated.tsx` and its `slider.gltf`, copied side by side so the fixture's relative `src` resolves inside the
+/// temporary app; the render resolves asset paths from the nearest `nsh.json` directory, the repository here.
+fn animated_fixture() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for name in ["animated.tsx", "slider.gltf"] {
+        let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(name);
+        std::fs::copy(from, dir.path().join(name)).expect("the fixture");
+    }
+    let entry = dir.path().join("animated.tsx");
+    (dir, entry)
+}
+
+fn animated_still(
+    composition: &str,
+    props: Option<serde_json::Value>,
+    frame: u32,
+    renderer: Renderer,
+) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
+    let (dir, entry) = animated_fixture();
+    let out = dir.path().join("three.png");
+    let mut job = StillJob::new(entry, &out);
+    job.composition = Some(composition.to_owned());
+    job.props = props;
+    job.frame = frame;
+    job.renderer = renderer;
+    render_still(&job)?;
+    Ok(decode_still(&out))
+}
+
+#[test]
+fn an_animated_gltf_plays_its_clip_frame_by_frame() {
+    let still_at =
+        |composition: &str, frame: u32| animated_still(composition, None, frame, Renderer::Cpu).expect("renders");
+    let (width, start) = still_at("slider", 0);
+    let (_, middle) = still_at("slider", 1);
+    let (_, looped) = still_at("slider", 2);
+    let (_, again) = still_at("slider", 3);
+    assert!(
+        pixel_at(width, &start, 40, 120)[0] > 150 && pixel_at(width, &start, 160, 120)[0] < 20,
+        "t=0: the slider is on the left"
+    );
+    assert!(
+        pixel_at(width, &middle, 160, 120)[0] > 150 && pixel_at(width, &middle, 40, 120)[0] < 20,
+        "t=0.5: it is centred"
+    );
+    assert_eq!(looped, start, "t=1: a looping clip is back at its first frame");
+    assert_eq!(again, middle, "t=1.5: and at t=0.5 again");
+    for frame in 0..4 {
+        assert_eq!(
+            still_at("slider-index", frame).1,
+            still_at("slider", frame).1,
+            "frame {frame}: clip 0 is the clip named Slide"
+        );
+    }
+    let (_, held) = still_at("slider-hold", 2);
+    assert!(
+        pixel_at(width, &held, 280, 120)[0] > 150 && pixel_at(width, &held, 160, 120)[0] < 20,
+        "t=1 of a clamped clip: on the right"
+    );
+    assert_eq!(still_at("slider-hold", 3).1, held, "t=1.5 of a clamped clip holds t=1");
+}
+
+#[test]
+fn an_animated_gltf_names_its_animation_errors() {
+    let error = |composition: &str, props: Option<serde_json::Value>| {
+        animated_still(composition, props, 0, Renderer::Cpu).expect_err("an error").to_string()
+    };
+    let message = error("slider", Some(json!({ "animation": "Nope" })));
+    assert!(message.contains("Mesh: ") && message.contains("\"Nope\"") && message.contains("Slide, Spin"), "{message}");
+    let message = error("slider", Some(json!({ "time": "nan" })));
+    assert!(
+        message.contains("Mesh: ") && message.contains("animationTime must be a finite number, got NaN"),
+        "{message}"
+    );
+    let message = error("slider-untimed", None);
+    assert!(message.contains("Mesh: ") && message.contains("animation needs animationTime"), "{message}");
+}
+
+#[test]
+fn an_animated_gltf_renders_with_cpu_gpu_parity_and_determinism() {
+    let (_, cpu) = animated_still("slider", None, 0, Renderer::Cpu).expect("CPU renders the slider");
+    match animated_still("slider", None, 0, Renderer::Gpu) {
+        Ok((_, gpu)) => {
+            let db = psnr(&cpu, &gpu);
+            assert!(db >= 35.0, "the animated GPU still matches the CPU one: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    }
+    let hashes = |workers: usize| {
+        let (dir, entry) = animated_fixture();
+        let hashes = dir.path().join("hashes.txt");
+        let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+        job.composition = Some("slider".to_owned());
+        job.concurrency = Some(workers);
+        job.frame_hashes = Some(hashes.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        nsh_motion::render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(&hashes).expect("the hash file")
+    };
+    let one = hashes(1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, hashes(4), "the animated clip is 1T == 4T");
 }

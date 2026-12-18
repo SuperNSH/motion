@@ -20,7 +20,7 @@ bytemuck = { workspace = true, optional = true }
 blake3 = { workspace = true }
 rustc-hash = { workspace = true }
 glam = "0.30"
-gltf = { version = "1", default-features = false, features = ["utils", "import", "extensions"] }
+gltf = { version = "1", default-features = false, features = ["utils", "import", "extensions", "names"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 image-webp = "0.2"
 serde_json = { workspace = true }

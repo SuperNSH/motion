@@ -9,13 +9,14 @@ use crate::cache::MeshKey;
 use crate::error::{Error, Result};
 use crate::extrude;
 use crate::geometry;
-use crate::gltf_model;
+use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
     Blending, Bloom, Camera, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, Scene, Texture,
     ToneMapping, check_transform, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
+#[derive(Clone)]
 pub struct ModelPart {
     pub mesh: Arc<Mesh>,
     pub material: Material,
@@ -30,6 +31,15 @@ pub enum SvgEmbed {
 
 pub trait Assets {
     fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>>;
+    fn animated_model(
+        &mut self,
+        src: &str,
+        _clip: Option<ClipSelector<'_>>,
+        _time: f32,
+        _looping: bool,
+    ) -> Result<Vec<ModelPart>> {
+        Ok((*self.model(src)?).clone())
+    }
     fn texture(&mut self, src: &str) -> Result<Arc<Texture>>;
     fn font(&mut self, src: &str) -> Result<Vec<u8>> {
         std::fs::read(src).map_err(|error| Error::new(format!("reading font {src}: {error}")))
@@ -298,18 +308,48 @@ fn shapes(
         }
         "model" => {
             let src = text(fields.get("src"), "model src").map_err(fail)?;
-            let parts = assets.model(src).map_err(fail)?;
+            let animation = match fields.get("animation").filter(|v| !v.is_null()) {
+                None => None,
+                Some(Value::String(name)) => Some(ClipSelector::Name(name)),
+                Some(value) => match value.as_u64().and_then(|index| usize::try_from(index).ok()) {
+                    Some(index) => Some(ClipSelector::Index(index)),
+                    None => {
+                        return Err(fail(Error::new(format!(
+                            "model animation must be a clip name or index, not {value}"
+                        ))));
+                    }
+                },
+            };
+            let animated = match fields.get("animationTime").filter(|v| !v.is_null()) {
+                None => {
+                    if animation.is_some() {
+                        return Err(fail(Error::new("model animation needs animationTime")));
+                    }
+                    None
+                }
+                Some(value) => {
+                    let time = number(Some(value), "model animationTime").map_err(fail)?;
+                    let looping = flag(fields.get("animationLoop"), "model animationLoop", true).map_err(fail)?;
+                    Some(assets.animated_model(src, animation, time, looping).map_err(fail)?)
+                }
+            };
             let override_material = match fields.get("material") {
                 None | Some(Value::Null) => None,
                 Some(_) => Some(material(fields.get("material"), assets).map_err(fail)?),
             };
-            out.reserve(parts.len());
-            for part in parts.iter() {
-                out.push(Object::Mesh {
-                    mesh: part.mesh.clone(),
-                    matrix: matrix * part.matrix,
-                    material: override_material.clone().unwrap_or_else(|| part.material.clone()),
-                });
+            let mut add = |parts: &[ModelPart]| {
+                out.reserve(parts.len());
+                for part in parts {
+                    out.push(Object::Mesh {
+                        mesh: part.mesh.clone(),
+                        matrix: matrix * part.matrix,
+                        material: override_material.clone().unwrap_or_else(|| part.material.clone()),
+                    });
+                }
+            };
+            match &animated {
+                Some(parts) => add(parts),
+                None => add(&assets.model(src).map_err(fail)?),
             }
             Ok(())
         }
@@ -1293,5 +1333,113 @@ mod tests {
         assert!(proj.is_finite());
         assert!((proj.w_axis.w - 1.0).abs() < 1e-6, "orthographic projection has w=1");
         Ok(())
+    }
+
+    #[derive(Default)]
+    struct PosedAssets {
+        calls: Vec<(Option<String>, f32, bool)>,
+        static_models: usize,
+    }
+
+    impl Assets for PosedAssets {
+        fn model(&mut self, _src: &str) -> Result<Arc<Vec<ModelPart>>> {
+            self.static_models += 1;
+            Ok(Arc::new(vec![ModelPart {
+                mesh: Arc::new(Mesh::default()),
+                material: Material::default(),
+                matrix: Mat4::IDENTITY,
+            }]))
+        }
+
+        fn animated_model(
+            &mut self,
+            _src: &str,
+            clip: Option<ClipSelector<'_>>,
+            time: f32,
+            looping: bool,
+        ) -> Result<Vec<ModelPart>> {
+            let clip = match clip {
+                Some(ClipSelector::Name(name)) => Some(name.to_owned()),
+                Some(ClipSelector::Index(index)) => Some(index.to_string()),
+                None => None,
+            };
+            self.calls.push((clip, time, looping));
+            Ok(vec![ModelPart {
+                mesh: Arc::new(Mesh::default()),
+                material: Material::default(),
+                matrix: Mat4::from_translation(Vec3::new(time, 0.0, 0.0)),
+            }])
+        }
+
+        fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+            Err(Error::new(format!("no texture {src}")))
+        }
+    }
+
+    fn model_object(matrix: &str, fields: &str, assets: &mut PosedAssets) -> Result<Scene> {
+        let fields = if fields.is_empty() { String::new() } else { format!(",{fields}") };
+        let json = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"model","component":"Mesh","src":"clip.glb","matrix":{matrix}{fields}}}]}}"#
+        );
+        parse_scene(&json, assets)
+    }
+
+    #[test]
+    fn a_model_with_animation_time_is_posed_through_animated_model() -> Result<()> {
+        let mut assets = PosedAssets::default();
+        let scene = model_object(IDENTITY_M, r#""animation":"Slide","animationTime":0.5"#, &mut assets)?;
+        assert_eq!(assets.calls, [(Some("Slide".to_owned()), 0.5, true)], "named clip, looping by default");
+        assert_eq!(assets.static_models, 0, "the still model is not loaded for an animated one");
+        let Object::Mesh { matrix, .. } = &scene.objects[0] else {
+            panic!("a mesh");
+        };
+        assert_eq!(*matrix, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)), "the posed part replaces the still one");
+
+        let mut assets = PosedAssets::default();
+        model_object(IDENTITY_M, r#""animation":1,"animationTime":2,"animationLoop":false"#, &mut assets)?;
+        assert_eq!(assets.calls, [(Some("1".to_owned()), 2.0, false)], "index clip, clamped on request");
+
+        let mut assets = PosedAssets::default();
+        model_object(IDENTITY_M, r#""animationTime":0.25"#, &mut assets)?;
+        assert_eq!(assets.calls, [(None, 0.25, true)], "no clip named is the loader's default clip");
+
+        let mut assets = PosedAssets::default();
+        let moved = "[1,0,0,0,0,1,0,0,0,0,1,0,1,0,0,1]";
+        let scene = model_object(moved, r#""animationTime":0.5"#, &mut assets)?;
+        let Object::Mesh { matrix, .. } = &scene.objects[0] else {
+            panic!("a mesh");
+        };
+        assert_eq!(
+            *matrix,
+            Mat4::from_translation(Vec3::new(1.5, 0.0, 0.0)),
+            "the Mesh's own transform applies to the pose"
+        );
+
+        let mut assets = PosedAssets::default();
+        let scene = model_object(IDENTITY_M, "", &mut assets)?;
+        assert!(assets.calls.is_empty() && assets.static_models == 1, "a still model never goes through the pose path");
+        assert_eq!(scene.objects.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_animation_needs_a_time_and_a_name_or_index() {
+        let error = |fields: &str| {
+            let message = model_object(IDENTITY_M, fields, &mut PosedAssets::default())
+                .expect_err("an error")
+                .message()
+                .to_owned();
+            assert!(message.contains("Mesh: "), "{message}");
+            message
+        };
+        assert!(error(r#""animation":"Slide""#).contains("model animation needs animationTime"));
+        assert!(
+            error(r#""animation":1.5,"animationTime":0"#)
+                .contains("model animation must be a clip name or index, not 1.5")
+        );
+        assert!(error(r#""animationTime":"soon""#).contains("model animationTime must be a finite number"));
+        assert!(
+            error(r#""animationTime":0,"animationLoop":"yes""#).contains("model animationLoop must be true or false")
+        );
     }
 }
