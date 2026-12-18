@@ -92,6 +92,95 @@ fn exponential_fog_thickens_with_distance() -> Result<()> {
     Ok(())
 }
 
+fn height_fog_wall_scene(fog: Option<Fog>, eye_y: f32, wall_y: f32) -> Result<Scene> {
+    let mut scene = dark_scene(vec![glowing(
+        "box",
+        &[2.2, 9.0, 0.5],
+        Mat4::from_translation(Vec3::new(0.0, wall_y, 0.0)),
+        Vec3::new(0.0, 0.0, 1.0),
+    )?]);
+    scene.camera.position = Vec3::new(0.0, eye_y, 10.0);
+    scene.camera.target = Vec3::new(0.0, eye_y, 0.0);
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.fog = fog;
+    Ok(scene)
+}
+
+#[test]
+fn height_fog_fogs_bottom_of_tall_wall_and_spares_top() -> Result<()> {
+    let fog = Fog::Height { density: 1.2, base_y: 0.0, falloff: 1.5, color: srgb_color(1.0, 0.0, 0.0) };
+    let scene = height_fog_wall_scene(Some(fog), 2.2, 3.5)?;
+    let image = render(&scene, 96, 96, 1)?;
+    let bottom = pixel(&image, 48, 76);
+    let top = pixel(&image, 48, 12);
+    assert!(bottom[0] > 220 && bottom[2] < 80, "bottom near baseY=0 is strongly fogged: {bottom:?}");
+    assert!(top[2] > 210 && top[0] < 90, "top high above baseY=0 stays clear: {top:?}");
+    assert!(
+        bottom[0] > top[0] + 120 && top[2] > bottom[2] + 120,
+        "strong vertical fog gradient: {bottom:?} vs {top:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn height_fog_spares_high_camera_and_surface_and_zero_density_is_bit_identical() -> Result<()> {
+    let fog = Fog::Height { density: 0.8, base_y: 0.0, falloff: 1.2, color: srgb_color(1.0, 0.0, 0.0) };
+    let high_scene = height_fog_wall_scene(Some(fog), 20.0, 20.0)?;
+    let high_image = render(&high_scene, 96, 96, 1)?;
+    let center = pixel(&high_image, 48, 48);
+    assert!(center[2] == 255 && center[0] == 0, "camera and surface far above baseY stay clear: {center:?}");
+
+    let baseline = height_fog_wall_scene(None, 3.0, 3.5)?;
+    let zero_fog = Fog::Height { density: 0.0, base_y: 0.0, falloff: 1.2, color: srgb_color(1.0, 0.0, 0.0) };
+    let zero_scene = height_fog_wall_scene(Some(zero_fog), 3.0, 3.5)?;
+    assert_eq!(render(&zero_scene, 96, 96, 1)?.rgba, render(&baseline, 96, 96, 1)?.rgba);
+    Ok(())
+}
+
+#[test]
+fn height_fog_matches_analytic_exponential_on_horizontal_ray_at_base_y() -> Result<()> {
+    let density = 0.25f32;
+    let d = 5.0f32;
+    let fog = Fog::Height { density, base_y: 0.0, falloff: 1.5, color: srgb_color(1.0, 0.0, 0.0) };
+    let expected = 1.0 - (-density * d).exp();
+    let got = fog.amount_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO);
+    assert!((got - expected).abs() < 1e-6, "got {got}, expected {expected}");
+
+    let mut scene = dark_scene(vec![glowing("plane", &[4.0, 4.0], Mat4::IDENTITY, Vec3::ZERO)?]);
+    scene.camera.position = Vec3::new(0.0, 0.0, d);
+    scene.camera.target = Vec3::ZERO;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.fog = Some(fog);
+    let image = render(&scene, 64, 64, 1)?;
+    let p = pixel(&image, 32, 32);
+    let expected_u8 = (expected.powf(1.0 / 2.2) * 255.0).round() as i32;
+    let actual_r = i32::from(p[0]);
+    assert!((actual_r - expected_u8).abs() <= 4, "horizontal pixel red {actual_r} vs expected {expected_u8}: {p:?}");
+
+    let clamped = fog.amount_at(Vec3::new(0.0, -500.0, 10.0), Vec3::new(0.0, -500.0, 0.0));
+    assert!(clamped.is_finite() && (0.0..=1.0).contains(&clamped));
+    let high_clamped = fog.amount_at(Vec3::new(0.0, 500.0, 10.0), Vec3::new(0.0, 500.0, 0.0));
+    assert!(high_clamped.is_finite() && high_clamped < 1e-10);
+    Ok(())
+}
+
+#[test]
+fn height_fog_rejects_invalid_parameters() -> Result<()> {
+    for fog in [
+        Fog::Height { density: -0.1, base_y: 0.0, falloff: 1.0, color: Vec3::ONE },
+        Fog::Height { density: 0.2, base_y: 0.0, falloff: 0.0, color: Vec3::ONE },
+        Fog::Height { density: 0.2, base_y: 0.0, falloff: -1.0, color: Vec3::ONE },
+        Fog::Height { density: f32::NAN, base_y: 0.0, falloff: 1.0, color: Vec3::ONE },
+        Fog::Height { density: 0.2, base_y: f32::INFINITY, falloff: 1.0, color: Vec3::ONE },
+        Fog::Height { density: 0.2, base_y: 0.0, falloff: f32::NAN, color: Vec3::ONE },
+    ] {
+        let scene = height_fog_wall_scene(Some(fog), 3.0, 3.5)?;
+        let err = render(&scene, 16, 16, 1).expect_err("invalid height fog must fail");
+        assert!(err.message().contains("Scene3D") && err.message().contains("fog"), "{}", err.message());
+    }
+    Ok(())
+}
+
 #[test]
 fn a_shadow_catcher_is_dark_in_shadow_and_clear_where_lit() -> Result<()> {
     let mut scene = catcher_scene(0.8)?;

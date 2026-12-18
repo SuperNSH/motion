@@ -217,6 +217,35 @@ fn a_zero_field_of_view_fails_naming_scene3d() {
 }
 
 #[test]
+fn height_fog_json_parses_defaults_and_rejects_invalid_parameters_naming_fog() -> Result<()> {
+    let defaults_json =
+        format!(r#"{{{CAMERA},"environment":"none","fog":{{"type":"height","density":0.3}},"objects":[]}}"#);
+    let parsed = parse_scene(&defaults_json, &mut NoTextures)?;
+    assert_eq!(
+        parsed.fog,
+        Some(nsh_motion_3d::Fog::Height { density: 0.3, base_y: 0.0, falloff: 1.0, color: Vec3::ONE })
+    );
+
+    for (fog, expected_field) in [
+        (r#"{"type":"height","density":-0.1}"#, "density"),
+        (r#"{"type":"height","density":0.5,"falloff":0}"#, "falloff"),
+        (r#"{"type":"height","density":0.5,"falloff":-1}"#, "falloff"),
+        (r#"{"type":"height","density":0.5,"baseY":"bad"}"#, "baseY"),
+        (r#"{"type":"height","density":"bad"}"#, "density"),
+        (r#"{"type":"height","density":0.5,"falloff":"bad"}"#, "falloff"),
+    ] {
+        let json = format!(r#"{{{CAMERA},"environment":"none","fog":{fog},"objects":[]}}"#);
+        let message =
+            parse_scene(&json, &mut NoTextures).err().map(|error| error.message().to_owned()).unwrap_or_default();
+        assert!(
+            message.contains("Scene3D:") && message.contains("fog") && message.contains(expected_field),
+            "invalid height fog {fog} should fail naming Scene3D, fog and {expected_field}: {message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_textured_sphere_shows_its_texture_rows_top_to_bottom() -> Result<()> {
     let texture = Texture::from_srgb_rgba8(1, 2, &[255, 0, 0, 255, 0, 0, 255, 255])?;
     let mut material = Material::default();

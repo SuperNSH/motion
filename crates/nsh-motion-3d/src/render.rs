@@ -10,8 +10,8 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Light, LightKind, Material, Object, Scene, Ssao, Texture, ToneMapping,
-    check_clip_plane, check_lights, check_points, check_transform, linear_to_srgb,
+    AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, LightKind, Material, Object, Scene, Ssao, Texture,
+    ToneMapping, check_clip_plane, check_lights, check_points, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{DEFAULT_SIZE as DEFAULT_SHADOW_SIZE, ShadowMap};
@@ -59,6 +59,9 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     if let Some(dof) = scene.dof {
         dof.check()?;
     }
+    if let Some(fog) = scene.fog {
+        fog.check()?;
+    }
     let active_ssao = scene.ssao.filter(|ssao| ssao.intensity > 0.0);
     let active_dof = scene.dof.filter(Dof::is_active);
     check_lights(&scene.lights)?;
@@ -90,7 +93,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         lighting: &lighting,
         eye: camera.position,
         samples: scene.antialias,
-        fog: scene.fog,
+        fog: scene.fog.filter(Fog::is_active),
     };
     let capture_depth = active_ssao.is_some() || active_dof.is_some();
     let (tiles, depth_tiles) = paint(&drawing, &bins, (width, height), tiles_x, threads, capture_depth);
@@ -972,7 +975,6 @@ fn apply_ssao(
         }
     });
 }
-
 
 fn aces(color: Vec3) -> Vec3 {
     let input = Mat3::from_cols(

@@ -834,12 +834,29 @@ fn rotate_env(d: vec3f) -> vec3f {
     return vec3f(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
 }
 
-fn fog_amount(distance: f32) -> f32 {
+fn fog_amount(world: vec3f) -> f32 {
+    let d = distance(world, frame.eye.xyz);
     if frame.fog.w == 1.0 {
-        return clamp((distance - frame.fog_params.x) / max(frame.fog_params.y - frame.fog_params.x, 1e-6), 0.0, 1.0);
+        return clamp((d - frame.fog_params.x) / max(frame.fog_params.y - frame.fog_params.x, 1e-6), 0.0, 1.0);
     }
-    let depth = frame.fog_params.z * distance;
-    return 1.0 - exp(-depth * depth);
+    if frame.fog.w == 2.0 {
+        let depth = frame.fog_params.z * d;
+        return 1.0 - exp(-depth * depth);
+    }
+    let density = frame.fog_params.x;
+    if density <= 0.0 || d <= 0.0 {
+        return 0.0;
+    }
+    let base_y = frame.fog_params.y;
+    let falloff = frame.fog_params.z;
+    let min_h = clamp(falloff * (min(frame.eye.y, world.y) - base_y), -60.0, 60.0);
+    let abs_k = falloff * abs(world.y - frame.eye.y);
+    var factor = 1.0 - 0.5 * abs_k;
+    if abs_k >= 1e-4 {
+        factor = (1.0 - exp(-min(abs_k, 60.0))) / abs_k;
+    }
+    let optical = max(density * d * exp(-min_h) * factor, 0.0);
+    return clamp(1.0 - exp(-optical), 0.0, 1.0);
 }
 
 fn edge_distance(weight: f32) -> f32 {
@@ -880,7 +897,7 @@ fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
         receive,
     );
     if frame.fog.w > 0.0 {
-        shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(input.world, frame.eye.xyz)));
+        shaded = mix(shaded, frame.fog.xyz, fog_amount(input.world));
     }
     return vec4f(shaded, 1.0);
 }
@@ -1005,7 +1022,7 @@ fn shade_plain_no_coat(world: vec3f, normal: vec3f) -> vec4f {
         receive,
     );
     if frame.fog.w > 0.0 {
-        shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(world, frame.eye.xyz)));
+        shaded = mix(shaded, frame.fog.xyz, fog_amount(world));
     }
     return vec4f(shaded, 1.0);
 }
@@ -1047,7 +1064,7 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
         receive,
     );
     if frame.fog.w > 0.0 {
-        shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(world, frame.eye.xyz)));
+        shaded = mix(shaded, frame.fog.xyz, fog_amount(world));
     }
     return vec4f(shaded, 1.0);
 }
@@ -1123,7 +1140,7 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
         receive,
     );
     if frame.fog.w > 0.0 {
-        shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(input.world, frame.eye.xyz)));
+        shaded = mix(shaded, frame.fog.xyz, fog_amount(input.world));
     }
     return vec4f(shaded * alpha, alpha);
 }
@@ -1296,7 +1313,7 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
         );
     }
     if frame.fog.w > 0.0 {
-        shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(input.world, frame.eye.xyz)));
+        shaded = mix(shaded, frame.fog.xyz, fog_amount(input.world));
     }
     return vec4f(shaded * alpha, alpha);
 }

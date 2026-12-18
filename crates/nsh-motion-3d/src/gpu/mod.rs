@@ -477,7 +477,8 @@ impl GpuRenderer {
             })
         };
         let dof_single_layout = dof_layout_with(3, false);
-        let dof_msaa_layout = dof_layout_with(4, true);        let glow_format = if device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+        let dof_msaa_layout = dof_layout_with(4, true);
+        let glow_format = if device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
             wgpu::TextureFormat::Rg11b10Ufloat
         } else {
             GLOW
@@ -500,7 +501,8 @@ impl GpuRenderer {
         });
         let dof_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nsh-motion-3d dof"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("dof.wgsl"))),        });
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("dof.wgsl"))),
+        });
         let layout = |groups: &[&wgpu::BindGroupLayout]| {
             let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().copied().map(Some).collect();
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -517,7 +519,8 @@ impl GpuRenderer {
         let ssao_occ_pipeline_layout = layout(&[&ssao_occ_layout]);
         let ssao_blur_pipeline_layout = layout(&[&ssao_blur_layout]);
         let dof_single_pipeline_layout = layout(&[&dof_single_layout]);
-        let dof_msaa_pipeline_layout = layout(&[&dof_msaa_layout]);        let down_bright = (device.limits().max_storage_textures_per_shader_stage >= 2).then(|| {
+        let dof_msaa_pipeline_layout = layout(&[&dof_msaa_layout]);
+        let down_bright = (device.limits().max_storage_textures_per_shader_stage >= 2).then(|| {
             let compute = wgpu::ShaderStages::COMPUTE;
             let storage_rgba16 = wgpu::BindingType::StorageTexture {
                 access: wgpu::StorageTextureAccess::WriteOnly,
@@ -694,7 +697,8 @@ impl GpuRenderer {
             })
         };
         let dof_single_pipeline = dof_pipeline(&dof_single_pipeline_layout, "fs_single");
-        let dof_msaa_pipeline = dof_pipeline(&dof_msaa_pipeline_layout, "fs_msaa");        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let dof_msaa_pipeline = dof_pipeline(&dof_msaa_pipeline_layout, "fs_msaa");
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("nsh-motion-3d shadow"),
             layout: Some(&shadow_layout),
             vertex: wgpu::VertexState {
@@ -897,7 +901,8 @@ impl GpuRenderer {
             ssao_occ_layout,
             ssao_blur_layout,
             dof_single_layout,
-            dof_msaa_layout,            down_bright,
+            dof_msaa_layout,
+            down_bright,
             glow_format,
             bright_pipeline,
             blur_pipeline,
@@ -905,7 +910,8 @@ impl GpuRenderer {
             ssao_occ_pipeline,
             ssao_blur_pipeline,
             dof_single_pipeline,
-            dof_msaa_pipeline,            shadow_pipeline,
+            dof_msaa_pipeline,
+            shadow_pipeline,
             shadow_instanced_pipeline,
             shadow_clip_pipeline,
             shadow_clip_instanced_pipeline,
@@ -1017,7 +1023,11 @@ impl GpuRenderer {
             ssao.check()?;
         }
         if let Some(dof) = scene.dof {
-            dof.check()?;        }
+            dof.check()?;
+        }
+        if let Some(fog) = scene.fog {
+            fog.check()?;
+        }
         let alignment =
             DRAW_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
         let mut opaque_world: Vec<WorldTriangle> = Vec::new();
@@ -1530,7 +1540,8 @@ impl GpuRenderer {
             shadow_size,
             env,
             ssao_bytes,
-            dof,            bloom,
+            dof,
+            bloom,
             tone_bytes,
             pipelines,
         })
@@ -1640,7 +1651,7 @@ impl GpuRenderer {
                 Some(view) => (view, Some(&radiance_view), wgpu::StoreOp::Discard),
                 None => (&radiance_view, None, wgpu::StoreOp::Store),
             };
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nsh-motion-3d scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -3899,10 +3910,11 @@ fn frame_uniform(
     };
     frame.f32s(&[texel, shadow_size, 1.0 / shadow_size, shadow_softness]);
     frame.f32s(&shadow_bounds);
-    let (fog_color, mode, params) = match scene.fog {
+    let (fog_color, mode, params) = match scene.fog.filter(Fog::is_active) {
         None => (Vec3::ZERO, 0.0, [0.0; 4]),
         Some(Fog::Linear { near, far, color }) => (color, 1.0, [near, far, 0.0, 0.0]),
         Some(Fog::Exp2 { density, color }) => (color, 2.0, [0.0, 0.0, density, 0.0]),
+        Some(Fog::Height { density, base_y, falloff, color }) => (color, 3.0, [density, base_y, falloff, 0.0]),
     };
     frame.vec4(fog_color.extend(mode));
     frame.f32s(&params);

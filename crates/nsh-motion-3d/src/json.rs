@@ -1080,7 +1080,19 @@ fn fog(value: Option<&Value>) -> Result<Option<Fog>> {
             Ok(Some(Fog::Linear { near, far, color }))
         }
         "exp2" => Ok(Some(Fog::Exp2 { density: positive(fields.get("density"), "fog density")?, color })),
-        other => Err(Error::new(format!("fog type must be linear or exp2, not \"{other}\""))),
+        "height" => {
+            let density = positive_or_zero(fields.get("density"), "fog density")?;
+            let base_y = match fields.get("baseY") {
+                None | Some(Value::Null) => 0.0,
+                value => number(value, "fog baseY")?,
+            };
+            let falloff = match fields.get("falloff") {
+                None | Some(Value::Null) => 1.0,
+                value => positive(value, "fog falloff")?,
+            };
+            Ok(Some(Fog::Height { density, base_y, falloff, color }))
+        }
+        other => Err(Error::new(format!("fog type must be linear, exp2 or height, not \"{other}\""))),
     }
 }
 
