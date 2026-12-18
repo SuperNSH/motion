@@ -66,6 +66,10 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
             None | Some(Value::Null) => 1.0,
             value => positive_or_zero(value, "envIntensity").map_err(scene_error)?,
         },
+        env_rotation: match root.get("envRotation") {
+            None | Some(Value::Null) => 0.0,
+            value => number(value, "envRotation").map_err(scene_error)?,
+        },
         shadows: flag(root.get("shadows"), "shadows", false).map_err(scene_error)?,
         antialias: antialias(root.get("antialias")).map_err(scene_error)?,
         tone_mapping: tone_mapping(root.get("toneMapping")).map_err(scene_error)?,
@@ -420,15 +424,25 @@ fn height_colors(points: &[Vec3]) -> Vec<Vec4> {
 
 fn camera(value: &Value) -> Result<Camera> {
     let fields = object(value, "camera")?;
+    let ortho_height = match fields.get("orthoHeight").filter(|v| !v.is_null()) {
+        Some(v) => Some(positive(Some(v), "camera orthoHeight")?),
+        None => None,
+    };
+    let fov_y_degrees = match fields.get("fov").filter(|v| !v.is_null()) {
+        Some(v) => number(Some(v), "camera fov")?,
+        None if ortho_height.is_some() => 45.0,
+        None => return Err(Error::new("camera fov is required")),
+    };
     let camera = Camera {
         position: vec3(fields.get("position"), "camera position")?,
         target: vec3(fields.get("target"), "camera target")?,
         up: vec3(fields.get("up"), "camera up")?,
-        fov_y_degrees: number(fields.get("fov"), "camera fov")?,
+        fov_y_degrees,
+        ortho_height,
         near: positive(fields.get("near"), "camera near")?,
         far: positive(fields.get("far"), "camera far")?,
     };
-    if !(camera.fov_y_degrees > 0.0 && camera.fov_y_degrees < 180.0) {
+    if ortho_height.is_none() && !(camera.fov_y_degrees > 0.0 && camera.fov_y_degrees < 180.0) {
         return Err(Error::new(format!("camera fov must be between 0 and 180 degrees, not {}", camera.fov_y_degrees)));
     }
     if camera.far <= camera.near {
@@ -1260,6 +1274,24 @@ mod tests {
         assert!(material.metalness_from_roughness);
         assert!(material.ao_map.as_ref().unwrap().linear);
         assert_eq!(scene.objects.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_orthographic_camera_and_env_rotation() -> Result<()> {
+        let json = r#"{
+            "camera":{"position":[4,4,4],"target":[0,0,0],"up":[0,1,0],"orthoHeight":6.5,"near":0.1,"far":50},
+            "environment":"studio",
+            "envRotation":1.25,
+            "objects":[]
+        }"#;
+        let mut assets = StubAssets;
+        let scene = parse_scene(json, &mut assets)?;
+        assert_eq!(scene.camera.ortho_height, Some(6.5));
+        assert!((scene.env_rotation - 1.25).abs() < 1e-6);
+        let proj = scene.camera.projection(16.0 / 9.0);
+        assert!(proj.is_finite());
+        assert!((proj.w_axis.w - 1.0).abs() < 1e-6, "orthographic projection has w=1");
         Ok(())
     }
 }

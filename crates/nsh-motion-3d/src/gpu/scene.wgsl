@@ -564,21 +564,23 @@ fn shade(
     var ibl = diffuse_albedo * indirect_diffuse;
     let env_scale = frame.ambient.w;
     if frame.info.y != 3u && env_scale > 0.0 {
-        let diffuse_light = max(irradiance_div_pi(normal), vec3f(0.0)) * env_scale;
+        let env_normal = rotate_env(normal);
+        let diffuse_light = max(irradiance_div_pi(env_normal), vec3f(0.0)) * env_scale;
         let fss_ess = f0 * brdf.x + vec3f(brdf.y);
         let ems = 1.0 - ess;
         let favg = f0 + (vec3f(1.0) - f0) / 21.0;
         let fms = fss_ess * favg / max(vec3f(1.0) - ems * favg, vec3f(1e-4));
         let reflected = normalize_or(2.0 * nv * normal - view, normal);
-        let env_blur = max(irradiance_div_pi(reflected), vec3f(0.0)) * env_scale;
+        let env_reflected = rotate_env(reflected);
+        let env_blur = max(irradiance_div_pi(env_reflected), vec3f(0.0)) * env_scale;
         var env_spec = vec3f(0.0);
         var coat_env = vec3f(0.0);
         if coat > 0.0 {
-            let pair = sky_pair(reflected, roughness, coat_roughness);
+            let pair = sky_pair(env_reflected, roughness, coat_roughness);
             env_spec = pair.base * env_scale;
             coat_env = pair.coat * env_scale;
         } else {
-            env_spec = sky(reflected, roughness) * env_scale;
+            env_spec = sky(env_reflected, roughness) * env_scale;
         }
         let prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
         let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
@@ -592,6 +594,12 @@ fn shade(
         }
     }
     return color + ibl * ao + emissive;
+}
+
+fn rotate_env(d: vec3f) -> vec3f {
+    let c = frame.sh[0].w;
+    let s = frame.sh[1].w;
+    return vec3f(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
 }
 
 fn fog_amount(distance: f32) -> f32 {
@@ -701,14 +709,16 @@ fn shade_no_coat(
     var ibl = diffuse_albedo * indirect_diffuse;
     let env_scale = frame.ambient.w;
     if frame.info.y != 3u && env_scale > 0.0 {
-        let diffuse_light = max(irradiance_div_pi(normal), vec3f(0.0)) * env_scale;
+        let env_normal = rotate_env(normal);
+        let diffuse_light = max(irradiance_div_pi(env_normal), vec3f(0.0)) * env_scale;
         let fss_ess = f0 * brdf.x + vec3f(brdf.y);
         let ems = 1.0 - ess;
         let favg = f0 + (vec3f(1.0) - f0) / 21.0;
         let fms = fss_ess * favg / max(vec3f(1.0) - ems * favg, vec3f(1e-4));
         let reflected = normalize_or(2.0 * nv * normal - view, normal);
-        let env_blur = max(irradiance_div_pi(reflected), vec3f(0.0)) * env_scale;
-        let env_spec = sky(reflected, roughness) * env_scale;
+        let env_reflected = rotate_env(reflected);
+        let env_blur = max(irradiance_div_pi(env_reflected), vec3f(0.0)) * env_scale;
+        let env_spec = sky(env_reflected, roughness) * env_scale;
         let prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
         let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
         let diffuse_ibl = max(vec3f(1.0) - fss_ess - fms * ems, vec3f(0.0)) * diffuse_albedo * diffuse_light;

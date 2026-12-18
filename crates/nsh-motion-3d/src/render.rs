@@ -37,7 +37,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     let camera = scene.camera;
     let view = Mat4::look_at_rh(camera.position, camera.target, camera_up(&camera));
     let aspect = width as f32 / height as f32;
-    let projection = Mat4::perspective_rh(camera.fov_y_degrees.to_radians(), aspect, camera.near, camera.far);
+    let projection = camera.projection(aspect);
     let view_projection = projection * view;
     if !view_projection.is_finite() {
         return Err(Error::new("Scene3D: the camera has a non-finite projection"));
@@ -51,7 +51,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
     }
     let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
-    let lighting = Lighting::new(&scene.lights, scene.environment, scene.env_intensity, shadow);
+    let lighting = Lighting::new(&scene.lights, scene.environment, scene.env_intensity, scene.env_rotation, shadow);
     let mut screen = raster::project(&triangles, &materials, view_projection, camera.position, (width, height));
     raster::order(&mut screen);
     let tiles_x = width.div_ceil(TILE);

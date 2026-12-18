@@ -12,6 +12,7 @@ pub struct Camera {
     pub target: Vec3,
     pub up: Vec3,
     pub fov_y_degrees: f32,
+    pub ortho_height: Option<f32>,
     pub near: f32,
     pub far: f32,
 }
@@ -23,8 +24,21 @@ impl Default for Camera {
             target: Vec3::ZERO,
             up: Vec3::Y,
             fov_y_degrees: 45.0,
+            ortho_height: None,
             near: 0.1,
             far: 100.0,
+        }
+    }
+}
+
+impl Camera {
+    pub fn projection(&self, aspect: f32) -> Mat4 {
+        if let Some(height) = self.ortho_height {
+            let half_h = height * 0.5;
+            let half_w = half_h * aspect;
+            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, self.near, self.far)
+        } else {
+            Mat4::perspective_rh(self.fov_y_degrees.to_radians(), aspect, self.near, self.far)
         }
     }
 }
@@ -495,6 +509,7 @@ pub struct Scene {
     pub background: Option<Vec4>,
     pub environment: Environment,
     pub env_intensity: f32,
+    pub env_rotation: f32,
     pub lights: Vec<Light>,
     pub shadows: bool,
     pub antialias: u32,
@@ -512,6 +527,7 @@ impl Default for Scene {
             background: None,
             environment: Environment::Studio,
             env_intensity: 1.0,
+            env_rotation: 0.0,
             lights: Vec::new(),
             shadows: false,
             antialias: 2,
