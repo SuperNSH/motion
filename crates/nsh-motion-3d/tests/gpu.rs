@@ -2624,3 +2624,120 @@ fn reflector_matches_cpu_orientation_clip_roughness_fresnel_and_determinism() ->
     assert!(hashes.iter().all(|h| *h == expected), "GPU reflector 1T == 4T deterministic");
     Ok(())
 }
+
+#[test]
+fn motion_blur_matches_cpu_with_bloom_ssao_dof_post_sky_and_is_deterministic() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let size = (160u32, 120u32);
+    assert!(
+        renderer
+            .encode_and_submit_scenes(&[], size.0, size.1)
+            .err()
+            .is_some_and(|e| e.message().contains("Scene3D"))
+    );
+
+    let box_mesh = Arc::new(primitive("box", &[0.55, 0.55, 0.55])?);
+    let floor_mesh = Arc::new(primitive("plane", &[12.0, 12.0])?);
+    let env_map = Arc::new(nsh_motion_3d::EnvMap::from_radiance(include_bytes!(
+        "../../nsh-motion/tests/fixtures/three/studio.hdr"
+    ))?);
+
+    let make_scene = |t: f32, antialias: u32, with_sky: bool, with_fx: bool| {
+        let mut mat = Material::default();
+        mat.color = Vec4::new(0.2, 0.3, 0.5, 1.0);
+        mat.emissive = Vec3::new(3.0, 1.2, 0.3);
+        let mut floor_mat = Material::default();
+        floor_mat.color = Vec4::new(0.08, 0.1, 0.14, 1.0);
+        floor_mat.roughness = 0.7;
+        let angle = t * 0.5;
+        let mut scene = Scene::default();
+        scene.antialias = antialias;
+        scene.camera.position = Vec3::new(angle.sin() * 4.5, 1.0, angle.cos() * 4.5);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.fov_y_degrees = 42.0;
+        if with_sky {
+            scene.env_map = Some(env_map.clone());
+            scene.background_environment = true;
+            scene.background = None;
+        } else {
+            scene.environment = Environment::Studio;
+            scene.background = Some(Vec4::new(0.02, 0.03, 0.05, 1.0));
+        }
+        if with_fx {
+            scene.bloom = Some(Bloom::default());
+            scene.ssao = Some(Ssao::default());
+            scene.dof = Some(Dof::default());
+            let mut post = PostFx::default();
+            post.vignette = 0.25;
+            post.contrast = 1.1;
+            scene.post = Some(post);
+        }
+        scene.lights = vec![light(LightKind::Directional, Vec3::new(3.0, 5.0, 4.0), 2.2, Vec3::ONE)];
+        scene.objects = vec![
+            Object::Mesh {
+                mesh: floor_mesh.clone(),
+                matrix: Mat4::from_translation(Vec3::new(0.0, -0.6, 0.0))
+                    * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                material: floor_mat,
+            },
+            Object::Mesh {
+                mesh: box_mesh.clone(),
+                matrix: Mat4::from_translation(Vec3::new(t * 1.6, 0.0, 0.0)) * Mat4::from_rotation_y(t * 0.9),
+                material: mat,
+            },
+        ];
+        scene
+    };
+
+    let single = make_scene(0.0, 2, false, false);
+    let gpu_direct = renderer.encode_and_submit(&single, size.0, size.1)?.read(&device, &queue)?;
+    let gpu_one = renderer.encode_and_submit_scenes(&[&single], size.0, size.1)?.read(&device, &queue)?;
+    assert_eq!(gpu_direct.rgba, gpu_one.rgba, "single-scene encode_and_submit_scenes is bit-identical");
+
+    for (label, antialias, with_sky, with_fx) in
+        [("plain-aa2", 2, false, false), ("sky-aa1", 1, true, false), ("fullfx-aa4", 4, false, true)]
+    {
+        let scenes: Vec<Scene> = (0..4)
+            .map(|i| {
+                let offset = ((i as f32 + 0.5) / 4.0 - 0.5) * 0.75;
+                make_scene(offset, antialias, with_sky, with_fx)
+            })
+            .collect();
+        let refs: Vec<&Scene> = scenes.iter().collect();
+        let cpu = nsh_motion_3d::render_scenes(&refs, size.0, size.1, 4)?;
+        let gpu = renderer.encode_and_submit_scenes(&refs, size.0, size.1)?.read(&device, &queue)?;
+        let db = psnr(&cpu.rgba, &gpu.rgba);
+        eprintln!("motionBlur {label}: {db:.2} dB");
+        assert!(db >= 40.0, "motionBlur {label} GPU vs CPU: {db:.2} dB");
+    }
+
+    let s: Vec<Scene> = (0..4).map(|i| make_scene(((i as f32 + 0.5) / 4.0 - 0.5) * 0.5, 2, false, true)).collect();
+    let refs: Vec<&Scene> = s.iter().collect();
+    let expected = blake3::hash(&renderer.encode_and_submit_scenes(&refs, size.0, size.1)?.read(&device, &queue)?.rgba);
+    let renderer = Arc::new(renderer);
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let (renderer, refs, device, queue) = (renderer.clone(), &refs, &device, &queue);
+                scope.spawn(move || {
+                    blake3::hash(
+                        &renderer
+                            .encode_and_submit_scenes(refs, size.0, size.1)
+                            .expect("encodes")
+                            .read(device, queue)
+                            .expect("read")
+                            .rgba,
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect()
+    });
+    assert!(hashes.iter().all(|h| *h == expected), "GPU motionBlur 1T == 4T deterministic");
+    Ok(())
+}

@@ -1859,3 +1859,106 @@ fn reactive_reflector_renders_with_cpu_gpu_parity_and_determinism() {
         assert!(err.to_string().contains("Reflector3D"), "error names Reflector3D for {mode}: {err}");
     }
 }
+
+#[test]
+fn scene3d_motion_blur_preserves_hdr_and_matches_cpu_gpu_deterministically() {
+    let fixture = || {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        for name in ["motion_blur.tsx", "studio.hdr", "slider.gltf"] {
+            let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(name);
+            std::fs::copy(from, dir.path().join(name)).expect("the fixture");
+        }
+        let entry = dir.path().join("motion_blur.tsx");
+        (dir, entry)
+    };
+    let still_mb = |mode: &str, frame: u32, renderer: Renderer| {
+        let (dir, entry) = fixture();
+        let out = dir.path().join("blur.png");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some("blur".to_owned());
+        job.props = Some(json!({ "mode": mode }));
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (w, none) = still_mb("none", 1, Renderer::Cpu).expect("CPU baseline");
+    let (_, s1) = still_mb("samples1", 1, Renderer::Cpu).expect("CPU samples=1");
+    let (_, sh0) = still_mb("shutter0", 1, Renderer::Cpu).expect("CPU shutterAngle=0");
+    assert_eq!(s1, none, "samples=1 matches omitted motionBlur bit-identically");
+    assert_eq!(sh0, none, "shutterAngle=0 matches omitted motionBlur bit-identically");
+
+    let (_, narrow) = still_mb("narrow", 1, Renderer::Cpu).expect("CPU narrow blur");
+    let (_, wide) = still_mb("wide", 1, Renderer::Cpu).expect("CPU wide blur");
+    assert_ne!(narrow, none, "motion blur smears moving cube");
+    let red_count = |pixels: &[u8]| pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 15).count();
+    let count_none = red_count(&none);
+    let count_narrow = red_count(&narrow);
+    let count_wide = red_count(&wide);
+    assert!(
+        count_wide > count_narrow && count_narrow > count_none,
+        "wider shutter yields wider trail: none={count_none} narrow={count_narrow} wide={count_wide}"
+    );
+
+    let (_, hdr_blur) = still_mb("hdr", 1, Renderer::Cpu).expect("CPU HDR blur");
+    let mut max_trail = 0u8;
+    for x in 0..w {
+        let p = pixel_at(w, &hdr_blur, x, 60);
+        if p[0] > max_trail {
+            max_trail = p[0];
+        }
+    }
+    let off_center_max = (0..w)
+        .filter(|&x| (x as isize - (w / 2) as isize).abs() > 14)
+        .map(|x| pixel_at(w, &hdr_blur, x, 60)[0])
+        .max()
+        .unwrap_or(0);
+    assert!(off_center_max > 180, "linear HDR keeps moving highlight luminous instead of gray: {off_center_max}");
+    assert!(max_trail > 220, "peak highlight stays bright: {max_trail}");
+
+    let (_, cpu_bloom) = still_mb("bloom", 1, Renderer::Cpu).expect("CPU bloom+AA4 blur");
+    let (_, cpu_sky) = still_mb("sky", 1, Renderer::Cpu).expect("CPU sky blur");
+    let (_, cpu_gltf) = still_mb("gltf", 1, Renderer::Cpu).expect("CPU glTF blur");
+
+    if cfg!(target_os = "macos") {
+        let (_, gpu_none) = still_mb("none", 1, Renderer::Gpu).expect("GPU baseline");
+        let (_, gpu_s1) = still_mb("samples1", 1, Renderer::Gpu).expect("GPU samples=1");
+        let (_, gpu_sh0) = still_mb("shutter0", 1, Renderer::Gpu).expect("GPU shutterAngle=0");
+        assert_eq!(gpu_s1, gpu_none, "GPU samples=1 matches omitted motionBlur bit-identically");
+        assert_eq!(gpu_sh0, gpu_none, "GPU shutterAngle=0 matches omitted motionBlur bit-identically");
+
+        for (mode, cpu) in [("wide", &wide), ("hdr", &hdr_blur), ("bloom", &cpu_bloom), ("sky", &cpu_sky), ("gltf", &cpu_gltf)] {
+            let (_, gpu) = still_mb(mode, 1, Renderer::Gpu).expect("GPU blur");
+            let db = psnr(cpu, &gpu);
+            assert!(db >= 40.0, "Scene3D motionBlur mode={mode} GPU matches CPU: {db:.2} dB");
+        }
+    }
+
+    let hashes = |workers: usize, renderer: Renderer| {
+        let (dir, entry) = fixture();
+        let hash_file = dir.path().join("hashes.txt");
+        let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+        job.composition = Some("blur".to_owned());
+        job.props = Some(json!({ "mode": "anim" }));
+        job.concurrency = Some(workers);
+        job.renderer = renderer;
+        job.frame_hashes = Some(hash_file.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        nsh_motion::render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(&hash_file).expect("the hash file")
+    };
+
+    let one = hashes(1, Renderer::Cpu);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, hashes(4, Renderer::Cpu), "motionBlur CPU 1T == 4T");
+    if cfg!(target_os = "macos") {
+        let gpu_one = hashes(1, Renderer::Gpu);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(gpu_one, hashes(4, Renderer::Gpu), "motionBlur GPU 1T == 4T");
+    }
+
+    for mode in ["bad-samples", "bad-samples-high", "bad-samples-float", "bad-shutter", "bad-shutter-neg"] {
+        let err = still_mb(mode, 1, Renderer::Cpu).expect_err("invalid motionBlur should fail");
+        assert!(err.to_string().contains("Scene3D"), "error names Scene3D for {mode}: {err}");
+    }
+}

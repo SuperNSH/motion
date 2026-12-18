@@ -27,12 +27,70 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
-pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<Image> {
+fn check_image_size(width: u32, height: u32) -> Result<()> {
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
         return Err(Error::new(format!(
             "Scene3D: the image is {width}x{height}: each side must be from 1 to {MAX_SIDE}"
         )));
     }
+    Ok(())
+}
+
+pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<Image> {
+    let (radiance, look, active_post) = render_radiance(scene, width, height, threads)?;
+    let image = finish(&radiance, (width, height), look, scene.bloom, threads);
+    Ok(match active_post {
+        Some(post) => apply_post(&image, post, threads),
+        None => image,
+    })
+}
+
+pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize) -> Result<Image> {
+    let Some((&first, rest)) = scenes.split_first() else {
+        return Err(Error::new("Scene3D: motionBlur needs at least 1 scene"));
+    };
+    if rest.is_empty() {
+        return render(first, width, height, threads);
+    }
+    check_image_size(width, height)?;
+    let weight = 1.0 / scenes.len() as f32;
+    let mut accum = vec![[0.0f32; 4]; width as usize * height as usize];
+    for &scene in scenes {
+        let (radiance, look, _) = render_radiance(scene, width, height, threads)?;
+        if look.sky.is_some() {
+            let folded = snapshot(&radiance, &look, (width, height));
+            for (dst, src) in accum.iter_mut().zip(&folded) {
+                dst[0] += src.x * weight;
+                dst[1] += src.y * weight;
+                dst[2] += src.z * weight;
+                dst[3] += src.w * weight;
+            }
+        } else {
+            for (dst, src) in accum.iter_mut().zip(&radiance) {
+                dst[0] += src[0] * weight;
+                dst[1] += src[1] * weight;
+                dst[2] += src[2] * weight;
+                dst[3] += src[3] * weight;
+            }
+        }
+    }
+    let center = scenes[scenes.len() / 2];
+    let final_look = Look {
+        tone: center.tone_mapping,
+        exposure: center.exposure,
+        background: center.background,
+        sky: None,
+    };
+    let active_post = center.post.filter(PostFx::is_active);
+    let image = finish(&accum, (width, height), final_look, center.bloom, threads);
+    Ok(match active_post {
+        Some(post) => apply_post(&image, post, threads),
+        None => image,
+    })
+}
+
+fn render_radiance(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<(Vec<[f32; 4]>, Look, Option<PostFx>)> {
+    check_image_size(width, height)?;
     if !matches!(scene.antialias, 1 | 2 | 4) {
         return Err(Error::new(format!("Scene3D: antialias must be 1, 2 or 4, not {}", scene.antialias)));
     }
@@ -73,6 +131,9 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     }
     if let Some(fog) = scene.fog {
         fog.check()?;
+    }
+    if let Some(blur) = scene.motion_blur {
+        blur.check()?;
     }
     let active_ssao = scene.ssao.filter(|ssao| ssao.intensity > 0.0);
     let active_dof = scene.dof.filter(Dof::is_active);
@@ -244,11 +305,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     if let (Some(dof), Some(depth)) = (active_dof, depth.as_deref()) {
         radiance = apply_dof(&radiance, depth, (width, height), &camera, dof, threads);
     }
-    let image = finish(&radiance, (width, height), look, scene.bloom, threads);
-    Ok(match active_post {
-        Some(post) => apply_post(&image, post, threads),
-        None => image,
-    })
+    Ok((radiance, look, active_post))
 }
 
 fn bins(triangles: &[raster::ScreenTri], tiles_x: u32, tiles_y: u32) -> Vec<Vec<u32>> {
