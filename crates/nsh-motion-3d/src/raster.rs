@@ -224,7 +224,7 @@ pub(crate) fn draw_tile(drawing: &Drawing, tile: Tile, bin: &[u32], depth: &mut 
                         }
                         let slot = (uy - first_y) as usize * stride + (ux - first_x) as usize;
                         let z = weights.iter().zip(tri.depth).map(|(w, d)| w * d).sum::<f32>();
-                        if z >= depth[slot] {
+                        if material.depth_test && z >= depth[slot] {
                             continue;
                         }
                         hits[hit_count] = Hit { slot, depth: z };

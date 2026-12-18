@@ -446,6 +446,7 @@ pub struct Material {
     pub receive_shadow: bool,
     pub clip_plane: Option<Vec4>,
     pub(crate) point_disc: bool,
+    pub(crate) depth_test: bool,
 }
 
 impl Default for Material {
@@ -474,6 +475,7 @@ impl Default for Material {
             receive_shadow: true,
             clip_plane: None,
             point_disc: false,
+            depth_test: true,
         }
     }
 }
@@ -568,6 +570,38 @@ pub(crate) fn check_points(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_sprite(
+    position: Vec3,
+    size: Vec2,
+    center: Vec2,
+    rotation: f32,
+    color: Vec4,
+    texture: Option<&Texture>,
+    matrix: &Mat4,
+) -> Result<()> {
+    check_transform(matrix).map_err(|error| Error::new(format!("Sprite3D: {}", error.message())))?;
+    if !position.is_finite() {
+        return Err(Error::new("Sprite3D: position must be finite numbers"));
+    }
+    if !(size.is_finite() && size.x > 0.0 && size.y > 0.0) {
+        return Err(Error::new(format!("Sprite3D: size must be finite numbers above 0, not ({}, {})", size.x, size.y)));
+    }
+    if !center.is_finite() {
+        return Err(Error::new("Sprite3D: center must be finite numbers"));
+    }
+    if !rotation.is_finite() {
+        return Err(Error::new(format!("Sprite3D: rotation must be a finite number, not {rotation}")));
+    }
+    if !color.is_finite() {
+        return Err(Error::new("Sprite3D: color must be finite numbers"));
+    }
+    if let Some(tex) = texture {
+        tex.check("Sprite3D map")?;
+    }
+    Ok(())
+}
+
 pub fn check_clip_plane(plane: Vec4) -> Result<Vec4> {
     if !plane.is_finite() {
         return Err(Error::new("material clipPlane must be finite numbers"));
@@ -630,6 +664,18 @@ pub enum Object {
         color: Vec4,
         size_attenuation: bool,
         blending: Blending,
+        texture: Option<Arc<Texture>>,
+        matrix: Mat4,
+    },
+    Sprite {
+        position: Vec3,
+        size: Vec2,
+        center: Vec2,
+        rotation: f32,
+        color: Vec4,
+        size_attenuation: bool,
+        blending: Blending,
+        depth_test: bool,
         texture: Option<Arc<Texture>>,
         matrix: Mat4,
     },

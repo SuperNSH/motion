@@ -83,7 +83,7 @@ export type LightDesc3D = {
 };
 
 export type ObjectDesc3D = ShadowFlags3D & {
-  kind: "mesh" | "model" | "custom" | "lathe" | "ring" | "polygon" | "tube" | "extrude" | "line" | "points" | "text";
+  kind: "mesh" | "model" | "custom" | "lathe" | "ring" | "polygon" | "tube" | "extrude" | "line" | "points" | "sprite" | "text";
   component?: string;
   geometry?: Geometry;
   args?: number[];
@@ -117,14 +117,16 @@ export type ObjectDesc3D = ShadowFlags3D & {
   opacity?: number;
   sizeAttenuation?: boolean;
   blending?: Blending3D;
+  depthTest?: boolean;
+  center?: Vec2;
   map?: TextureSource3D;
   text?: string;
-  size?: number;
+  size?: number | Vec2;
   lineHeight?: number;
   align?: TextAlign3D;
   fontData?: string;
   position?: Vec3;
-  rotation?: Vec3;
+  rotation?: Vec3 | number;
   scale?: number | Vec3;
   matrix?: number[];
   instances?: Instances3D;
@@ -335,6 +337,20 @@ export type Points3DProps = {
   map?: TextureSource3D;
   position?: Vec3Input;
   rotation?: Vec3Input;
+  scale?: Scale3D;
+};
+
+export type Sprite3DProps = {
+  position?: Vec3Input;
+  size?: Value<number | Vec2>;
+  center?: Vec2;
+  rotation?: Value<number>;
+  color?: Value<ColorInput3D>;
+  opacity?: Value<number>;
+  sizeAttenuation?: boolean;
+  blending?: Blending3D;
+  depthTest?: boolean;
+  map?: TextureSource3D;
   scale?: Scale3D;
 };
 
@@ -731,13 +747,14 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     return out;
   });
   const objects = (desc.objects ?? []).map((obj) => {
-    const label = obj.component ?? (obj.kind === "points" ? "Points3D" : "Mesh");
+    const label = obj.component ?? (obj.kind === "points" ? "Points3D" : obj.kind === "sprite" ? "Sprite3D" : "Mesh");
+    const spriteRotation = obj.kind === "sprite" && typeof obj.rotation === "number";
     const mat =
       obj.matrix !== undefined
         ? obj.matrix.map((v) => finite(label, "matrix", v))
         : transform(
             obj.position === undefined ? [0, 0, 0] : vec3(label, "position", obj.position),
-            obj.rotation === undefined ? [0, 0, 0] : vec3(label, "rotation", obj.rotation),
+            spriteRotation || obj.rotation === undefined ? [0, 0, 0] : vec3(label, "rotation", obj.rotation as Vec3),
             scale3(label, obj.scale),
           );
     const out: Record<string, unknown> = {
@@ -794,9 +811,17 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (obj.opacity !== undefined) out.opacity = finite(label, "opacity", obj.opacity);
     if (obj.sizeAttenuation !== undefined) out.sizeAttenuation = Boolean(obj.sizeAttenuation);
     if (obj.blending !== undefined) out.blending = obj.blending;
+    if (obj.depthTest !== undefined) out.depthTest = Boolean(obj.depthTest);
+    if (obj.center !== undefined) out.center = vec2(label, "center", obj.center);
+    if (spriteRotation) out.rotation = (finite(label, "rotation", obj.rotation as number) * Math.PI) / 180;
     if (obj.map !== undefined) out.map = textureSourceJson(label, "map", obj.map);
     if (obj.text !== undefined) out.text = obj.text;
-    if (obj.size !== undefined) out.size = positive(label, "size", obj.size);
+    if (obj.size !== undefined) {
+      out.size =
+        obj.kind === "sprite" && typeof obj.size !== "number"
+          ? spriteSize(label, obj.size)
+          : positive(label, "size", obj.size as number);
+    }
     if (obj.lineHeight !== undefined) out.lineHeight = positive(label, "lineHeight", obj.lineHeight);
     if (obj.align !== undefined) out.align = obj.align;
     if (obj.fontData !== undefined) out.fontData = obj.fontData;
@@ -1432,20 +1457,7 @@ export function Points3D(props: Points3DProps): null {
       }
     }
     const size = props.size === undefined ? 0.1 : positive(component, "size", read(props.size));
-    const color = props.color === undefined ? [1, 1, 1, 1] : colorInputJson(component, read(props.color));
-    const opacity = props.opacity === undefined ? 1 : finite(component, "opacity", read(props.opacity));
-    if (opacity < 0 || opacity > 1) {
-      throw new Error(`${component}: opacity must be from 0 to 1, got ${opacity}`);
-    }
-    const sizeAttenuation = props.sizeAttenuation ?? true;
-    if (typeof sizeAttenuation !== "boolean") {
-      throw new Error(`${component}: sizeAttenuation must be true or false, got ${String(sizeAttenuation)}`);
-    }
-    const blending = props.blending ?? "normal";
-    if (blending !== "normal" && blending !== "additive") {
-      throw new Error(`${component}: blending must be normal or additive, not ${String(blending)}`);
-    }
-    const map = textureSourceJson(component, "map", props.map);
+    const appearance = billboardAppearance(component, props);
     objects.push(
       JSON.stringify({
         kind: "points",
@@ -1454,12 +1466,68 @@ export function Points3D(props: Points3DProps): null {
         colors,
         sizes,
         size,
-        color,
-        opacity,
-        sizeAttenuation,
-        blending,
-        map,
+        ...appearance,
         matrix: multiply(world, localMatrix(component, props)),
+      }),
+    );
+  });
+  cleanup(remove);
+  return null;
+}
+
+function spriteSize(component: string, raw: number | Vec2): Vec2 {
+  if (typeof raw === "number") {
+    const side = positive(component, "size", raw);
+    return [side, side];
+  }
+  const pair = vec2(component, "size", raw);
+  return [positive(component, "size", pair[0]), positive(component, "size", pair[1])];
+}
+
+function billboardAppearance(
+  component: string,
+  props: { color?: Value<ColorInput3D>; opacity?: Value<number>; sizeAttenuation?: boolean; blending?: Blending3D; map?: TextureSource3D },
+) {
+  const color = props.color === undefined ? [1, 1, 1, 1] : colorInputJson(component, read(props.color));
+  const opacity = props.opacity === undefined ? 1 : finite(component, "opacity", read(props.opacity));
+  if (opacity < 0 || opacity > 1) {
+    throw new Error(`${component}: opacity must be from 0 to 1, got ${opacity}`);
+  }
+  const sizeAttenuation = props.sizeAttenuation ?? true;
+  if (typeof sizeAttenuation !== "boolean") {
+    throw new Error(`${component}: sizeAttenuation must be true or false, got ${String(sizeAttenuation)}`);
+  }
+  const blending = props.blending ?? "normal";
+  if (blending !== "normal" && blending !== "additive") {
+    throw new Error(`${component}: blending must be normal or additive, not ${String(blending)}`);
+  }
+  const map = textureSourceJson(component, "map", props.map);
+  return { color, opacity, sizeAttenuation, blending, map };
+}
+
+export function Sprite3D(props: Sprite3DProps): null {
+  const component = "Sprite3D";
+  const parent = requireParent(component, Scene3DContext());
+  const remove = parent.add((world, _lights, objects) => {
+    const size: Vec2 = props.size === undefined ? [1, 1] : spriteSize(component, read(props.size));
+    const center = props.center === undefined ? [0.5, 0.5] : vec2(component, "center", props.center);
+    const rotation =
+      props.rotation === undefined ? 0 : (finite(component, "rotation", read(props.rotation)) * Math.PI) / 180;
+    const depthTest = props.depthTest ?? true;
+    if (typeof depthTest !== "boolean") {
+      throw new Error(`${component}: depthTest must be true or false, got ${String(depthTest)}`);
+    }
+    const appearance = billboardAppearance(component, props);
+    objects.push(
+      JSON.stringify({
+        kind: "sprite",
+        component,
+        size,
+        center,
+        rotation,
+        ...appearance,
+        depthTest,
+        matrix: multiply(world, localMatrix(component, { position: props.position, scale: props.scale })),
       }),
     );
   });

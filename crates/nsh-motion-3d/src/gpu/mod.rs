@@ -13,12 +13,12 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::render::{
     BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, face_normal, line_vertex, point_quads,
-    points_material, polyline_sides,
+    points_material, polyline_sides, sprite_material, sprite_quad,
 };
 use crate::scene::{
     AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, Material, Mesh, Object, Scene, Ssao, Texture,
-    TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_points, check_transform, linear_to_srgb,
-    rect_area_basis,
+    TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_points, check_sprite, check_transform,
+    linear_to_srgb, rect_area_basis,
 };
 use crate::shade::project;
 
@@ -180,8 +180,10 @@ enum PipelineKind {
     Transparent,
     TransparentBack,
     TransparentDouble,
+    TransparentNoDepth,
     Additive,
     AdditiveInstanced,
+    AdditiveNoDepth,
     ShadowCatcher,
 }
 
@@ -192,8 +194,10 @@ impl PipelineKind {
             Self::Transparent
                 | Self::TransparentBack
                 | Self::TransparentDouble
+                | Self::TransparentNoDepth
                 | Self::Additive
                 | Self::AdditiveInstanced
+                | Self::AdditiveNoDepth
                 | Self::ShadowCatcher
         )
     }
@@ -477,7 +481,8 @@ impl GpuRenderer {
             })
         };
         let dof_single_layout = dof_layout_with(3, false);
-        let dof_msaa_layout = dof_layout_with(4, true);        let glow_format = if device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+        let dof_msaa_layout = dof_layout_with(4, true);
+        let glow_format = if device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
             wgpu::TextureFormat::Rg11b10Ufloat
         } else {
             GLOW
@@ -500,7 +505,8 @@ impl GpuRenderer {
         });
         let dof_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nsh-motion-3d dof"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("dof.wgsl"))),        });
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("dof.wgsl"))),
+        });
         let layout = |groups: &[&wgpu::BindGroupLayout]| {
             let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().copied().map(Some).collect();
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -517,7 +523,8 @@ impl GpuRenderer {
         let ssao_occ_pipeline_layout = layout(&[&ssao_occ_layout]);
         let ssao_blur_pipeline_layout = layout(&[&ssao_blur_layout]);
         let dof_single_pipeline_layout = layout(&[&dof_single_layout]);
-        let dof_msaa_pipeline_layout = layout(&[&dof_msaa_layout]);        let down_bright = (device.limits().max_storage_textures_per_shader_stage >= 2).then(|| {
+        let dof_msaa_pipeline_layout = layout(&[&dof_msaa_layout]);
+        let down_bright = (device.limits().max_storage_textures_per_shader_stage >= 2).then(|| {
             let compute = wgpu::ShaderStages::COMPUTE;
             let storage_rgba16 = wgpu::BindingType::StorageTexture {
                 access: wgpu::StorageTextureAccess::WriteOnly,
@@ -694,7 +701,8 @@ impl GpuRenderer {
             })
         };
         let dof_single_pipeline = dof_pipeline(&dof_single_pipeline_layout, "fs_single");
-        let dof_msaa_pipeline = dof_pipeline(&dof_msaa_pipeline_layout, "fs_msaa");        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let dof_msaa_pipeline = dof_pipeline(&dof_msaa_pipeline_layout, "fs_msaa");
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("nsh-motion-3d shadow"),
             layout: Some(&shadow_layout),
             vertex: wgpu::VertexState {
@@ -704,7 +712,7 @@ impl GpuRenderer {
                 buffers: &[Some(shadow_vertex_layout())],
             },
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(depth_state(true)),
+            depth_stencil: Some(depth_state(true, true)),
             multisample: wgpu::MultisampleState::default(),
             fragment: None,
             multiview_mask: None,
@@ -720,7 +728,7 @@ impl GpuRenderer {
                 buffers: &[Some(shadow_vertex_layout()), Some(instance_vertex_layout())],
             },
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(depth_state(true)),
+            depth_stencil: Some(depth_state(true, true)),
             multisample: wgpu::MultisampleState::default(),
             fragment: None,
             multiview_mask: None,
@@ -736,7 +744,7 @@ impl GpuRenderer {
                 buffers: &[Some(shadow_vertex_layout())],
             },
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(depth_state(true)),
+            depth_stencil: Some(depth_state(true, true)),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &scene_module,
@@ -757,7 +765,7 @@ impl GpuRenderer {
                 buffers: &[Some(shadow_vertex_layout()), Some(instance_vertex_layout())],
             },
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(depth_state(true)),
+            depth_stencil: Some(depth_state(true, true)),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &scene_module,
@@ -897,7 +905,8 @@ impl GpuRenderer {
             ssao_occ_layout,
             ssao_blur_layout,
             dof_single_layout,
-            dof_msaa_layout,            down_bright,
+            dof_msaa_layout,
+            down_bright,
             glow_format,
             bright_pipeline,
             blur_pipeline,
@@ -905,7 +914,8 @@ impl GpuRenderer {
             ssao_occ_pipeline,
             ssao_blur_pipeline,
             dof_single_pipeline,
-            dof_msaa_pipeline,            shadow_pipeline,
+            dof_msaa_pipeline,
+            shadow_pipeline,
             shadow_instanced_pipeline,
             shadow_clip_pipeline,
             shadow_clip_instanced_pipeline,
@@ -1017,7 +1027,8 @@ impl GpuRenderer {
             ssao.check()?;
         }
         if let Some(dof) = scene.dof {
-            dof.check()?;        }
+            dof.check()?;
+        }
         let alignment =
             DRAW_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
         let mut opaque_world: Vec<WorldTriangle> = Vec::new();
@@ -1181,6 +1192,9 @@ impl GpuRenderer {
                     Object::Points { positions, colors, sizes, size, color, texture, matrix, .. } => {
                         check_points(positions, colors, sizes, *size, *color, texture.as_deref(), matrix)?;
                     }
+                    Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
+                        check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+                    }
                 }
             }
         }
@@ -1314,6 +1328,9 @@ impl GpuRenderer {
                     Object::Points { positions, colors, sizes, size, color, texture, matrix, .. } => {
                         check_points(positions, colors, sizes, *size, *color, texture.as_deref(), matrix)?;
                     }
+                    Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
+                        check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+                    }
                 }
             }
         }
@@ -1384,21 +1401,33 @@ impl GpuRenderer {
                         *size,
                         *size_attenuation,
                         matrix,
-                        |corners, sort_key| {
-                            transparent_world.push(WorldTriangle {
-                                corners: [0, 1, 2].map(|k| {
-                                    vertex(
-                                        corners[k].world,
-                                        corners[k].normal,
-                                        corners[k].uv,
-                                        corners[k].color,
-                                        CORNERS[k],
-                                    )
-                                }),
-                                key: sort_key,
-                                material: index,
-                            });
-                        },
+                        |corners, sort_key| push_world_tri(&mut transparent_world, index, corners, sort_key),
+                    );
+                }
+                Object::Sprite {
+                    position,
+                    size,
+                    center,
+                    rotation,
+                    color,
+                    size_attenuation,
+                    blending,
+                    depth_test,
+                    texture,
+                    matrix,
+                } => {
+                    let material = sprite_material(*color, *blending, *depth_test, texture);
+                    let index = intern_material(&mut world_materials, &material);
+                    sprite_quad(
+                        &camera,
+                        height as f32,
+                        *position,
+                        *size,
+                        *center,
+                        *rotation,
+                        *size_attenuation,
+                        matrix,
+                        |corners, sort_key| push_world_tri(&mut transparent_world, index, corners, sort_key),
                     );
                 }
                 _ => {}
@@ -1530,7 +1559,8 @@ impl GpuRenderer {
             shadow_size,
             env,
             ssao_bytes,
-            dof,            bloom,
+            dof,
+            bloom,
             tone_bytes,
             pipelines,
         })
@@ -1640,7 +1670,7 @@ impl GpuRenderer {
                 Some(view) => (view, Some(&radiance_view), wgpu::StoreOp::Discard),
                 None => (&radiance_view, None, wgpu::StoreOp::Store),
             };
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nsh-motion-3d scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -1973,7 +2003,7 @@ impl GpuRenderer {
                 true,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
-            PipelineKind::Transparent => (
+            PipelineKind::Transparent | PipelineKind::TransparentNoDepth => (
                 "vs_main",
                 vertex_layout(),
                 false,
@@ -2000,7 +2030,9 @@ impl GpuRenderer {
                 false,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
-            PipelineKind::Additive => ("vs_main", vertex_layout(), false, "fs_main", None, false, additive_blend),
+            PipelineKind::Additive | PipelineKind::AdditiveNoDepth => {
+                ("vs_main", vertex_layout(), false, "fs_main", None, false, additive_blend)
+            }
             PipelineKind::AdditiveInstanced => {
                 ("vs_instanced", vertex_layout(), true, "fs_main", None, false, additive_blend)
             }
@@ -2014,6 +2046,7 @@ impl GpuRenderer {
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
         };
+        let depth_test = !matches!(kind, PipelineKind::TransparentNoDepth | PipelineKind::AdditiveNoDepth);
         let buffers_single = [Some(v_layout.clone())];
         let buffers_instanced = [Some(v_layout), Some(instance_vertex_layout())];
         let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] =
@@ -2028,7 +2061,7 @@ impl GpuRenderer {
                 buffers,
             },
             primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
-            depth_stencil: Some(depth_state(depth_write)),
+            depth_stencil: Some(depth_state(depth_write, depth_test)),
             multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &self.scene_module,
@@ -3054,11 +3087,11 @@ fn depth_target(
         .create_view(&Default::default())
 }
 
-fn depth_state(write: bool) -> wgpu::DepthStencilState {
+fn depth_state(write: bool, test: bool) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
         format: DEPTH,
         depth_write_enabled: Some(write),
-        depth_compare: Some(wgpu::CompareFunction::Less),
+        depth_compare: Some(if test { wgpu::CompareFunction::Less } else { wgpu::CompareFunction::Always }),
         stencil: wgpu::StencilState::default(),
         bias: wgpu::DepthBiasState::default(),
     }
@@ -3138,6 +3171,7 @@ fn scene_has_normal_transparent(scene: &Scene) -> bool {
         }
         Object::Line { color, .. } => color.w < 1.0,
         Object::Points { positions, blending, .. } => !positions.is_empty() && *blending != Blending::Additive,
+        Object::Sprite { blending, .. } => *blending != Blending::Additive,
     })
 }
 
@@ -3295,6 +3329,15 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh, shape: Shape) -> Geometry {
     Geometry { vertices, indices, count, local_bounds: local_bounds(mesh), has_vertex_alpha, has_vertex_color }
 }
 
+fn push_world_tri(out: &mut Vec<WorldTriangle>, material: usize, corners: [crate::raster::WVertex; 3], key: f32) {
+    out.push(WorldTriangle {
+        corners: [0, 1, 2]
+            .map(|k| vertex(corners[k].world, corners[k].normal, corners[k].uv, corners[k].color, CORNERS[k])),
+        key,
+        material,
+    });
+}
+
 fn pipeline_kind(
     material: &Material,
     mirrored: bool,
@@ -3302,6 +3345,13 @@ fn pipeline_kind(
     has_vertex_color: bool,
     transparent: bool,
 ) -> PipelineKind {
+    if !material.depth_test {
+        return if material.blending == Blending::Additive {
+            PipelineKind::AdditiveNoDepth
+        } else {
+            PipelineKind::TransparentNoDepth
+        };
+    }
     if material.blending == Blending::Additive {
         return PipelineKind::Additive;
     }
@@ -3409,6 +3459,7 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.receive_shadow == b.receive_shadow
         && a.clip_plane.map(|p| p.to_array().map(f32::to_bits)) == b.clip_plane.map(|p| p.to_array().map(f32::to_bits))
         && a.point_disc == b.point_disc
+        && a.depth_test == b.depth_test
 }
 
 fn check_mesh_object(matrix: &Mat4, material: &Material) -> Result<()> {

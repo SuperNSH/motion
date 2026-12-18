@@ -5,8 +5,8 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::gpu::{GpuRenderer, render_gpu};
 use nsh_motion_3d::{
-    AlphaMode, Blending, Bloom, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object,
-    Result, Scene, Dof, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, primitive,
+    AlphaMode, Blending, Bloom, Dof, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object,
+    Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, primitive,
     render, srgb_color, text_mesh,
 };
 
@@ -1097,6 +1097,128 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
     }];
     let err = render_gpu(&device, &queue, &bad, 32, 32).expect_err("GPU rejects invalid points");
     assert!(err.message().contains("Points3D"), "GPU error names Points3D: {}", err.message());
+    Ok(())
+}
+
+#[test]
+fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let tex = Arc::new(
+        Texture::from_srgb_rgba8(2, 2, &[255, 60, 60, 255, 60, 255, 60, 255, 60, 60, 255, 255, 255, 255, 60, 200])?
+            .with_sampler(TextureWrap::ClampToEdge, TextureWrap::ClampToEdge, TextureFilter::Linear),
+    );
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.antialias = 1;
+    scene.background = Some(Vec4::new(0.02, 0.03, 0.06, 1.0));
+    scene.camera.position = Vec3::new(1.5, 1.0, 4.5);
+    scene.camera.target = Vec3::ZERO;
+    scene.lights = vec![light(LightKind::Ambient, Vec3::ZERO, 1.0, Vec3::ONE)];
+    scene.objects = vec![
+        mesh(
+            "box",
+            &[0.9, 0.9, 0.9],
+            Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            material(Vec4::new(0.2, 0.3, 0.7, 1.0), 0.0, 0.6),
+        )?,
+        Object::Sprite {
+            position: Vec3::new(-0.35, 0.0, -1.2),
+            size: glam::Vec2::new(0.6, 0.6),
+            center: glam::Vec2::splat(0.5),
+            rotation: 0.0,
+            color: Vec4::new(1.0, 0.2, 0.1, 1.0),
+            size_attenuation: true,
+            blending: Blending::Normal,
+            depth_test: true,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Sprite {
+            position: Vec3::new(0.35, 0.0, -1.2),
+            size: glam::Vec2::new(0.8, 0.5),
+            center: glam::Vec2::splat(0.5),
+            rotation: 0.6,
+            color: Vec4::new(1.0, 1.0, 1.0, 0.9),
+            size_attenuation: true,
+            blending: Blending::Normal,
+            depth_test: false,
+            texture: Some(tex.clone()),
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Sprite {
+            position: Vec3::new(-1.0, -0.4, 0.5),
+            size: glam::Vec2::new(0.7, 0.4),
+            center: glam::Vec2::ZERO,
+            rotation: 0.3,
+            color: Vec4::new(0.9, 0.6, 0.2, 0.85),
+            size_attenuation: true,
+            blending: Blending::Normal,
+            depth_test: true,
+            texture: Some(tex),
+            matrix: Mat4::from_rotation_y(0.25),
+        },
+        Object::Sprite {
+            position: Vec3::new(0.0, -0.5, 1.2),
+            size: glam::Vec2::new(0.6, 0.6),
+            center: glam::Vec2::splat(0.5),
+            rotation: 0.0,
+            color: Vec4::new(0.4, 0.2, 0.05, 1.0),
+            size_attenuation: true,
+            blending: Blending::Additive,
+            depth_test: true,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Sprite {
+            position: Vec3::new(1.1, 0.5, -0.8),
+            size: glam::Vec2::new(22.0, 12.0),
+            center: glam::Vec2::splat(0.5),
+            rotation: -0.4,
+            color: Vec4::new(0.9, 0.2, 0.8, 1.0),
+            size_attenuation: false,
+            blending: Blending::Normal,
+            depth_test: true,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+    ];
+
+    let cpu1 = render(&scene, 192, 144, 1)?;
+    let cpu4 = render(&scene, 192, 144, 4)?;
+    assert_eq!(cpu1.rgba, cpu4.rgba, "CPU sprites 1T == 4T");
+    let gpu1 = gpu_image(&device, &queue, &scene, 192, 144);
+    let gpu2 = gpu_image(&device, &queue, &scene, 192, 144);
+    assert_eq!(gpu1.rgba, gpu2.rgba, "GPU sprites deterministic");
+    let (db, similar) = (psnr(&cpu1.rgba, &gpu1.rgba), ssim(&cpu1.rgba, &gpu1.rgba, 192, 144));
+    eprintln!("sprites parity: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 40.0 && similar >= 0.995, "sprites parity: {db:.2} dB, SSIM {similar:.5}");
+
+    let mut ortho_scene = scene.clone();
+    ortho_scene.camera.ortho_height = Some(3.2);
+    let ortho_cpu = render(&ortho_scene, 160, 120, 1)?;
+    let ortho_gpu = gpu_image(&device, &queue, &ortho_scene, 160, 120);
+    let (odb, osimilar) = (psnr(&ortho_cpu.rgba, &ortho_gpu.rgba), ssim(&ortho_cpu.rgba, &ortho_gpu.rgba, 160, 120));
+    eprintln!("sprites ortho parity: {odb:.2} dB, SSIM {osimilar:.5}");
+    assert!(odb >= 40.0 && osimilar >= 0.995, "sprites ortho parity: {odb:.2} dB, SSIM {osimilar:.5}");
+
+    let mut bad = Scene::default();
+    bad.objects = vec![Object::Sprite {
+        position: Vec3::ZERO,
+        size: glam::Vec2::new(0.0, 1.0),
+        center: glam::Vec2::splat(0.5),
+        rotation: 0.0,
+        color: Vec4::ONE,
+        size_attenuation: true,
+        blending: Blending::Normal,
+        depth_test: true,
+        texture: None,
+        matrix: Mat4::IDENTITY,
+    }];
+    let err = render_gpu(&device, &queue, &bad, 32, 32).expect_err("GPU rejects invalid sprite");
+    assert!(err.message().contains("Sprite3D"), "GPU error names Sprite3D: {}", err.message());
     Ok(())
 }
 

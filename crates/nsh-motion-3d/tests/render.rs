@@ -597,3 +597,288 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
     assert_eq!(render(&det_scene, 96, 72, 1)?.rgba, render(&det_scene, 96, 72, 4)?.rgba);
     Ok(())
 }
+
+#[test]
+fn sprite_faces_camera_anchors_center_and_rolls_in_plane() -> Result<()> {
+    let quad_tex = Arc::new(
+        Texture::from_srgb_rgba8(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255])?
+            .with_sampler(TextureWrap::ClampToEdge, TextureWrap::ClampToEdge, TextureFilter::Nearest),
+    );
+    let mut angled = lit_scene(vec![Object::Sprite {
+        position: Vec3::ZERO,
+        size: glam::Vec2::new(2.0, 2.0),
+        center: glam::Vec2::splat(0.5),
+        rotation: 0.0,
+        color: Vec4::ONE,
+        size_attenuation: true,
+        blending: Blending::Normal,
+        depth_test: true,
+        texture: Some(quad_tex.clone()),
+        matrix: Mat4::IDENTITY,
+    }]);
+    angled.camera.position = Vec3::new(3.0, 2.0, 4.0);
+    angled.camera.target = Vec3::ZERO;
+    let angled_img = render(&angled, 96, 96, 1)?;
+    let tl = pixel(&angled_img, 42, 42);
+    let tr = pixel(&angled_img, 54, 42);
+    let bl = pixel(&angled_img, 42, 54);
+    let br = pixel(&angled_img, 54, 54);
+    assert!(tl[0] > 200 && tl[1] < 20 && tl[2] < 20, "angled billboard top-left is red: {tl:?}");
+    assert!(tr[1] > 200 && tr[0] < 20 && tr[2] < 20, "angled billboard top-right is green: {tr:?}");
+    assert!(bl[2] > 200 && bl[0] < 20 && bl[1] < 20, "angled billboard bottom-left is blue: {bl:?}");
+    assert!(br[0] > 200 && br[1] > 200 && br[2] < 20, "angled billboard bottom-right is yellow: {br:?}");
+
+    let corner_scene = lit_scene(vec![Object::Sprite {
+        position: Vec3::ZERO,
+        size: glam::Vec2::new(1.2, 1.2),
+        center: glam::Vec2::ZERO,
+        rotation: 0.0,
+        color: RED,
+        size_attenuation: true,
+        blending: Blending::Normal,
+        depth_test: true,
+        texture: None,
+        matrix: Mat4::IDENTITY,
+    }]);
+    let corner_img = render(&corner_scene, 64, 64, 1)?;
+    assert_eq!(pixel(&corner_img, 24, 40)[3], 0, "bottom-left outside center=[0,0] stays empty");
+    assert_eq!(pixel(&corner_img, 42, 22)[3], 255, "top-right from origin is painted");
+    assert!(pixel(&corner_img, 42, 22)[0] > 200, "corner-anchored sprite paints red");
+
+    let wide = |rotation: f32| {
+        lit_scene(vec![Object::Sprite {
+            position: Vec3::ZERO,
+            size: glam::Vec2::new(2.0, 0.5),
+            center: glam::Vec2::splat(0.5),
+            rotation,
+            color: GREEN,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            depth_test: true,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        }])
+    };
+    let span = |img: &Image| {
+        let mut min_x = u32::MAX;
+        let mut max_x = 0;
+        let mut min_y = u32::MAX;
+        let mut max_y = 0;
+        for y in 0..img.height {
+            for x in 0..img.width {
+                if pixel(img, x, y)[3] > 200 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (max_x - min_x + 1, max_y - min_y + 1)
+    };
+    let unrolled = span(&render(&wide(0.0), 80, 80, 1)?);
+    let rolled = span(&render(&wide(std::f32::consts::FRAC_PI_2), 80, 80, 1)?);
+    assert!(unrolled.0 > unrolled.1 * 3, "unrolled wide sprite spans horizontally: {unrolled:?}");
+    assert!(rolled.1 > rolled.0 * 3, "90deg rolled sprite swaps width/height in-plane: {rolled:?}");
+
+    let mut rolled_tex = angled.clone();
+    if let Object::Sprite { rotation, .. } = &mut rolled_tex.objects[0] {
+        *rotation = std::f32::consts::FRAC_PI_2;
+    }
+    let rolled_tex_img = render(&rolled_tex, 96, 96, 1)?;
+    let r_tl = pixel(&rolled_tex_img, 42, 42);
+    let r_bl = pixel(&rolled_tex_img, 42, 54);
+    assert!(r_tl[1] > 200 && r_tl[0] < 20, "90deg CCW roll moves green to top-left: {r_tl:?}");
+    assert!(r_bl[0] > 200 && r_bl[1] < 20, "90deg CCW roll moves red to bottom-left: {r_bl:?}");
+    Ok(())
+}
+
+#[test]
+fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> {
+    let tex = Arc::new(Texture::from_srgb_rgba8(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255])?.with_sampler(
+        TextureWrap::ClampToEdge,
+        TextureWrap::ClampToEdge,
+        TextureFilter::Nearest,
+    ));
+    let occ_scene = lit_scene(vec![
+        cube_at(0.0, 1.4, Vec4::new(0.0, 0.0, 1.0, 1.0))?,
+        Object::Sprite {
+            position: Vec3::new(-0.35, 0.0, -1.5),
+            size: glam::Vec2::new(0.5, 0.5),
+            center: glam::Vec2::splat(0.5),
+            rotation: 0.0,
+            color: RED,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            depth_test: true,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Sprite {
+            position: Vec3::new(0.35, 0.0, -1.5),
+            size: glam::Vec2::new(0.5, 0.5),
+            center: glam::Vec2::splat(0.5),
+            rotation: 0.0,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            depth_test: false,
+            texture: Some(tex),
+            matrix: Mat4::IDENTITY,
+        },
+    ]);
+    let occ_img = render(&occ_scene, 96, 96, 1)?;
+    let left = pixel(&occ_img, 42, 48);
+    let right_red = pixel(&occ_img, 51, 48);
+    let right_green = pixel(&occ_img, 55, 48);
+    assert!(left[2] > 200 && left[0] < 20, "depthTest=true sprite behind cube is occluded: {left:?}");
+    assert!(
+        right_red[0] > 200 && right_red[2] < 20,
+        "depthTest=false textured left half draws over cube: {right_red:?}"
+    );
+    assert!(
+        right_green[1] > 200 && right_green[2] < 20,
+        "depthTest=false textured right half draws over cube: {right_green:?}"
+    );
+
+    let no_atten = lit_scene(vec![
+        Object::Sprite {
+            position: Vec3::new(-0.9, 0.0, 2.0),
+            size: glam::Vec2::new(24.0, 12.0),
+            center: glam::Vec2::splat(0.5),
+            rotation: 0.0,
+            color: Vec4::ONE,
+            size_attenuation: false,
+            blending: Blending::Normal,
+            depth_test: true,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Sprite {
+            position: Vec3::new(0.9, 0.0, -2.0),
+            size: glam::Vec2::new(24.0, 12.0),
+            center: glam::Vec2::splat(0.5),
+            rotation: 0.0,
+            color: Vec4::ONE,
+            size_attenuation: false,
+            blending: Blending::Normal,
+            depth_test: true,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+    ]);
+    let fixed = render(&no_atten, 160, 120, 1)?;
+    let left_w = (0..80).filter(|&x| pixel(&fixed, x, 60)[3] > 200).count();
+    let right_w = (80..160).filter(|&x| pixel(&fixed, x, 60)[3] > 200).count();
+    let left_h = (0..120).filter(|&y| pixel(&fixed, 43, y)[3] > 200).count();
+    assert!(
+        (left_w as isize - right_w as isize).abs() <= 1 && (left_w as isize - 24).abs() <= 1,
+        "sizeAttenuation=false keeps constant 24px width across distances ({left_w} vs {right_w})"
+    );
+    assert!((left_h as isize - 12).abs() <= 1, "sizeAttenuation=false keeps 12px height ({left_h})");
+
+    let mut ortho_no_atten = no_atten;
+    ortho_no_atten.camera.ortho_height = Some(3.0);
+    let ortho_fixed = render(&ortho_no_atten, 160, 120, 1)?;
+    let ortho_left_w = (0..80).filter(|&x| pixel(&ortho_fixed, x, 60)[3] > 200).count();
+    assert!((ortho_left_w as isize - 24).abs() <= 1, "ortho sizeAttenuation=false keeps 24px width ({ortho_left_w})");
+
+    let add_pair = lit_scene(vec![
+        Object::Sprite {
+            position: Vec3::ZERO,
+            size: glam::Vec2::ONE,
+            center: glam::Vec2::splat(0.5),
+            rotation: 0.0,
+            color: Vec4::new(0.4, 0.1, 0.0, 1.0),
+            size_attenuation: true,
+            blending: Blending::Additive,
+            depth_test: true,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+        Object::Sprite {
+            position: Vec3::new(0.0, 0.0, 0.5),
+            size: glam::Vec2::ONE,
+            center: glam::Vec2::splat(0.5),
+            rotation: 0.0,
+            color: Vec4::new(0.4, 0.1, 0.0, 1.0),
+            size_attenuation: true,
+            blending: Blending::Additive,
+            depth_test: true,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+        },
+    ]);
+    let add_single = lit_scene(vec![add_pair.objects[0].clone()]);
+    assert!(pixel(&render(&add_pair, 48, 48, 1)?, 24, 24)[0] > pixel(&render(&add_single, 48, 48, 1)?, 24, 24)[0] + 40);
+    Ok(())
+}
+
+#[test]
+fn sprite_validation_errors_name_sprite3d_and_cpu_determinism_holds() -> Result<()> {
+    let bad_tex =
+        Arc::new(Texture::from_srgb_rgba8(1, 1, &[255, 0, 0, 255])?.with_offset(glam::Vec2::new(f32::NAN, 0.0)));
+    let base = || Object::Sprite {
+        position: Vec3::ZERO,
+        size: glam::Vec2::ONE,
+        center: glam::Vec2::splat(0.5),
+        rotation: 0.0,
+        color: Vec4::ONE,
+        size_attenuation: true,
+        blending: Blending::Normal,
+        depth_test: true,
+        texture: None,
+        matrix: Mat4::IDENTITY,
+    };
+    let mut bad_size = base();
+    if let Object::Sprite { size, .. } = &mut bad_size {
+        *size = glam::Vec2::new(0.0, 1.0);
+    }
+    let mut bad_pos = base();
+    if let Object::Sprite { position, .. } = &mut bad_pos {
+        *position = Vec3::new(f32::NAN, 0.0, 0.0);
+    }
+    let mut bad_center = base();
+    if let Object::Sprite { center, .. } = &mut bad_center {
+        *center = glam::Vec2::new(0.5, f32::INFINITY);
+    }
+    let mut bad_rot = base();
+    if let Object::Sprite { rotation, .. } = &mut bad_rot {
+        *rotation = f32::NAN;
+    }
+    let mut bad_col = base();
+    if let Object::Sprite { color, .. } = &mut bad_col {
+        *color = Vec4::new(1.0, 1.0, 1.0, f32::NAN);
+    }
+    let mut bad_mat = base();
+    if let Object::Sprite { matrix, .. } = &mut bad_mat {
+        *matrix = Mat4::ZERO;
+    }
+    let mut bad_map = base();
+    if let Object::Sprite { texture, .. } = &mut bad_map {
+        *texture = Some(bad_tex);
+    }
+    for obj in [bad_size, bad_pos, bad_center, bad_rot, bad_col, bad_mat, bad_map] {
+        let err = render(&lit_scene(vec![obj]), 32, 32, 1).expect_err("invalid sprite should fail");
+        assert!(err.message().contains("Sprite3D"), "error must name Sprite3D: {}", err.message());
+    }
+
+    let mut det_scene = lit_scene(vec![
+        cube_at(0.0, 0.8, Vec4::new(0.2, 0.3, 0.8, 1.0))?,
+        Object::Sprite {
+            position: Vec3::new(-0.3, 0.1, -1.0),
+            size: glam::Vec2::new(0.9, 0.5),
+            center: glam::Vec2::new(0.2, 0.8),
+            rotation: 0.4,
+            color: Vec4::new(1.0, 0.5, 0.2, 0.85),
+            size_attenuation: true,
+            blending: Blending::Normal,
+            depth_test: false,
+            texture: None,
+            matrix: Mat4::from_rotation_y(0.2),
+        },
+    ]);
+    det_scene.antialias = 2;
+    assert_eq!(render(&det_scene, 96, 72, 1)?.rgba, render(&det_scene, 96, 72, 4)?.rgba);
+    Ok(())
+}

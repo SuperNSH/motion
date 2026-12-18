@@ -917,3 +917,81 @@ fn invalid_dof_in_tsx_fails_naming_dof() {
         assert!(msg.contains("dof") && msg.contains("Scene3D"), "expected Scene3D/dof error for {mode}, got: {msg}");
     }
 }
+
+#[test]
+fn reactive_sprite3d_animates_with_cpu_gpu_parity_and_determinism() {
+    let still_sprite = |props: Option<serde_json::Value>, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("sprite.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/sprite.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.props = props;
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (w, f0) = still_sprite(None, 0, Renderer::Cpu).expect("CPU frame 0");
+    let (_, f3) = still_sprite(None, 3, Renderer::Cpu).expect("CPU frame 3");
+    assert_ne!(f0, f3, "reactive Sprite3D position and rotation animate across frames");
+
+    let f0_left = pixel_at(w, &f0, 62, 60);
+    let f0_right = pixel_at(w, &f0, 80, 60);
+    assert!(
+        f0_left[0] > 200 && f0_left[1] < 60,
+        "frame 0 depthTest=false left half is red over blue cube: {f0_left:?}"
+    );
+    assert!(
+        f0_right[1] > 200 && f0_right[0] < 60,
+        "frame 0 depthTest=false right half is green over blue cube: {f0_right:?}"
+    );
+
+    let f3_top = pixel_at(w, &f3, 89, 52);
+    let f3_bot = pixel_at(w, &f3, 89, 68);
+    let occluded_left = pixel_at(w, &f3, 71, 60);
+    assert!(f3_top[1] > 200 && f3_top[0] < 60, "frame 3 rolled 90deg top half is green: {f3_top:?}");
+    assert!(f3_bot[0] > 200 && f3_bot[1] < 60, "frame 3 rolled 90deg bottom half is red: {f3_bot:?}");
+    assert!(
+        occluded_left[2] > 180 && occluded_left[0] < 50,
+        "depthTest=true sprite behind cube stays occluded: {occluded_left:?}"
+    );
+
+    if cfg!(target_os = "macos") {
+        for frame in [0, 3] {
+            let (_, cpu) = still_sprite(None, frame, Renderer::Cpu).expect("CPU frame");
+            let (_, gpu) = still_sprite(None, frame, Renderer::Gpu).expect("GPU frame");
+            let db = psnr(&cpu, &gpu);
+            eprintln!("tsx Sprite3D frame {frame} GPU vs CPU: {db:.2} dB");
+            assert!(db >= 40.0, "TSX Sprite3D frame {frame} GPU matches CPU: {db:.2} dB");
+        }
+    }
+
+    let video_with_renderer = |renderer: Renderer, workers: usize| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let hashes = dir.path().join("hashes.txt");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/sprite.tsx");
+        let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+        job.composition = Some("sprite-billboard".to_owned());
+        job.concurrency = Some(workers);
+        job.renderer = renderer;
+        job.frame_hashes = Some(hashes.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        nsh_motion::render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(&hashes).expect("the hash file")
+    };
+    let cpu_one = video_with_renderer(Renderer::Cpu, 1);
+    assert_eq!(cpu_one.lines().count(), 4);
+    assert_eq!(cpu_one, video_with_renderer(Renderer::Cpu, 4), "sprite.tsx CPU 1T == 4T");
+    if cfg!(target_os = "macos") {
+        let gpu_one = video_with_renderer(Renderer::Gpu, 1);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(gpu_one, video_with_renderer(Renderer::Gpu, 4), "sprite.tsx GPU 1T == 4T");
+    }
+
+    for bad in ["neg-size", "nan-pos", "bad-rot", "bad-opacity"] {
+        let err = still_sprite(Some(json!({ "bad": bad })), 0, Renderer::Cpu)
+            .expect_err("invalid Sprite3D prop should fail")
+            .to_string();
+        assert!(err.contains("Sprite3D"), "expected Sprite3D in error for {bad}, got: {err}");
+    }
+}
