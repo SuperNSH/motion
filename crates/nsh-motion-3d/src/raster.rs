@@ -344,7 +344,7 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
         normal = -normal;
     }
     if let Some(opacity) = material.shadow_catcher {
-        let darkness = opacity * (1.0 - drawing.lighting.shadow_visibility(world, normal));
+        let darkness = opacity * (1.0 - drawing.lighting.shadow_mask(world, normal));
         return (darkness > 0.0).then_some([0.0, 0.0, 0.0, darkness]);
     }
     if material.unlit {

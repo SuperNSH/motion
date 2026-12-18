@@ -375,6 +375,47 @@ fn cinema_3d_features_render_with_cpu_gpu_parity_and_determinism() {
     assert_eq!(one, video_hashes("cinema.tsx", "cinema-spin", 4), "cinema 1T == 4T");
 }
 
+#[test]
+fn directional_spot_and_point_lights_each_cast_shadows_with_cpu_gpu_parity_and_determinism() {
+    let shadowed = |props: Option<serde_json::Value>| {
+        still_of("shadows.tsx", props, 0)
+            .expect("renders")
+            .1
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] < 150 && p[1] < 150 && p[2] < 170)
+            .count()
+    };
+    let all = shadowed(None);
+    assert!(all > 400, "every light's shadow darkens the catcher: {all} dark pixels");
+    for (light, props) in [
+        ("point", json!({ "rim": false })),
+        ("second directional", json!({ "second": false })),
+        ("spot", json!({ "spot": false })),
+    ] {
+        let fewer = shadowed(Some(props));
+        assert!(fewer + 60 < all, "opting the {light} light out removes its shadow: {fewer} of {all}");
+    }
+    let error = still_of("shadows.tsx", Some(json!({ "bad": true })), 0).expect_err("castShadow must be a boolean");
+    let message = error.to_string();
+    assert!(message.contains("Light: castShadow must be true or false"), "{message}");
+
+    if let Ok((_, gpu)) = still_with_renderer("shadows.tsx", Renderer::Gpu) {
+        let (_, cpu) = still_with_renderer("shadows.tsx", Renderer::Cpu).expect("CPU renders");
+        let db = psnr(&cpu, &gpu);
+        eprintln!("multi-light shadows GPU vs CPU: {db:.2} dB");
+        assert!(db >= 34.0, "multi-light shadows GPU matches CPU: {db:.2} dB");
+    } else if cfg!(target_os = "macos") {
+        panic!("a Mac has a Metal GPU");
+    }
+
+    let one = video_hashes("shadows.tsx", "shadows-spin", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("shadows.tsx", "shadows-spin", 4), "multi-light shadows 1T == 4T");
+    assert_ne!(one.lines().next(), one.lines().last(), "the turning camera changes the picture");
+}
+
 /// `animated.tsx` and its `slider.gltf`, copied side by side so the fixture's relative `src` resolves inside the
 /// temporary app; the render resolves asset paths from the nearest `nsh.json` directory, the repository here.
 fn animated_fixture() -> (tempfile::TempDir, PathBuf) {

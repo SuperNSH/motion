@@ -11,11 +11,11 @@ use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, TileSamples, WTri, WVertex};
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, LightKind, Material, Object, PostFx, Scene, Ssao, Texture,
-    ToneMapping, check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb,
+    AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, Material, Object, PostFx, Scene, Ssao, Texture, ToneMapping,
+    check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
-use crate::shadow::{DEFAULT_SIZE as DEFAULT_SHADOW_SIZE, ShadowMap};
+use crate::shadow::{self, LightShadow};
 
 pub(crate) const MAX_SIDE: u32 = 8192;
 
@@ -71,14 +71,14 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     let active_dof = scene.dof.filter(Dof::is_active);
     let active_post = scene.post.filter(PostFx::is_active);
     check_lights(&scene.lights)?;
-    let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
+    let shadows = if scene.shadows { shadows(&scene.lights, &triangles, &materials, threads)? } else { Vec::new() };
     let lighting = Lighting::new(
         &scene.lights,
         scene.environment,
         scene.env_map.clone(),
         scene.env_intensity,
         scene.env_rotation,
-        shadow,
+        shadows,
     )?;
     let mut screen = raster::project(&triangles, &materials, view_projection, camera.position, (width, height));
     raster::order(&mut screen);
@@ -610,43 +610,24 @@ pub(crate) fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     (b - a).cross(c - a).normalize_or(Vec3::Y)
 }
 
-fn shadow_map(lights: &[Light], triangles: &[WTri], materials: &[Material], threads: usize) -> Option<ShadowMap> {
-    let light = lights.iter().find(|light| light.kind == LightKind::Directional)?;
+fn shadows(lights: &[Light], triangles: &[WTri], materials: &[Material], threads: usize) -> Result<Vec<LightShadow>> {
     let casters: Vec<([Vec3; 3], Option<Vec4>)> = triangles
         .iter()
         .filter(|tri| tri.casts_shadow)
         .map(|tri| (tri.vertices.map(|vertex| vertex.world), materials[tri.material as usize].clip_plane))
         .collect();
-    if casters.is_empty() {
-        return None;
+    if casters.is_empty() || !lights.iter().any(shadow::casts) {
+        return Ok(Vec::new());
     }
-    let (center, radius) = if let Some(explicit) = light.shadow_bounds {
-        (light.target, explicit.max(1e-3))
-    } else {
-        let catchers = triangles
-            .iter()
-            .filter(|tri| materials[tri.material as usize].shadow_catcher.is_some())
-            .flat_map(|tri| tri.vertices.map(|vertex| vertex.world));
-        let bounds: Vec<Vec3> = casters.iter().flat_map(|(verts, _)| verts.iter().copied()).chain(catchers).collect();
-        let (low, high) = bounds.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| {
-            (low.min(*point), high.max(*point))
-        });
-        let center = (low + high) / 2.0;
-        let radius = bounds.iter().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
-        (center, radius)
-    };
-    let to_light = (light.position - light.target).normalize_or(Vec3::Y);
-    let size = light.shadow_map_size.map_or(DEFAULT_SHADOW_SIZE, |s| s as usize);
-    Some(ShadowMap::build(
-        &casters,
-        to_light,
-        center,
-        radius,
-        size,
-        light.shadow_softness,
-        light.shadow_strength,
-        threads,
-    ))
+    let catchers = triangles
+        .iter()
+        .filter(|tri| materials[tri.material as usize].shadow_catcher.is_some())
+        .flat_map(|tri| tri.vertices.map(|vertex| vertex.world));
+    let (center, radius) = shadow::scene_bounds(casters.iter().flat_map(|(verts, _)| verts.iter().copied()).chain(catchers));
+    Ok(shadow::plan(lights, center, radius)?
+        .into_iter()
+        .map(|plan| LightShadow::rasterize(plan, &casters, threads))
+        .collect())
 }
 
 struct Painted {

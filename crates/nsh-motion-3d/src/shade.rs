@@ -6,7 +6,7 @@ use glam::Vec3;
 use crate::env_map::EnvMap;
 use crate::error::Result;
 use crate::scene::{Environment, Light, LightKind, rect_area_basis};
-use crate::shadow::ShadowMap;
+use crate::shadow::{self, LightShadow};
 
 #[derive(Clone, Copy, Debug)]
 struct RectArea {
@@ -21,9 +21,18 @@ struct RectArea {
 
 #[derive(Clone, Copy, Debug)]
 enum Direct {
-    Sun { to_light: Vec3, radiance: Vec3 },
-    Local { position: Vec3, radiance: Vec3, spot: Option<Spot> },
+    Sun { to_light: Vec3, radiance: Vec3, shadow: Option<usize> },
+    Local { position: Vec3, radiance: Vec3, spot: Option<Spot>, shadow: Option<usize> },
     RectArea(RectArea),
+}
+
+impl Direct {
+    fn shadow(self) -> Option<usize> {
+        match self {
+            Self::Sun { shadow, .. } | Self::Local { shadow, .. } => shadow,
+            Self::RectArea(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,8 +82,7 @@ pub(crate) struct Lighting {
     env_cos: f32,
     env_sin: f32,
     sh: [Vec3; 9],
-    shadow_index: Option<usize>,
-    shadow: Option<ShadowMap>,
+    shadows: Vec<LightShadow>,
 }
 
 impl Lighting {
@@ -84,14 +92,18 @@ impl Lighting {
         env_map: Option<Arc<EnvMap>>,
         env_intensity: f32,
         env_rotation: f32,
-        shadow: Option<ShadowMap>,
+        shadows: Vec<LightShadow>,
     ) -> Result<Self> {
         let mut direct = Vec::new();
         let mut hemispheres = Vec::new();
         let mut ambient = Vec3::ZERO;
-        let mut shadow_index = None;
+        let mut next_shadow = 0;
         for light in lights {
             let radiance = light.color * light.intensity;
+            let shadow = (shadow::casts(light) && next_shadow < shadows.len()).then(|| {
+                next_shadow += 1;
+                next_shadow - 1
+            });
             match light.kind {
                 LightKind::Ambient => ambient += radiance,
                 LightKind::Hemisphere { ground_color } => {
@@ -99,13 +111,12 @@ impl Lighting {
                     hemispheres.push(Hemisphere { up, sky: radiance, ground: ground_color * light.intensity });
                 }
                 LightKind::Directional => {
-                    if shadow_index.is_none() && shadow.is_some() {
-                        shadow_index = Some(direct.len());
-                    }
                     let to_light = (light.position - light.target).normalize_or(Vec3::Y);
-                    direct.push(Direct::Sun { to_light, radiance });
+                    direct.push(Direct::Sun { to_light, radiance, shadow });
                 }
-                LightKind::Point => direct.push(Direct::Local { position: light.position, radiance, spot: None }),
+                LightKind::Point => {
+                    direct.push(Direct::Local { position: light.position, radiance, spot: None, shadow })
+                }
                 LightKind::Spot { cone_degrees } => {
                     let cone = cone_degrees.to_radians();
                     let spot = Spot {
@@ -113,7 +124,7 @@ impl Lighting {
                         cos_outer: cone.cos(),
                         cos_inner: (cone * 0.8).cos(),
                     };
-                    direct.push(Direct::Local { position: light.position, radiance, spot: Some(spot) });
+                    direct.push(Direct::Local { position: light.position, radiance, spot: Some(spot), shadow });
                 }
                 LightKind::RectArea { .. } => {
                     let (right, up, forward, half_width, half_height) = rect_area_basis(light)?;
@@ -139,8 +150,7 @@ impl Lighting {
             env_cos: env_rotation.cos(),
             env_sin: env_rotation.sin(),
             sh: env_map.map_or_else(|| project(environment), |map| map.sh),
-            shadow_index: shadow.as_ref().and(shadow_index),
-            shadow,
+            shadows,
         })
     }
 
@@ -148,11 +158,8 @@ impl Lighting {
         Vec3::new(d.x * self.env_cos - d.z * self.env_sin, d.y, d.x * self.env_sin + d.z * self.env_cos)
     }
 
-    pub(crate) fn shadow_visibility(&self, position: Vec3, normal: Vec3) -> f32 {
-        match (self.shadow_index, &self.shadow) {
-            (Some(_), Some(map)) => map.factor(position, normal),
-            _ => 1.0,
-        }
+    pub(crate) fn shadow_mask(&self, position: Vec3, normal: Vec3) -> f32 {
+        self.shadows.iter().map(|shadow| shadow.factor(position, normal)).product()
     }
 
     pub(crate) fn shade(&self, surface: &Surface, eye: Vec3) -> Vec3 {
@@ -204,7 +211,7 @@ impl Lighting {
         let sheen_atten =
             if has_sheen { 1.0 - 0.15 * sheen * sheen_color.max_element().min(1.0) * rim_factor } else { 1.0 };
         let mut color = Vec3::ZERO;
-        for (index, light) in self.direct.iter().enumerate() {
+        for light in self.direct.iter() {
             if let Direct::RectArea(rect) = *light {
                 let params = ShadePoint {
                     position: surface.position,
@@ -249,10 +256,8 @@ impl Lighting {
             if nl <= 0.0 {
                 continue;
             }
-            let visibility = match (self.shadow_index, &self.shadow) {
-                (Some(shadow_index), Some(map)) if shadow_index == index && surface.receive_shadow => {
-                    map.factor(surface.position, normal)
-                }
+            let visibility = match light.shadow() {
+                Some(slot) if surface.receive_shadow => self.shadows[slot].factor(surface.position, normal),
                 _ => 1.0,
             };
             if visibility <= 0.0 {
@@ -390,8 +395,8 @@ impl Lighting {
 
 fn direct_terms(light: &Direct, position: Vec3) -> Option<(Vec3, Vec3)> {
     match *light {
-        Direct::Sun { to_light, radiance } => Some((to_light, radiance)),
-        Direct::Local { position: source, radiance, spot } => {
+        Direct::Sun { to_light, radiance, .. } => Some((to_light, radiance)),
+        Direct::Local { position: source, radiance, spot, .. } => {
             let offset = source - position;
             let distance2 = offset.length_squared().max(1e-4);
             let to_light = offset / distance2.sqrt();

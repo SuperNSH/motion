@@ -765,6 +765,7 @@ fn light(value: &Value) -> Result<Light> {
         Some(v) => Some(positive(Some(v), "light shadowBounds")?),
         None => None,
     };
+    let cast_shadow = flag(fields.get("castShadow"), "castShadow", true)?;
     let parsed = Light {
         kind,
         color,
@@ -775,6 +776,7 @@ fn light(value: &Value) -> Result<Light> {
         shadow_softness,
         shadow_strength,
         shadow_bounds,
+        cast_shadow,
     };
     if matches!(parsed.kind, LightKind::RectArea { .. }) {
         rect_area_basis(&parsed).map_err(|error| {
@@ -1679,7 +1681,8 @@ mod tests {
                 "shadows":true,
                 "lights":[
                     {{"type":"hemisphere","color":[0.4,0.6,1],"groundColor":[0.2,0.1,0.05],"intensity":0.8,"position":[0,1,0],"target":[0,0,0]}},
-                    {{"type":"directional","color":[1,1,1],"intensity":2,"position":[2,4,2],"target":[0,0,0],"shadowMapSize":512,"shadowSoftness":1.5,"shadowStrength":0.7,"shadowBounds":6}}
+                    {{"type":"directional","color":[1,1,1],"intensity":2,"position":[2,4,2],"target":[0,0,0],"shadowMapSize":512,"shadowSoftness":1.5,"shadowStrength":0.7,"shadowBounds":6}},
+                    {{"type":"point","color":[1,1,1],"intensity":3,"position":[-2,2,1],"target":[0,0,0],"castShadow":false}}
                 ],
                 "objects":[
                     {{
@@ -1716,12 +1719,20 @@ mod tests {
         let mut assets = RecordingAssets { svg_calls: Vec::new(), scene_calls: Vec::new() };
         let scene = parse_scene(&json, &mut assets)?;
         assert!((scene.env_intensity - 0.4).abs() < 1e-6);
-        assert_eq!(scene.lights.len(), 2);
+        assert_eq!(scene.lights.len(), 3);
         assert!(matches!(scene.lights[0].kind, LightKind::Hemisphere { .. }));
         assert_eq!(scene.lights[1].shadow_map_size, Some(512));
         assert!((scene.lights[1].shadow_softness - 1.5).abs() < 1e-6);
         assert!((scene.lights[1].shadow_strength - 0.7).abs() < 1e-6);
         assert_eq!(scene.lights[1].shadow_bounds, Some(6.0));
+        assert!(scene.lights[1].cast_shadow, "castShadow defaults to true");
+        assert!(!scene.lights[2].cast_shadow);
+        let bad = json.replace("\"castShadow\":false", "\"castShadow\":\"no\"");
+        let message = parse_scene(&bad, &mut RecordingAssets { svg_calls: Vec::new(), scene_calls: Vec::new() })
+            .err()
+            .map(|error| error.message().to_owned())
+            .unwrap_or_default();
+        assert!(message.starts_with("Light: castShadow must be true or false"), "{message}");
 
         assert_eq!(assets.svg_calls.len(), 1);
         assert_eq!(assets.svg_calls[0].width, 64);
