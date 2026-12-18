@@ -1631,3 +1631,81 @@ fn reactive_anisotropy_renders_with_cpu_gpu_parity_and_determinism() {
         assert!(msg.contains(expected), "expected {expected} for {mode}, got: {msg}");
     }
 }
+
+#[test]
+fn reactive_iridescence_renders_with_cpu_gpu_parity_and_determinism() {
+    let still_mat = |composition: &str, props: Option<serde_json::Value>, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("iridescence.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/iridescence.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some(composition.to_owned());
+        job.props = props;
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (w, off) = still_mat("irid", None, 0, Renderer::Cpu).expect("CPU irid frame 0");
+    let (_, nm_200) = still_mat("irid", None, 1, Renderer::Cpu).expect("CPU irid frame 1");
+    let (_, nm_400) = still_mat("irid", None, 2, Renderer::Cpu).expect("CPU irid frame 2");
+    let (_, nm_500) = still_mat("irid", None, 3, Renderer::Cpu).expect("CPU irid frame 3");
+    assert_ne!(off, nm_400, "reactive iridescence changes image");
+    assert_ne!(nm_200, nm_500, "reactive iridescenceThickness changes image");
+
+    let chroma = |p: [u8; 4]| {
+        let sum = (f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])).max(1.0);
+        [f32::from(p[0]) / sum, f32::from(p[1]) / sum, f32::from(p[2]) / sum]
+    };
+    let chroma_dist = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
+    let base_shift = chroma_dist(chroma(pixel_at(w, &off, 80, 80)), chroma(pixel_at(w, &off, 124, 80)));
+    let irid_shift = chroma_dist(chroma(pixel_at(w, &nm_400, 80, 80)), chroma(pixel_at(w, &nm_400, 124, 80)));
+    assert!(
+        irid_shift > base_shift + 0.08,
+        "iridescence increases center-to-rim hue shift: base={base_shift:.3}, irid={irid_shift:.3}"
+    );
+
+    let (_, base) = still_mat("baseline", Some(json!({ "mode": "default" })), 0, Renderer::Cpu).expect("baseline");
+    let (_, zero) = still_mat("baseline", Some(json!({ "mode": "explicit-zero" })), 0, Renderer::Cpu).expect("zero");
+    assert_eq!(base, zero, "iridescence=0 matches baseline bit-identically");
+
+    match still_mat("irid", None, 2, Renderer::Gpu) {
+        Ok((_, gpu)) => {
+            let db = psnr(&nm_400, &gpu);
+            assert!(db >= 45.0, "TSX iridescence GPU matches CPU: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    }
+
+    let one = video_hashes("iridescence.tsx", "irid", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("iridescence.tsx", "irid", 4), "TSX irid CPU 1T == 4T");
+    if cfg!(target_os = "macos") {
+        let gpu_hashes = |workers: usize| {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let hashes = dir.path().join("hashes.txt");
+            let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/iridescence.tsx");
+            let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+            job.composition = Some("irid".to_owned());
+            job.concurrency = Some(workers);
+            job.renderer = Renderer::Gpu;
+            job.frame_hashes = Some(hashes.clone());
+            job.hardware = nsh_media::Hardware::Software;
+            nsh_motion::render(&job, |_| {}).expect("renders");
+            std::fs::read_to_string(&hashes).expect("the hash file")
+        };
+        let gpu_one = gpu_hashes(1);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(gpu_one, gpu_hashes(4), "TSX irid GPU 1T == 4T");
+    }
+
+    for (mode, expected) in
+        [("bad-iridescence", "iridescence"), ("bad-ior", "iridescenceIor"), ("bad-thickness", "iridescenceThickness")]
+    {
+        let err = still_in("iridescence.tsx", Some("baseline"), Some(json!({ "mode": mode })), 0)
+            .expect_err("invalid iridescence should fail");
+        let msg = err.to_string();
+        assert!(msg.contains(expected), "expected {expected} for {mode}, got: {msg}");
+    }
+}

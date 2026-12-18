@@ -438,6 +438,9 @@ pub struct Material {
     pub toon_steps: u32,
     pub anisotropy: f32,
     pub anisotropy_rotation: f32,
+    pub iridescence: f32,
+    pub iridescence_ior: f32,
+    pub iridescence_thickness: f32,
     pub emissive: Vec3,
     pub wireframe: bool,
     pub flat_shading: bool,
@@ -478,6 +481,9 @@ impl Default for Material {
             toon_steps: 0,
             anisotropy: 0.0,
             anisotropy_rotation: 0.0,
+            iridescence: 0.0,
+            iridescence_ior: 1.3,
+            iridescence_thickness: 380.0,
             emissive: Vec3::ZERO,
             wireframe: false,
             flat_shading: false,
@@ -552,6 +558,21 @@ impl Material {
             return Err(Error::new(format!(
                 "material anisotropyRotation must be a finite number, not {}",
                 self.anisotropy_rotation
+            )));
+        }
+        if !self.iridescence.is_finite() || !(0.0..=1.0).contains(&self.iridescence) {
+            return Err(Error::new(format!("material iridescence must be from 0 to 1, not {}", self.iridescence)));
+        }
+        if !self.iridescence_ior.is_finite() || !(1.0..=2.5).contains(&self.iridescence_ior) {
+            return Err(Error::new(format!(
+                "material iridescenceIor must be from 1 to 2.5, not {}",
+                self.iridescence_ior
+            )));
+        }
+        if !self.iridescence_thickness.is_finite() || !(0.0..=1200.0).contains(&self.iridescence_thickness) {
+            return Err(Error::new(format!(
+                "material iridescenceThickness must be from 0 to 1200, not {}",
+                self.iridescence_thickness
             )));
         }
         for (slot, texture) in [

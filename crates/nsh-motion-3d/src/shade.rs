@@ -54,6 +54,9 @@ pub(crate) struct Surface {
     pub toon_steps: u32,
     pub anisotropy: f32,
     pub anisotropy_rotation: f32,
+    pub iridescence: f32,
+    pub iridescence_ior: f32,
+    pub iridescence_thickness: f32,
     pub emissive: Vec3,
     pub ao: f32,
     pub receive_shadow: bool,
@@ -193,6 +196,10 @@ impl Lighting {
         } else {
             (alpha, alpha, Vec3::X, Vec3::Y, 0.0, 0.0)
         };
+        let iridescence = surface.iridescence.clamp(0.0, 1.0);
+        let has_iridescence = iridescence > 0.0;
+        let irid_ior = surface.iridescence_ior.clamp(1.0, 2.5);
+        let irid_thickness = surface.iridescence_thickness.clamp(0.0, 1200.0);
         let rim_factor = if has_sheen { (1.0 - nv).powi(3) } else { 0.0 };
         let sheen_atten =
             if has_sheen { 1.0 - 0.15 * sheen * sheen_color.max_element().min(1.0) * rim_factor } else { 1.0 };
@@ -228,6 +235,9 @@ impl Lighting {
                     bitangent,
                     tv,
                     bv,
+                    iridescence,
+                    irid_ior,
+                    irid_thickness,
                 };
                 color += shade_rect_area(rect, params);
                 continue;
@@ -253,7 +263,12 @@ impl Lighting {
             let vh = view.dot(half).max(0.0);
             let f_pow5 = (1.0 - vh).powi(5);
             if !is_toon && !has_sheen {
-                let fresnel = f0 + (Vec3::ONE - f0) * f_pow5;
+                let base_fresnel = f0 + (Vec3::ONE - f0) * f_pow5;
+                let fresnel = if has_iridescence {
+                    base_fresnel.lerp(eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence)
+                } else {
+                    base_fresnel
+                };
                 let ndf_vis = if has_aniso {
                     ggx_aniso(at, ab, tangent.dot(half), bitangent.dot(half), nh)
                         * smith_aniso(at, ab, tv, bv, tangent.dot(to_light), bitangent.dot(to_light), nv, nl)
@@ -275,7 +290,11 @@ impl Lighting {
                 let gloss = ((0.8 - roughness) / 0.8).clamp(0.0, 1.0);
                 let spec_edge = 1.0 - 0.04 - roughness * 0.08;
                 let cel_spec = smoothstep(spec_edge - 0.008, spec_edge + 0.008, nh) * smoothstep(0.0, 0.05, nl);
-                let specular = Vec3::splat(0.4).lerp(surface.albedo, surface.metalness) * (cel_spec * gloss);
+                let mut spec_base = Vec3::splat(0.4).lerp(surface.albedo, surface.metalness);
+                if has_iridescence {
+                    spec_base = spec_base.lerp(eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
+                }
+                let specular = spec_base * (cel_spec * gloss);
                 let mut contrib = diffuse + specular;
                 if has_sheen {
                     let sheen_direct =
@@ -289,7 +308,12 @@ impl Lighting {
                 }
                 color += contrib * radiance * visibility;
             } else {
-                let fresnel = f0 + (Vec3::ONE - f0) * f_pow5;
+                let base_fresnel = f0 + (Vec3::ONE - f0) * f_pow5;
+                let fresnel = if has_iridescence {
+                    base_fresnel.lerp(eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence)
+                } else {
+                    base_fresnel
+                };
                 let ndf_vis = if has_aniso {
                     ggx_aniso(at, ab, tangent.dot(half), bitangent.dot(half), nh)
                         * smith_aniso(at, ab, tv, bv, tangent.dot(to_light), bitangent.dot(to_light), nv, nl)
@@ -321,7 +345,11 @@ impl Lighting {
             let env_scale = self.env_intensity;
             let env_normal = self.rotate_env(normal);
             let diffuse_light = irradiance(&self.sh, env_normal).max(Vec3::ZERO) / PI * env_scale;
-            let fss_ess = f0 * brdf.x + Vec3::splat(brdf.y);
+            let mut fss_ess = f0 * brdf.x + Vec3::splat(brdf.y);
+            if has_iridescence {
+                let irid_f = eval_iridescence(1.0, irid_ior, nv, irid_thickness, f0);
+                fss_ess = fss_ess.lerp(irid_f * ess, iridescence);
+            }
             let ems = 1.0 - ess;
             let favg = f0 + (Vec3::ONE - f0) / 21.0;
             let fms = fss_ess * favg / (Vec3::ONE - ems * favg).max(Vec3::splat(1e-4));
@@ -356,7 +384,7 @@ impl Lighting {
             ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
         }
         let out = color + ibl * surface.ao + surface.emissive;
-        if (has_sheen || is_toon || has_aniso) && !out.is_finite() { Vec3::ZERO } else { out }
+        if (has_sheen || is_toon || has_aniso || has_iridescence) && !out.is_finite() { Vec3::ZERO } else { out }
     }
 }
 
@@ -409,6 +437,9 @@ struct ShadePoint {
     bitangent: Vec3,
     tv: f32,
     bv: f32,
+    iridescence: f32,
+    irid_ior: f32,
+    irid_thickness: f32,
 }
 
 fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
@@ -471,11 +502,17 @@ fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
     let f_diff_pow5 = (1.0 - vh_diff).powi(5);
     let is_toon = s.toon_steps >= 2;
     let has_sheen = s.sheen > 0.0;
+    let has_iridescence = s.iridescence > 0.0;
     let mut diffuse = if is_toon {
         let q_ff = quantize_toon(form_factor, s.toon_steps as f32);
         (Vec3::ONE - s.f0) * (s.diffuse_albedo / PI) * q_ff
     } else {
-        let fresnel_diff = s.f0 + (Vec3::ONE - s.f0) * f_diff_pow5;
+        let base_fresnel_diff = s.f0 + (Vec3::ONE - s.f0) * f_diff_pow5;
+        let fresnel_diff = if has_iridescence {
+            base_fresnel_diff.lerp(eval_iridescence(1.0, s.irid_ior, vh_diff, s.irid_thickness, s.f0), s.iridescence)
+        } else {
+            base_fresnel_diff
+        };
         (Vec3::ONE - fresnel_diff) * (s.diffuse_albedo / PI) * form_factor
     };
     if has_sheen {
@@ -509,7 +546,12 @@ fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
         let vh = s.view.dot(half).max(0.0);
         let f_pow5 = (1.0 - vh).powi(5);
         if !is_toon && !has_sheen {
-            let fresnel = s.f0 + (Vec3::ONE - s.f0) * f_pow5;
+            let base_fresnel = s.f0 + (Vec3::ONE - s.f0) * f_pow5;
+            let fresnel = if has_iridescence {
+                base_fresnel.lerp(eval_iridescence(1.0, s.irid_ior, vh, s.irid_thickness, s.f0), s.iridescence)
+            } else {
+                base_fresnel
+            };
             let radius = (area * cos_l / PI).sqrt();
             let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
             let spec_norm = (s.alpha / (s.alpha + alpha_area)).powi(2);
@@ -531,7 +573,12 @@ fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
             let gloss = ((0.8 - s.roughness) / 0.8).clamp(0.0, 1.0);
             let spec_edge = 1.0 - 0.04 - s.roughness * 0.08;
             let cel_spec = smoothstep(spec_edge - 0.008, spec_edge + 0.008, nh) * smoothstep(0.0, 0.05, nl);
-            let mut base_spec = Vec3::splat(0.4).lerp(s.albedo, s.metalness) * (cel_spec * gloss * solid_angle);
+            let mut spec_base = Vec3::splat(0.4).lerp(s.albedo, s.metalness);
+            if has_iridescence {
+                spec_base =
+                    spec_base.lerp(eval_iridescence(1.0, s.irid_ior, vh, s.irid_thickness, s.f0), s.iridescence);
+            }
+            let mut base_spec = spec_base * (cel_spec * gloss * solid_angle);
             if has_sheen {
                 base_spec = base_spec * s.sheen_atten
                     + s.sheen_tint * (charlie_d(nh, s.sheen_inv_alpha) * sheen_vis(nl, s.nv) * solid_angle * nl);
@@ -547,7 +594,12 @@ fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
             }
             specular_total = base_spec;
         } else {
-            let fresnel = s.f0 + (Vec3::ONE - s.f0) * f_pow5;
+            let base_fresnel = s.f0 + (Vec3::ONE - s.f0) * f_pow5;
+            let fresnel = if has_iridescence {
+                base_fresnel.lerp(eval_iridescence(1.0, s.irid_ior, vh, s.irid_thickness, s.f0), s.iridescence)
+            } else {
+                base_fresnel
+            };
             let radius = (area * cos_l / PI).sqrt();
             let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
             let spec_norm = (s.alpha / (s.alpha + alpha_area)).powi(2);
@@ -585,6 +637,81 @@ fn sheen_vis(nl: f32, nv: f32) -> f32 {
 
 fn quantize_toon(value: f32, steps: f32) -> f32 {
     if value <= 0.0 { 0.0 } else { (value.clamp(0.0, 1.0) * steps).ceil().min(steps) / steps }
+}
+
+fn ior_to_fresnel0(transmitted_ior: f32, incident_ior: f32) -> f32 {
+    let r = (transmitted_ior - incident_ior) / (transmitted_ior + incident_ior);
+    r * r
+}
+
+fn ior_to_fresnel0_vec(transmitted_ior: Vec3, incident_ior: f32) -> Vec3 {
+    let r = (transmitted_ior - Vec3::splat(incident_ior)) / (transmitted_ior + Vec3::splat(incident_ior));
+    r * r
+}
+
+fn fresnel0_to_ior(fresnel0: Vec3) -> Vec3 {
+    let sqrt_f0 = fresnel0.clamp(Vec3::ZERO, Vec3::splat(0.9999)).map(f32::sqrt);
+    (Vec3::ONE + sqrt_f0) / (Vec3::ONE - sqrt_f0)
+}
+
+fn eval_sensitivity(opd: f32, shift: Vec3) -> Vec3 {
+    let phase = 2.0 * PI * opd * 1.0e-9;
+    let val = Vec3::new(5.4856e-13, 4.4201e-13, 5.2481e-13);
+    let pos = Vec3::new(1.6810e+06, 1.7953e+06, 2.2084e+06);
+    let var = Vec3::new(4.3278e+09, 9.3046e+09, 6.6121e+09);
+    let mut xyz = val
+        * (2.0 * PI * var).map(f32::sqrt)
+        * (pos * phase + shift).map(f32::cos)
+        * (-phase * phase * var).map(f32::exp);
+    xyz.x += 9.7470e-14
+        * (2.0 * PI * 4.5282e+09_f32).sqrt()
+        * (2.2399e+06 * phase + shift.x).cos()
+        * (-4.5282e+09 * phase * phase).exp();
+    xyz /= 1.0685e-7;
+    Vec3::new(
+        Vec3::new(3.240_454_2, -1.537_138_5, -0.498_531_4).dot(xyz),
+        Vec3::new(-0.969_266, 1.876_010_8, 0.041_556_0).dot(xyz),
+        Vec3::new(0.055_643_4, -0.204_025_9, 1.057_225_2).dot(xyz),
+    )
+}
+
+fn eval_iridescence(outside_ior: f32, eta2: f32, cos_theta1: f32, thickness_nm: f32, base_f0: Vec3) -> Vec3 {
+    let cos_t1 = cos_theta1.clamp(0.0, 1.0);
+    let thickness = thickness_nm.clamp(0.0, 1200.0);
+    let irid_ior = outside_ior + (eta2.max(1.0) - outside_ior) * smoothstep(0.0, 0.03, thickness);
+    let sin_t2_sq = (outside_ior / irid_ior) * (outside_ior / irid_ior) * (1.0 - cos_t1 * cos_t1);
+    let cos_t2_sq = 1.0 - sin_t2_sq;
+    if cos_t2_sq < 0.0 {
+        return Vec3::ONE;
+    }
+    let cos_t2 = cos_t2_sq.sqrt();
+    let r0 = ior_to_fresnel0(irid_ior, outside_ior);
+    let r12 = r0 + (1.0 - r0) * (1.0 - cos_t1).powi(5);
+    let t121 = 1.0 - r12;
+    let phi12 = if irid_ior < outside_ior { PI } else { 0.0 };
+    let phi21 = PI - phi12;
+    let base_ior = fresnel0_to_ior(base_f0);
+    let r1 = ior_to_fresnel0_vec(base_ior, irid_ior);
+    let r23 = r1 + (Vec3::ONE - r1) * (1.0 - cos_t2).powi(5);
+    let phi23 = Vec3::new(
+        if base_ior.x < irid_ior { PI } else { 0.0 },
+        if base_ior.y < irid_ior { PI } else { 0.0 },
+        if base_ior.z < irid_ior { PI } else { 0.0 },
+    );
+    let opd = 2.0 * irid_ior * thickness * cos_t2;
+    let phi = Vec3::splat(phi21) + phi23;
+    let r123 = (r12 * r23).clamp(Vec3::splat(1e-5), Vec3::splat(0.9999));
+    let sqrt_r123 = r123.map(f32::sqrt);
+    let rs = (t121 * t121) * r23 / (Vec3::ONE - r123);
+    let mut out = Vec3::splat(r12) + rs;
+    let mut cm = rs - Vec3::splat(t121);
+    for m in [1.0_f32, 2.0_f32] {
+        cm *= sqrt_r123;
+        let sm = 2.0 * eval_sensitivity(m * opd, m * phi);
+        out += cm * sm;
+    }
+    let clamped = out.clamp(Vec3::ZERO, Vec3::ONE);
+    if clamped.is_finite() { clamped } else { Vec3::ZERO }
 }
 
 fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {

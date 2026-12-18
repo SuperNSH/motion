@@ -33,6 +33,7 @@ struct Draw {
     surface: vec4f,
     coat: vec4f,
     sheen: vec4f,
+    iridescence: vec4f,
     uv_repeat_0: vec4f,
     uv_repeat_1: vec4f,
     uv_xform_albedo: vec4f,
@@ -44,7 +45,7 @@ struct Draw {
     clip_plane: vec4f,
     transmission: vec4f,
     attenuation: vec4f,
-    aniso: vec4f;
+    aniso: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -575,6 +576,80 @@ fn quantize_toon(value: f32, steps: f32) -> f32 {
     return min(ceil(clamp(value, 0.0, 1.0) * steps), steps) / steps;
 }
 
+fn ior_to_fresnel0(transmitted_ior: f32, incident_ior: f32) -> f32 {
+    let r = (transmitted_ior - incident_ior) / (transmitted_ior + incident_ior);
+    return r * r;
+}
+
+fn ior_to_fresnel0_vec(transmitted_ior: vec3f, incident_ior: f32) -> vec3f {
+    let r = (transmitted_ior - vec3f(incident_ior)) / (transmitted_ior + vec3f(incident_ior));
+    return r * r;
+}
+
+fn fresnel0_to_ior(fresnel0: vec3f) -> vec3f {
+    let sqrt_f0 = sqrt(clamp(fresnel0, vec3f(0.0), vec3f(0.9999)));
+    return (vec3f(1.0) + sqrt_f0) / (vec3f(1.0) - sqrt_f0);
+}
+
+fn eval_sensitivity(opd: f32, shift: vec3f) -> vec3f {
+    let phase = 2.0 * PI * opd * 1.0e-9;
+    let val = vec3f(5.4856e-13, 4.4201e-13, 5.2481e-13);
+    let pos = vec3f(1.6810e+06, 1.7953e+06, 2.2084e+06);
+    let variance = vec3f(4.3278e+09, 9.3046e+09, 6.6121e+09);
+    var xyz = val
+        * sqrt(2.0 * PI * variance)
+        * cos(pos * phase + shift)
+        * exp(-phase * phase * variance);
+    xyz.x += 9.7470e-14
+        * sqrt(2.0 * PI * 4.5282e+09)
+        * cos(2.2399e+06 * phase + shift.x)
+        * exp(-4.5282e+09 * phase * phase);
+    xyz = xyz / 1.0685e-7;
+    return vec3f(
+        dot(vec3f(3.2404542, -1.5371385, -0.4985314), xyz),
+        dot(vec3f(-0.9692660, 1.8760108, 0.0415560), xyz),
+        dot(vec3f(0.0556434, -0.2040259, 1.0572252), xyz),
+    );
+}
+
+fn eval_iridescence(outside_ior: f32, eta2: f32, cos_theta1: f32, thickness_nm: f32, base_f0: vec3f) -> vec3f {
+    let cos_t1 = clamp(cos_theta1, 0.0, 1.0);
+    let thickness = clamp(thickness_nm, 0.0, 1200.0);
+    let irid_ior = outside_ior + (max(eta2, 1.0) - outside_ior) * smoothstep_clamped(0.0, 0.03, thickness);
+    let ratio = outside_ior / irid_ior;
+    let sin_t2_sq = ratio * ratio * (1.0 - cos_t1 * cos_t1);
+    let cos_t2_sq = 1.0 - sin_t2_sq;
+    if cos_t2_sq < 0.0 {
+        return vec3f(1.0);
+    }
+    let cos_t2 = sqrt(cos_t2_sq);
+    let r0 = ior_to_fresnel0(irid_ior, outside_ior);
+    let r12 = r0 + (1.0 - r0) * pow5(1.0 - cos_t1);
+    let t121 = 1.0 - r12;
+    let phi12 = select(0.0, PI, irid_ior < outside_ior);
+    let phi21 = PI - phi12;
+    let base_ior = fresnel0_to_ior(base_f0);
+    let r1 = ior_to_fresnel0_vec(base_ior, irid_ior);
+    let r23 = r1 + (vec3f(1.0) - r1) * pow5(1.0 - cos_t2);
+    let phi23 = vec3f(
+        select(0.0, PI, base_ior.x < irid_ior),
+        select(0.0, PI, base_ior.y < irid_ior),
+        select(0.0, PI, base_ior.z < irid_ior),
+    );
+    let opd = 2.0 * irid_ior * thickness * cos_t2;
+    let phi = vec3f(phi21) + phi23;
+    let r123 = clamp(r12 * r23, vec3f(1e-5), vec3f(0.9999));
+    let sqrt_r123 = sqrt(r123);
+    let rs = (t121 * t121) * r23 / (vec3f(1.0) - r123);
+    var out = vec3f(r12) + rs;
+    var cm = rs - vec3f(t121);
+    cm *= sqrt_r123;
+    out += cm * (2.0 * eval_sensitivity(opd, phi));
+    cm *= sqrt_r123;
+    out += cm * (2.0 * eval_sensitivity(2.0 * opd, 2.0 * phi));
+    return clamp(out, vec3f(0.0), vec3f(1.0));
+}
+
 fn shade_rect_area(
     light: Light,
     position: vec3f,
@@ -609,6 +684,9 @@ fn shade_rect_area(
     bitangent: vec3f,
     tv: f32,
     bv: f32,
+    iridescence: f32,
+    irid_ior: f32,
+    irid_thickness: f32,
 ) -> vec3f {
     let light_pos = light.vector.xyz;
     let right = light.axis.xyz;
@@ -687,12 +765,16 @@ fn shade_rect_area(
     let f_diff_pow5 = pow5(1.0 - vh_diff);
     let is_toon = toon_steps >= 2u;
     let has_sheen = sheen > 0.0;
+    let has_iridescence = iridescence > 0.0;
     var diffuse = vec3f(0.0);
     if is_toon {
         let q_ff = quantize_toon(form_factor, f32(toon_steps));
         diffuse = (vec3f(1.0) - f0) * diffuse_div_pi * q_ff;
     } else {
-        let fresnel_diff = f0 + (vec3f(1.0) - f0) * f_diff_pow5;
+        var fresnel_diff = f0 + (vec3f(1.0) - f0) * f_diff_pow5;
+        if has_iridescence {
+            fresnel_diff = mix(fresnel_diff, eval_iridescence(1.0, irid_ior, vh_diff, irid_thickness, f0), iridescence);
+        }
         diffuse = (vec3f(1.0) - fresnel_diff) * diffuse_div_pi * form_factor;
     }
     if has_sheen {
@@ -731,7 +813,10 @@ fn shade_rect_area(
         let vh = max(dot(view, half_vector), 0.0);
         let f_pow5 = pow5(1.0 - vh);
         if !is_toon && !has_sheen {
-            let fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            var fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            if has_iridescence {
+                fresnel = mix(fresnel, eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
+            }
             let radius = sqrt(area * cos_l / PI);
             let alpha_area = radius / (2.0 * dist * sqrt(max(vh, 0.1)));
             let norm_ratio = alpha / (alpha + alpha_area);
@@ -755,7 +840,11 @@ fn shade_rect_area(
             let gloss = clamp((0.8 - roughness) / 0.8, 0.0, 1.0);
             let spec_edge = 1.0 - 0.04 - roughness * 0.08;
             let cel_spec = smoothstep_clamped(spec_edge - 0.008, spec_edge + 0.008, nh) * smoothstep_clamped(0.0, 0.05, nl);
-            var base_spec = mix(vec3f(0.4), albedo, metalness) * (cel_spec * gloss * solid_angle);
+            var spec_base = mix(vec3f(0.4), albedo, metalness);
+            if has_iridescence {
+                spec_base = mix(spec_base, eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
+            }
+            var base_spec = spec_base * (cel_spec * gloss * solid_angle);
             if has_sheen {
                 base_spec = base_spec * sheen_atten
                     + sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) * solid_angle * nl);
@@ -772,7 +861,10 @@ fn shade_rect_area(
             }
             specular_total = base_spec;
         } else {
-            let fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            var fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            if has_iridescence {
+                fresnel = mix(fresnel, eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
+            }
             let radius = sqrt(area * cos_l / PI);
             let alpha_area = radius / (2.0 * dist * sqrt(max(vh, 0.1)));
             let norm_ratio = alpha / (alpha + alpha_area);
@@ -814,6 +906,9 @@ fn shade(
     anisotropy_raw: f32,
     aniso_cos: f32,
     aniso_sin: f32,
+    iridescence_raw: f32,
+    irid_ior_raw: f32,
+    irid_thickness_raw: f32,
     emissive: vec3f,
     ao: f32,
     receive: bool,
@@ -883,6 +978,10 @@ fn shade(
         tv = dot(tangent, view);
         bv = dot(bitangent, view);
     }
+    let iridescence = clamp(iridescence_raw, 0.0, 1.0);
+    let has_iridescence = iridescence > 0.0;
+    let irid_ior = clamp(irid_ior_raw, 1.0, 2.5);
+    let irid_thickness = clamp(irid_thickness_raw, 0.0, 1200.0);
     var color = vec3f(0.0);
     var indirect_diffuse = frame.ambient.xyz;
     for (var index = 0u; index < frame.info.x; index++) {
@@ -922,6 +1021,9 @@ fn shade(
                 bitangent,
                 tv,
                 bv,
+                iridescence,
+                irid_ior,
+                irid_thickness,
             );
             continue;
         }
@@ -961,7 +1063,10 @@ fn shade(
         let vh = max(dot(view, half_vector), 0.0);
         let f_pow5 = pow5(1.0 - vh);
         if !is_toon && !has_sheen {
-            let fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            var fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            if has_iridescence {
+                fresnel = mix(fresnel, eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
+            }
             var ndf_vis = ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2);
             if has_aniso {
                 ndf_vis = ggx_aniso(at, ab, dot(tangent, half_vector), dot(bitangent, half_vector), nh)
@@ -983,7 +1088,11 @@ fn shade(
             let gloss = clamp((0.8 - roughness) / 0.8, 0.0, 1.0);
             let spec_edge = 1.0 - 0.04 - roughness * 0.08;
             let cel_spec = smoothstep_clamped(spec_edge - 0.008, spec_edge + 0.008, nh) * smoothstep_clamped(0.0, 0.05, nl);
-            let specular = mix(vec3f(0.4), albedo, metalness) * (cel_spec * gloss);
+            var spec_base = mix(vec3f(0.4), albedo, metalness);
+            if has_iridescence {
+                spec_base = mix(spec_base, eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
+            }
+            let specular = spec_base * (cel_spec * gloss);
             var contrib = diffuse + specular;
             if has_sheen {
                 let sheen_direct = sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + 0.25 * rim_factor / PI);
@@ -997,7 +1106,10 @@ fn shade(
             }
             color += contrib * radiance * visibility;
         } else {
-            let fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            var fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+            if has_iridescence {
+                fresnel = mix(fresnel, eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
+            }
             var ndf_vis = ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2);
             if has_aniso {
                 ndf_vis = ggx_aniso(at, ab, dot(tangent, half_vector), dot(bitangent, half_vector), nh)
@@ -1025,7 +1137,11 @@ fn shade(
     if frame.info.y != 3u && env_scale > 0.0 {
         let env_normal = rotate_env(normal);
         let diffuse_light = max(irradiance_div_pi(env_normal), vec3f(0.0)) * env_scale;
-        let fss_ess = f0 * brdf.x + vec3f(brdf.y);
+        var fss_ess = f0 * brdf.x + vec3f(brdf.y);
+        if has_iridescence {
+            let irid_f = eval_iridescence(1.0, irid_ior, nv, irid_thickness, f0);
+            fss_ess = mix(fss_ess, irid_f * ess, iridescence);
+        }
         let ems = 1.0 - ess;
         let favg = f0 + (vec3f(1.0) - f0) / 21.0;
         let fms = fss_ess * favg / max(vec3f(1.0) - ems * favg, vec3f(1e-4));
@@ -1062,7 +1178,7 @@ fn shade(
         ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
     }
     let out = color + ibl * ao + emissive;
-    if has_sheen || is_toon || has_aniso {
+    if has_sheen || is_toon || has_aniso || has_iridescence {
         return max(out, vec3f(0.0));
     }
     return out;
@@ -1139,6 +1255,9 @@ fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
         draw.aniso.x,
         draw.aniso.y,
         draw.aniso.z,
+        draw.iridescence.x,
+        draw.iridescence.y,
+        draw.iridescence.z,
         draw.emissive.xyz,
         1.0,
         receive,
@@ -1211,6 +1330,9 @@ fn shade_no_coat(
                 vec3f(0.0, 1.0, 0.0),
                 0.0,
                 0.0,
+                0.0,
+                1.3,
+                380.0,
             );
             continue;
         }
@@ -1330,6 +1452,9 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
         draw.aniso.x,
         draw.aniso.y,
         draw.aniso.z,
+        draw.iridescence.x,
+        draw.iridescence.y,
+        draw.iridescence.z,
         draw.emissive.xyz,
         1.0,
         receive,
@@ -1414,6 +1539,9 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
         draw.aniso.x,
         draw.aniso.y,
         draw.aniso.z,
+        draw.iridescence.x,
+        draw.iridescence.y,
+        draw.iridescence.z,
         draw.emissive.xyz,
         1.0,
         receive,
@@ -1605,6 +1733,9 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
             draw.aniso.x,
             draw.aniso.y,
             draw.aniso.z,
+            draw.iridescence.x,
+            draw.iridescence.y,
+            draw.iridescence.z,
             emissive,
             ao,
             receive,

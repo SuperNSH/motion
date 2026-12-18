@@ -2265,3 +2265,145 @@ fn anisotropy_matches_cpu_and_stays_deterministic() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn iridescence_matches_cpu_and_is_deterministic_on_gpu() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let make_scene = |objects: Vec<Object>, env: Environment| -> Scene {
+        let mut scene = Scene::default();
+        scene.environment = env;
+        scene.tone_mapping = ToneMapping::Aces;
+        scene.antialias = 4;
+        scene.camera.position = Vec3::new(0.0, 0.2, 4.4);
+        scene.camera.target = Vec3::ZERO;
+        scene.background = Some(Vec4::new(0.02, 0.03, 0.05, 1.0));
+        scene.lights = vec![
+            light(LightKind::Directional, Vec3::new(0.4, 0.6, 4.0), 1.8, Vec3::ONE),
+            light(LightKind::Ambient, Vec3::ZERO, 0.15, Vec3::ONE),
+        ];
+        scene.objects = objects;
+        scene
+    };
+
+    let mut metal_400 = material(srgb_color(0.82, 0.82, 0.82).extend(1.0), 1.0, 0.16);
+    metal_400.iridescence = 1.0;
+    metal_400.iridescence_ior = 1.3;
+    metal_400.iridescence_thickness = 400.0;
+
+    let mut bubble = material(srgb_color(0.95, 0.97, 1.0).extend(0.35), 0.0, 0.06);
+    bubble.iridescence = 1.0;
+    bubble.iridescence_ior = 1.3;
+    bubble.iridescence_thickness = 480.0;
+
+    let mut metal_coat = metal_400.clone();
+    metal_coat.clearcoat = 0.7;
+    metal_coat.clearcoat_roughness = 0.08;
+
+    let mut sheen_irid = material(srgb_color(0.6, 0.62, 0.68).extend(1.0), 0.8, 0.25);
+    sheen_irid.iridescence = 0.85;
+    sheen_irid.iridescence_ior = 1.5;
+    sheen_irid.iridescence_thickness = 320.0;
+    sheen_irid.sheen = 0.5;
+    sheen_irid.sheen_color = srgb_color(1.0, 0.7, 0.9);
+
+    let mut toon_irid = material(srgb_color(0.75, 0.78, 0.85).extend(1.0), 0.8, 0.2);
+    toon_irid.toon_steps = 4;
+    toon_irid.iridescence = 1.0;
+    toon_irid.iridescence_ior = 1.3;
+    toon_irid.iridescence_thickness = 400.0;
+
+    for (label, mat, env) in [
+        ("irid_metal_400", metal_400.clone(), Environment::Studio),
+        ("irid_bubble", bubble, Environment::Studio),
+        ("irid_clearcoat", metal_coat, Environment::Studio),
+        ("irid_sheen", sheen_irid, Environment::Studio),
+        ("irid_toon", toon_irid, Environment::Studio),
+    ] {
+        let scene = make_scene(vec![mesh("sphere", &[0.95], Mat4::IDENTITY, mat)?], env);
+        let cpu = render(&scene, 192, 192, 4)?;
+        let gpu = renderer.encode_and_submit(&scene, 192, 192)?.read(&device, &queue)?;
+        let (db, sim) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 192, 192));
+        eprintln!("{label} GPU vs CPU: {db:.2} dB, SSIM {sim:.5}");
+        assert!(db >= 45.0 && sim >= 0.99, "{label} parity: {db:.2} dB, SSIM {sim:.5}");
+    }
+
+    let base_mat = material(srgb_color(0.82, 0.82, 0.82).extend(1.0), 1.0, 0.16);
+    let mut explicit_zero = base_mat.clone();
+    explicit_zero.iridescence = 0.0;
+    explicit_zero.iridescence_ior = 1.8;
+    explicit_zero.iridescence_thickness = 520.0;
+    let base_gpu = renderer
+        .encode_and_submit(
+            &make_scene(vec![mesh("sphere", &[0.9], Mat4::IDENTITY, base_mat.clone())?], Environment::Studio),
+            120,
+            120,
+        )?
+        .read(&device, &queue)?;
+    let zero_gpu = renderer
+        .encode_and_submit(
+            &make_scene(vec![mesh("sphere", &[0.9], Mat4::IDENTITY, explicit_zero)?], Environment::Studio),
+            120,
+            120,
+        )?
+        .read(&device, &queue)?;
+    assert_eq!(base_gpu.rgba, zero_gpu.rgba, "GPU iridescence=0 matches baseline bit-identically");
+
+    let mut irid_200 = metal_400.clone();
+    irid_200.iridescence_thickness = 200.0;
+    let mut irid_ior_2 = metal_400.clone();
+    irid_ior_2.iridescence_ior = 2.0;
+    let cache_scene = make_scene(
+        vec![
+            mesh("sphere", &[0.32], Mat4::from_translation(Vec3::new(-1.1, 0.0, 0.0)), base_mat)?,
+            mesh("sphere", &[0.32], Mat4::from_translation(Vec3::new(-0.37, 0.0, 0.0)), metal_400.clone())?,
+            mesh("sphere", &[0.32], Mat4::from_translation(Vec3::new(0.37, 0.0, 0.0)), irid_200)?,
+            mesh("sphere", &[0.32], Mat4::from_translation(Vec3::new(1.1, 0.0, 0.0)), irid_ior_2)?,
+        ],
+        Environment::Studio,
+    );
+    let cache_cpu = render(&cache_scene, 240, 120, 4)?;
+    let cache_gpu = renderer.encode_and_submit(&cache_scene, 240, 120)?.read(&device, &queue)?;
+    let cache_db = psnr(&cache_cpu.rgba, &cache_gpu.rgba);
+    eprintln!("irid_cache GPU vs CPU: {cache_db:.2} dB");
+    assert!(cache_db >= 45.0, "distinct iridescence materials never merge in draw cache: {cache_db:.2} dB");
+
+    let shared = Arc::new(make_scene(vec![mesh("sphere", &[0.9], Mat4::IDENTITY, metal_400)?], Environment::Studio));
+    let first = renderer.encode_and_submit(&shared, 128, 128)?.read(&device, &queue)?;
+    let expected = blake3::hash(&first.rgba);
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let (renderer, shared, device, queue) = (renderer.clone(), shared.clone(), &device, &queue);
+                scope.spawn(move || {
+                    blake3::hash(
+                        &renderer
+                            .encode_and_submit(&shared, 128, 128)
+                            .expect("encodes")
+                            .read(device, queue)
+                            .expect("read")
+                            .rgba,
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect()
+    });
+    assert!(hashes.iter().all(|h| *h == expected), "GPU iridescence 1T == 4T deterministic");
+
+    for mutate in [
+        (|m: &mut Material| m.iridescence = 2.0) as fn(&mut Material),
+        |m| m.iridescence_ior = 0.5,
+        |m| m.iridescence_thickness = -10.0,
+    ] {
+        let mut bad = Material::default();
+        mutate(&mut bad);
+        let bad_scene = make_scene(vec![mesh("sphere", &[0.5], Mat4::IDENTITY, bad)?], Environment::None);
+        assert!(renderer.encode_and_submit(&bad_scene, 32, 32).is_err(), "GPU rejects invalid iridescence");
+    }
+    Ok(())
+}

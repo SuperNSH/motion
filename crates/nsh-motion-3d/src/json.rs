@@ -853,6 +853,15 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
     if let Some(value) = fields.get("anisotropyRotation").filter(|value| !value.is_null()) {
         material.anisotropy_rotation = number(Some(value), "material anisotropyRotation")?;
     }
+    if let Some(value) = fields.get("iridescence").filter(|value| !value.is_null()) {
+        material.iridescence = unit(Some(value), "material iridescence")?;
+    }
+    if let Some(value) = fields.get("iridescenceIor").filter(|value| !value.is_null()) {
+        material.iridescence_ior = ranged(Some(value), "material iridescenceIor", 1.0, 2.5)?;
+    }
+    if let Some(value) = fields.get("iridescenceThickness").filter(|value| !value.is_null()) {
+        material.iridescence_thickness = ranged(Some(value), "material iridescenceThickness", 0.0, 1200.0)?;
+    }
     material.wireframe = flag(fields.get("wireframe"), "material wireframe", false)?;
     material.flat_shading = flag(fields.get("flatShading"), "material flatShading", false)?;
     material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", false)?;
