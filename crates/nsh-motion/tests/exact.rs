@@ -395,6 +395,28 @@ fn frame_five_is_the_render_still_of_frame_five() {
 }
 
 #[test]
+fn the_studio_page_carries_the_round_13_fixes() {
+    let dir = scratch("round-13");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hooks = [
+        "return !!layer && layer.kind === \"image\" && !layer.src;",
+        "const placeholders = sameComposition ? studio.doc.layers.map((layer, index) => [index, layer]).filter(([, layer]) => isImagePlaceholder(layer)) : [];",
+        "if (!studio.doc.layers.some((other) => other.id === layer.id)) studio.doc.layers.splice(index, 0, layer);",
+        "const posted = studio.doc.layers.filter((layer) => !isImagePlaceholder(layer));",
+        "const layer = match ? posted[Number(match[1])] : null;",
+    ];
+    let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
+    assert!(missing.is_empty(), "the page needs {missing:?}");
+    assert!(
+        !flat.contains("&& !!studio.provisional && studio.provisional.id === layer.id;"),
+        "an image layer with an empty src is never posted, whatever the provisional layer is"
+    );
+    server.shutdown();
+}
+
+#[test]
 fn consecutive_frames_and_a_frame_behind_the_engine_match_the_stills() {
     let dir = scratch("sequence");
     let entry = entry_in(dir.path());

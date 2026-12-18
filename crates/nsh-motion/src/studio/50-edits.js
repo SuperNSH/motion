@@ -266,7 +266,7 @@ function wireDocument(doc) {
 }
 
 function isImagePlaceholder(layer) {
-  return !!layer && layer.kind === "image" && !layer.src && !!studio.provisional && studio.provisional.id === layer.id;
+  return !!layer && layer.kind === "image" && !layer.src;
 }
 
 studio.beginGesture = (prefix) => prefix + ":" + (++studio.serial);
@@ -474,7 +474,8 @@ function markRefusedField(message, refused) {
 
 function missingImageLayer() {
   const match = studio.state && studio.state.studioError ? /^layers\[(\d+)\]\.src\b/.exec(studio.state.studioError) : null;
-  const layer = match ? studio.doc.layers[Number(match[1])] : null;
+  const posted = studio.doc.layers.filter((layer) => !isImagePlaceholder(layer));
+  const layer = match ? posted[Number(match[1])] : null;
   return layer && layer.kind === "image" ? layer : null;
 }
 
@@ -544,6 +545,9 @@ function applyEdits(state, replace, posted) {
     return;
   }
   const previousVersion = editsVersion();
+  const sameComposition = studio.docComposition === state.composition;
+  // why: an image layer without a src never reaches the server, so a full reply must keep the client's placeholders
+  const placeholders = sameComposition ? studio.doc.layers.map((layer, index) => [index, layer]).filter(([, layer]) => isImagePlaceholder(layer)) : [];
   studio.state = state;
   studio.docComposition = state.composition;
   studio.measured = state.measured && typeof state.measured === "object" ? state.measured : {};
@@ -551,6 +555,9 @@ function applyEdits(state, replace, posted) {
   if (!posted) studio.lastPost = null;
   if (replace || !studio.doc.layers.length) {
     studio.doc = copyObject(state.document || { layers: [] });
+    placeholders.forEach(([index, layer]) => {
+      if (!studio.doc.layers.some((other) => other.id === layer.id)) studio.doc.layers.splice(index, 0, layer);
+    });
   } else {
     (state.document && state.document.layers ? state.document.layers : []).forEach((confirmed) => {
       const local = studio.doc.layers.find((layer) => layer.id === confirmed.id);
