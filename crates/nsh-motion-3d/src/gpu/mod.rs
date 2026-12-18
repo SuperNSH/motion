@@ -15,8 +15,8 @@ use crate::render::{
     BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, face_normal, line_vertex, polyline_sides,
 };
 use crate::scene::{
-    AlphaMode, Blending, Environment, Fog, Instance, LightKind, Material, Mesh, Object, Scene, Texture, TextureFilter,
-    TextureWrap, ToneMapping, check_clip_plane, check_transform, linear_to_srgb,
+    AlphaMode, Blending, Environment, Fog, Instance, LightKind, Material, Mesh, Object, Scene, Ssao, Texture,
+    TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_transform, linear_to_srgb,
 };
 use crate::shade::project;
 
@@ -32,6 +32,7 @@ const DRAW_BYTES: u64 = 336;
 const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 5 + 80 * MAX_LIGHTS;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
+const SSAO_BYTES: usize = 64;
 const TONE_BYTES: usize = 48 + 16 * 4;
 const MAX_TARGETS: usize = 8;
 const MAX_LANES: usize = 16;
@@ -124,10 +125,16 @@ pub struct GpuRenderer {
     tone_layout: wgpu::BindGroupLayout,
     tone_env_layout: wgpu::BindGroupLayout,
     bloom_layout: wgpu::BindGroupLayout,
+    ssao_depth_layout: wgpu::BindGroupLayout,
+    ssao_occ_layout: wgpu::BindGroupLayout,
+    ssao_blur_layout: wgpu::BindGroupLayout,
     down_bright: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
     glow_format: wgpu::TextureFormat,
     bright_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
+    ssao_depth_pipeline: wgpu::RenderPipeline,
+    ssao_occ_pipeline: wgpu::RenderPipeline,
+    ssao_blur_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_instanced_pipeline: wgpu::RenderPipeline,
     shadow_clip_pipeline: wgpu::RenderPipeline,
@@ -231,6 +238,12 @@ struct Lane {
     bloom_groups: FxHashMap<BloomGroupKey, [wgpu::BindGroup; 3]>,
     down_bright_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     blur_storage_groups: FxHashMap<(u32, u32), [wgpu::BindGroup; 2]>,
+    ssao_depths: FxHashMap<(u32, u32), wgpu::TextureView>,
+    ssao_occs: FxHashMap<(u32, u32), wgpu::TextureView>,
+    ssao_buffer: Option<wgpu::Buffer>,
+    ssao_depth_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
+    ssao_occ_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
+    ssao_blur_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     tone_buffer: Option<wgpu::Buffer>,
     tone_groups: FxHashMap<ToneGroupKey, wgpu::BindGroup>,
 }
@@ -302,6 +315,7 @@ struct PreparedFrame {
     frame_write_len: usize,
     shadow_size: Option<u32>,
     env: Option<GpuEnv>,
+    ssao_bytes: Option<[u8; SSAO_BYTES]>,
     bloom: Option<PreparedBloom>,
     tone_bytes: [u8; TONE_BYTES],
     pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
@@ -410,6 +424,28 @@ impl GpuRenderer {
                 entry(2, fragment, filtering_sampler),
             ],
         });
+        let depth_1x = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let depth_ms = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: true,
+        };
+        let ssao_depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nsh-motion-3d ssao depth"),
+            entries: &[entry(3, fragment, depth_ms)],
+        });
+        let ssao_occ_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nsh-motion-3d ssao occ"),
+            entries: &[entry(0, fragment, uniform(false)), entry(1, fragment, depth_1x)],
+        });
+        let ssao_blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nsh-motion-3d ssao blur"),
+            entries: &[entry(0, fragment, uniform(false)), entry(1, fragment, depth_1x), entry(2, fragment, filtered)],
+        });
         let glow_format = if device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
             wgpu::TextureFormat::Rg11b10Ufloat
         } else {
@@ -427,6 +463,10 @@ impl GpuRenderer {
             label: Some("nsh-motion-3d bloom"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("bloom.wgsl"))),
         });
+        let ssao_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nsh-motion-3d ssao"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("ssao.wgsl"))),
+        });
         let layout = |groups: &[&wgpu::BindGroupLayout]| {
             let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().copied().map(Some).collect();
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -439,6 +479,9 @@ impl GpuRenderer {
         let shadow_layout = layout(&[&shadow_frame_layout, &draw_layout]);
         let tone_pipeline_layout = layout(&[&tone_layout, &tone_env_layout]);
         let bloom_pipeline_layout = layout(&[&bloom_layout]);
+        let ssao_depth_pipeline_layout = layout(&[&ssao_depth_layout]);
+        let ssao_occ_pipeline_layout = layout(&[&ssao_occ_layout]);
+        let ssao_blur_pipeline_layout = layout(&[&ssao_blur_layout]);
         let down_bright = (device.limits().max_storage_textures_per_shader_stage >= 2).then(|| {
             let compute = wgpu::ShaderStages::COMPUTE;
             let storage_rgba16 = wgpu::BindingType::StorageTexture {
@@ -500,6 +543,94 @@ impl GpuRenderer {
         };
         let bright_pipeline = bloom_pipeline("fs_bright");
         let blur_pipeline = bloom_pipeline("fs_blur");
+        let ssao_depth_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nsh-motion-3d ssao depth"),
+            layout: Some(&ssao_depth_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &ssao_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &ssao_module,
+                entry_point: Some("fs_depth_resolve"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let ssao_occ_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nsh-motion-3d ssao occ"),
+            layout: Some(&ssao_occ_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &ssao_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &ssao_module,
+                entry_point: Some("fs_ssao"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let ssao_blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nsh-motion-3d ssao blur"),
+            layout: Some(&ssao_blur_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &ssao_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &ssao_module,
+                entry_point: Some("fs_ssao_blur"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: RADIANCE,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::Src,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::COLOR,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("nsh-motion-3d shadow"),
             layout: Some(&shadow_layout),
@@ -699,10 +830,16 @@ impl GpuRenderer {
             tone_layout,
             tone_env_layout,
             bloom_layout,
+            ssao_depth_layout,
+            ssao_occ_layout,
+            ssao_blur_layout,
             down_bright,
             glow_format,
             bright_pipeline,
             blur_pipeline,
+            ssao_depth_pipeline,
+            ssao_occ_pipeline,
+            ssao_blur_pipeline,
             shadow_pipeline,
             shadow_instanced_pipeline,
             shadow_clip_pipeline,
@@ -810,6 +947,9 @@ impl GpuRenderer {
         }
         if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
             return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
+        }
+        if let Some(ssao) = scene.ssao {
+            ssao.check()?;
         }
         let alignment =
             DRAW_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
@@ -1259,6 +1399,9 @@ impl GpuRenderer {
             });
             PreparedBloom { glow_size, glow_scale, bytes, down_bright_bytes }
         });
+        let ssao_bytes = scene.ssao.filter(|ssao| ssao.intensity > 0.0).map(|ssao| {
+            ssao_uniform(ssao, projection, camera.ortho_height.is_some(), (width * factor, height * factor))
+        });
         let tone_factor = if bloom.as_ref().is_some_and(|b| b.down_bright_bytes.is_some()) { 1 } else { factor };
         let tone_bytes = tone_uniform(scene, tone_factor, scene.bloom.map(|bloom| bloom.intensity), (width, height));
         Ok(PreparedFrame {
@@ -1270,6 +1413,7 @@ impl GpuRenderer {
             frame_write_len,
             shadow_size,
             env,
+            ssao_bytes,
             bloom,
             tone_bytes,
             pipelines,
@@ -1389,7 +1533,14 @@ impl GpuRenderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: if prepared.ssao_bytes.is_some() {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
+                    }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -1424,6 +1575,78 @@ impl GpuRenderer {
             }
         }
         lane.frame_draw_groups = draw_groups;
+        if let Some(ssao_bytes) = &prepared.ssao_bytes {
+            let ssao_size = (width * factor, height * factor);
+            let ssao_buffer = lane.ssao_buffer(&self.device).clone();
+            self.queue.write_buffer(&ssao_buffer, 0, ssao_bytes);
+            let depth_1x = if samples > 1 {
+                let resolved = lane.ssao_depth(&self.device, ssao_size);
+                let depth_group = lane.ssao_depth_group(self, target_key, &depth);
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("nsh-motion-3d ssao depth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &resolved,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.ssao_depth_pipeline);
+                pass.set_bind_group(0, &depth_group, &[]);
+                pass.draw(0..3, 0..1);
+                resolved
+            } else {
+                depth.clone()
+            };
+            let ssao_occ = lane.ssao_occ(&self.device, ssao_size);
+            let occ_group = lane.ssao_occ_group(self, target_key, &depth_1x);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("nsh-motion-3d ssao occ"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &ssao_occ,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.ssao_occ_pipeline);
+                pass.set_bind_group(0, &occ_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let blur_group = lane.ssao_blur_group(self, target_key, &depth_1x, &ssao_occ);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("nsh-motion-3d ssao blur"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &radiance_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.ssao_blur_pipeline);
+                pass.set_bind_group(0, &blur_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
         let mut tone_radiance = radiance_view.clone();
         let mut downsampled = false;
         let glow_size_and_view = prepared.bloom.as_ref().map(|bloom| {
@@ -1860,12 +2083,15 @@ impl Lane {
             ),
             multisampled: (samples > 1)
                 .then(|| color("nsh-motion-3d multisampled radiance", samples, wgpu::TextureUsages::RENDER_ATTACHMENT)),
-            depth: depth_target(device, "nsh-motion-3d depth", width, height, samples, false),
+            depth: depth_target(device, "nsh-motion-3d depth", width, height, samples, true),
         };
         if self.targets.len() >= MAX_TARGETS {
             self.targets.clear();
             self.bloom_groups.clear();
             self.down_bright_groups.clear();
+            self.ssao_depth_groups.clear();
+            self.ssao_occ_groups.clear();
+            self.ssao_blur_groups.clear();
             self.tone_groups.clear();
         }
         self.targets.insert(key, targets.clone());
@@ -2096,6 +2322,117 @@ impl Lane {
         });
         self.bloom_groups.insert(key, groups.clone());
         groups
+    }
+
+    fn ssao_buffer(&mut self, device: &wgpu::Device) -> &wgpu::Buffer {
+        self.ssao_buffer.get_or_insert_with(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nsh-motion-3d ssao"),
+                size: SSAO_BYTES as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })
+    }
+
+    fn ssao_depth(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
+        if self.ssao_depths.len() >= MAX_TARGETS && !self.ssao_depths.contains_key(&(width, height)) {
+            self.ssao_depths.clear();
+            self.ssao_occ_groups.clear();
+            self.ssao_blur_groups.clear();
+        }
+        self.ssao_depths
+            .entry((width, height))
+            .or_insert_with(|| depth_target(device, "nsh-motion-3d ssao depth", width, height, 1, true))
+            .clone()
+    }
+
+    fn ssao_occ(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
+        if self.ssao_occs.len() >= MAX_TARGETS && !self.ssao_occs.contains_key(&(width, height)) {
+            self.ssao_occs.clear();
+            self.ssao_blur_groups.clear();
+        }
+        self.ssao_occs
+            .entry((width, height))
+            .or_insert_with(|| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("nsh-motion-3d ssao occ"),
+                        size: extent(width, height),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::R8Unorm,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            })
+            .clone()
+    }
+
+    fn ssao_depth_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        target_key: (u32, u32, u32),
+        depth_ms: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        if let Some(group) = self.ssao_depth_groups.get(&target_key) {
+            return group.clone();
+        }
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nsh-motion-3d ssao depth"),
+            layout: &renderer.ssao_depth_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(depth_ms) }],
+        });
+        self.ssao_depth_groups.insert(target_key, group.clone());
+        group
+    }
+
+    fn ssao_occ_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        target_key: (u32, u32, u32),
+        depth_1x: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        if let Some(group) = self.ssao_occ_groups.get(&target_key) {
+            return group.clone();
+        }
+        let buffer = self.ssao_buffer(&renderer.device).clone();
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nsh-motion-3d ssao occ"),
+            layout: &renderer.ssao_occ_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_1x) },
+            ],
+        });
+        self.ssao_occ_groups.insert(target_key, group.clone());
+        group
+    }
+
+    fn ssao_blur_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        target_key: (u32, u32, u32),
+        depth_1x: &wgpu::TextureView,
+        occ: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        if let Some(group) = self.ssao_blur_groups.get(&target_key) {
+            return group.clone();
+        }
+        let buffer = self.ssao_buffer(&renderer.device).clone();
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nsh-motion-3d ssao blur"),
+            layout: &renderer.ssao_blur_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_1x) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(occ) },
+            ],
+        });
+        self.ssao_blur_groups.insert(target_key, group.clone());
+        group
     }
 
     fn tone_buffer(&mut self, device: &wgpu::Device) -> &wgpu::Buffer {
@@ -3335,6 +3672,20 @@ fn frame_uniform(
     frame.f32s(&params);
     let write_len = (lights_offset + count as usize * 80).next_multiple_of(4);
     Ok((out, write_len))
+}
+
+fn ssao_uniform(ssao: Ssao, projection: Mat4, ortho: bool, size: (u32, u32)) -> [u8; SSAO_BYTES] {
+    let mut out = [0u8; SSAO_BYTES];
+    let mut bytes = SliceBytes::new(&mut out);
+    let p00 = projection.col(0).x;
+    let p11 = projection.col(1).y;
+    let p22 = projection.col(2).z;
+    let p32 = projection.col(3).z;
+    bytes.f32s(&[p00, p11, p22, p32]);
+    bytes.f32s(&[1.0 / p00, 1.0 / p11, 0.0, 0.0]);
+    bytes.f32s(&[ssao.radius, ssao.intensity, ssao.bias, if ortho { 1.0 } else { 0.0 }]);
+    bytes.u32s(&[size.0, size.1, 0, 0]);
+    out
 }
 
 fn tone_uniform(scene: &Scene, factor: u32, bloom: Option<f32>, size: (u32, u32)) -> [u8; TONE_BYTES] {

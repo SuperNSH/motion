@@ -1,3 +1,4 @@
+use std::f32::consts::TAU;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicUsize, Ordering},
@@ -9,7 +10,7 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
-    Bloom, Camera, Light, LightKind, Material, Object, Scene, ToneMapping, check_clip_plane, check_transform,
+    Bloom, Camera, Light, LightKind, Material, Object, Scene, Ssao, ToneMapping, check_clip_plane, check_transform,
     linear_to_srgb,
 };
 use crate::shade::Lighting;
@@ -52,6 +53,10 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
     }
+    if let Some(ssao) = scene.ssao {
+        ssao.check()?;
+    }
+    let active_ssao = scene.ssao.filter(|ssao| ssao.intensity > 0.0);
     let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
     let lighting = Lighting::new(
         &scene.lights,
@@ -82,8 +87,12 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         samples: scene.antialias,
         fog: scene.fog,
     };
-    let tiles = paint(&drawing, &bins, (width, height), tiles_x, threads);
-    let radiance = compose(&tiles, (width, height));
+    let (tiles, depth_tiles) = paint(&drawing, &bins, (width, height), tiles_x, threads, active_ssao.is_some());
+    let mut radiance = compose_tiles(&tiles, (width, height));
+    if let Some(ssao) = active_ssao {
+        let depth = compose_tiles(&depth_tiles, (width, height));
+        apply_ssao(&mut radiance, &depth, (width, height), projection, ssao, camera.ortho_height.is_some(), threads);
+    }
     let look = Look {
         tone: scene.tone_mapping,
         exposure: scene.exposure,
@@ -338,12 +347,20 @@ fn shadow_map(lights: &[Light], triangles: &[WTri], materials: &[Material], thre
     ))
 }
 
-fn paint(drawing: &Drawing, bins: &[Vec<u32>], size: (u32, u32), tiles_x: u32, threads: usize) -> Vec<Vec<[f32; 4]>> {
+fn paint(
+    drawing: &Drawing,
+    bins: &[Vec<u32>],
+    size: (u32, u32),
+    tiles_x: u32,
+    threads: usize,
+    capture_depth: bool,
+) -> (Vec<Vec<[f32; 4]>>, Vec<Vec<f32>>) {
     let tile_count = bins.len();
     let workers = threads.clamp(1, tile_count);
     let next = AtomicUsize::new(0);
     let samples = drawing.samples as usize;
     let mut tiles: Vec<Vec<[f32; 4]>> = vec![Vec::new(); tile_count];
+    let mut depth_tiles: Vec<Vec<f32>> = if capture_depth { vec![Vec::new(); tile_count] } else { Vec::new() };
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -359,7 +376,9 @@ fn paint(drawing: &Drawing, bins: &[Vec<u32>], size: (u32, u32), tiles_x: u32, t
                         }
                         let tile = tile_rect(index, tiles_x, size);
                         raster::draw_tile(drawing, tile, &bins[index], &mut depth, &mut color);
-                        done.push((index, resolve_tile(tile, &color, samples)));
+                        let tile_depth =
+                            if capture_depth { resolve_tile_depth(tile, &depth, samples) } else { Vec::new() };
+                        done.push((index, resolve_tile(tile, &color, samples), tile_depth));
                     }
                     done
                 })
@@ -367,12 +386,15 @@ fn paint(drawing: &Drawing, bins: &[Vec<u32>], size: (u32, u32), tiles_x: u32, t
             .collect();
         for handle in handles {
             let done = handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            for (index, pixels) in done {
+            for (index, pixels, tile_depth) in done {
                 tiles[index] = pixels;
+                if capture_depth {
+                    depth_tiles[index] = tile_depth;
+                }
             }
         }
     });
-    tiles
+    (tiles, depth_tiles)
 }
 
 fn tile_rect(index: usize, tiles_x: u32, size: (u32, u32)) -> Tile {
@@ -399,6 +421,26 @@ fn resolve_tile(tile: Tile, color: &[[f32; 4]], samples: usize) -> Vec<[f32; 4]>
                 }
             }
             pixels.push(if sum[3] <= 0.0 { [0.0; 4] } else { sum.map(|channel| channel * weight) });
+        }
+    }
+    pixels
+}
+
+fn resolve_tile_depth(tile: Tile, depth: &[f32], samples: usize) -> Vec<f32> {
+    let stride = tile.width as usize * samples;
+    let mut pixels = Vec::with_capacity((tile.width * tile.height) as usize);
+    for py in 0..tile.height as usize {
+        for px in 0..tile.width as usize {
+            let mut closest = 1.0f32;
+            for sy in 0..samples {
+                for sx in 0..samples {
+                    let d = depth[(py * samples + sy) * stride + px * samples + sx];
+                    if d < closest {
+                        closest = d;
+                    }
+                }
+            }
+            pixels.push(closest);
         }
     }
     pixels
@@ -522,19 +564,207 @@ fn encode_pixel(premultiplied: Vec3, alpha: f32, look: &Look, sky: Option<Vec3>)
     [encode(straight.x), encode(straight.y), encode(straight.z), (alpha.clamp(0.0, 1.0) * 255.0).round() as u8]
 }
 
-fn compose(tiles: &[Vec<[f32; 4]>], size: (u32, u32)) -> Vec<[f32; 4]> {
+fn compose_tiles<T: Copy + Default>(tiles: &[Vec<T>], size: (u32, u32)) -> Vec<T> {
     let tiles_x = size.0.div_ceil(TILE);
-    let mut radiance = vec![[0.0f32; 4]; size.0 as usize * size.1 as usize];
+    let mut out = vec![T::default(); size.0 as usize * size.1 as usize];
     for (index, pixels) in tiles.iter().enumerate() {
         let tile = tile_rect(index, tiles_x, size);
         for py in 0..tile.height {
             for px in 0..tile.width {
                 let offset = (tile.y + py) as usize * size.0 as usize + (tile.x + px) as usize;
-                radiance[offset] = pixels[(py * tile.width + px) as usize];
+                out[offset] = pixels[(py * tile.width + px) as usize];
             }
         }
     }
-    radiance
+    out
+}
+
+const SSAO_KERNEL: [Vec3; 16] = [
+    Vec3::new(0.0230965, 0.0000000, 0.0981993),
+    Vec3::new(-0.0311263, 0.0285143, 0.0993111),
+    Vec3::new(0.0053103, -0.0605076, 0.1057732),
+    Vec3::new(0.0505550, 0.0659401, 0.116465),
+    Vec3::new(-0.1093754, -0.0193470, 0.130266),
+    Vec3::new(0.1229892, -0.0782357, 0.1460555),
+    Vec3::new(-0.0487712, 0.1814266, 0.1627129),
+    Vec3::new(-0.1096283, -0.2110827, 0.1791176),
+    Vec3::new(0.2780533, 0.1015446, 0.194149),
+    Vec3::new(-0.3350769, 0.1383149, 0.2066866),
+    Vec3::new(0.1853637, -0.3961114, 0.2156096),
+    Vec3::new(0.1557564, 0.4965761, 0.2197975),
+    Vec3::new(-0.5291467, -0.3066513, 0.2181297),
+    Vec3::new(0.6939113, -0.1525545, 0.2094856),
+    Vec3::new(-0.4697224, 0.6681318, 0.1927446),
+    Vec3::new(-0.1194877, -0.9220786, 0.166786),
+];
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn apply_ssao(
+    radiance: &mut [[f32; 4]],
+    depth: &[f32],
+    size: (u32, u32),
+    projection: Mat4,
+    ssao: Ssao,
+    ortho: bool,
+    threads: usize,
+) {
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let p00 = projection.col(0).x;
+    let p11 = projection.col(1).y;
+    let p22 = projection.col(2).z;
+    let p32 = projection.col(3).z;
+    let inv_p00 = 1.0 / p00;
+    let inv_p11 = 1.0 / p11;
+
+    let view_z = |d: f32| if ortho { (d - p32) / p22 } else { -p32 / (d + p22) };
+    let view_pos = |px: usize, py: usize, d: f32| {
+        let u = (px as f32 + 0.5) / width as f32;
+        let v = (py as f32 + 0.5) / height as f32;
+        let ndc_x = u * 2.0 - 1.0;
+        let ndc_y = 1.0 - v * 2.0;
+        let vz = view_z(d);
+        if ortho {
+            Vec3::new(ndc_x * inv_p00, ndc_y * inv_p11, vz)
+        } else {
+            Vec3::new(ndc_x * inv_p00 * (-vz), ndc_y * inv_p11 * (-vz), vz)
+        }
+    };
+    let project_uv = |p: Vec3| {
+        let (ndc_x, ndc_y) = if ortho { (p.x * p00, p.y * p11) } else { (p.x * p00 / (-p.z), p.y * p11 / (-p.z)) };
+        Vec2::new(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5)
+    };
+    let load = |px: usize, py: usize| depth[py * width + px];
+
+    let rows = height.div_ceil(threads.clamp(1, height));
+    let mut occ = vec![0.0f32; radiance.len()];
+    std::thread::scope(|scope| {
+        for (band, chunk) in occ.chunks_mut(rows * width).enumerate() {
+            scope.spawn(move || {
+                for (offset, cell) in chunk.iter_mut().enumerate() {
+                    let index = band * rows * width + offset;
+                    let (px, py) = (index % width, index / width);
+                    let dc = load(px, py);
+                    if dc >= 1.0 {
+                        continue;
+                    }
+                    let p = view_pos(px, py, dc);
+
+                    let ok_l = px > 0 && load(px - 1, py) < 1.0;
+                    let ok_r = px + 1 < width && load(px + 1, py) < 1.0;
+                    let dp_dx = match (ok_l, ok_r) {
+                        (true, true) => {
+                            let dl = load(px - 1, py);
+                            let dr = load(px + 1, py);
+                            if (dr - dc).abs() < (dc - dl).abs() {
+                                view_pos(px + 1, py, dr) - p
+                            } else {
+                                p - view_pos(px - 1, py, dl)
+                            }
+                        }
+                        (false, true) => view_pos(px + 1, py, load(px + 1, py)) - p,
+                        (true, false) => p - view_pos(px - 1, py, load(px - 1, py)),
+                        (false, false) => Vec3::new(1e-4, 0.0, 0.0),
+                    };
+
+                    let ok_u = py > 0 && load(px, py - 1) < 1.0;
+                    let ok_d = py + 1 < height && load(px, py + 1) < 1.0;
+                    let dp_dy = match (ok_u, ok_d) {
+                        (true, true) => {
+                            let du = load(px, py - 1);
+                            let dd = load(px, py + 1);
+                            if (du - dc).abs() < (dc - dd).abs() {
+                                view_pos(px, py - 1, du) - p
+                            } else {
+                                p - view_pos(px, py + 1, dd)
+                            }
+                        }
+                        (false, true) => p - view_pos(px, py + 1, load(px, py + 1)),
+                        (true, false) => view_pos(px, py - 1, load(px, py - 1)) - p,
+                        (false, false) => Vec3::new(0.0, 1e-4, 0.0),
+                    };
+
+                    let normal = dp_dx.cross(dp_dy).normalize_or(Vec3::Z);
+                    let noise = (52.982918 * (0.06711056 * px as f32 + 0.00583715 * py as f32).fract()).fract();
+                    let (sin_a, cos_a) = (noise * TAU).sin_cos();
+                    let rvec = Vec3::new(cos_a, sin_a, 0.0);
+                    let mut tangent = rvec - normal * normal.dot(rvec);
+                    if tangent.length_squared() < 1e-8 {
+                        let fallback = if normal.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                        tangent = fallback - normal * normal.dot(fallback);
+                    }
+                    let tangent = tangent.normalize_or(Vec3::X);
+                    let bitangent = normal.cross(tangent);
+
+                    let mut occlusion = 0.0f32;
+                    for k in SSAO_KERNEL {
+                        let sample_pos = p + (tangent * k.x + bitangent * k.y + normal * k.z) * ssao.radius;
+                        if !ortho && sample_pos.z >= -1e-4 {
+                            continue;
+                        }
+                        let suv = project_uv(sample_pos);
+                        if suv.x < 0.0 || suv.x >= 1.0 || suv.y < 0.0 || suv.y >= 1.0 {
+                            continue;
+                        }
+                        let sx = (suv.x * width as f32).floor().clamp(0.0, (width - 1) as f32) as usize;
+                        let sy = (suv.y * height as f32).floor().clamp(0.0, (height - 1) as f32) as usize;
+                        let sd = load(sx, sy);
+                        if sd >= 1.0 {
+                            continue;
+                        }
+                        let sz = view_z(sd);
+                        if sz >= sample_pos.z + ssao.bias {
+                            let range_check = smoothstep(0.0, 1.0, ssao.radius / (p.z - sz).abs().max(1e-4));
+                            occlusion += range_check;
+                        }
+                    }
+                    *cell = (occlusion / 16.0).clamp(0.0, 1.0);
+                }
+            });
+        }
+    });
+
+    let inv_scale = 1.0 / (ssao.radius * 0.5).max(1e-4);
+    let occ_ref = &occ;
+    std::thread::scope(|scope| {
+        for (band, chunk) in radiance.chunks_mut(rows * width).enumerate() {
+            scope.spawn(move || {
+                for (offset, pixel) in chunk.iter_mut().enumerate() {
+                    let index = band * rows * width + offset;
+                    let (px, py) = (index % width, index / width);
+                    let dc = load(px, py);
+                    if dc >= 1.0 {
+                        continue;
+                    }
+                    let vzc = view_z(dc);
+                    let mut sum = 0.0f32;
+                    let mut wsum = 0.0f32;
+                    for dy in -1..=1isize {
+                        let ny = (py as isize + dy).clamp(0, height as isize - 1) as usize;
+                        for dx in -1..=1isize {
+                            let nx = (px as isize + dx).clamp(0, width as isize - 1) as usize;
+                            let dn = load(nx, ny);
+                            if dn < 1.0 {
+                                let vzn = view_z(dn);
+                                let diff = (vzc - vzn).abs() * inv_scale;
+                                let weight = (-2.0 * diff * diff).exp();
+                                sum += occ_ref[ny * width + nx] * weight;
+                                wsum += weight;
+                            }
+                        }
+                    }
+                    let blurred = sum / wsum.max(1e-4);
+                    let ao = (1.0 - blurred * ssao.intensity).clamp(0.0, 1.0);
+                    pixel[0] *= ao;
+                    pixel[1] *= ao;
+                    pixel[2] *= ao;
+                }
+            });
+        }
+    });
 }
 
 fn aces(color: Vec3) -> Vec3 {

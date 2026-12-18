@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::{
-    Assets, Bloom, Environment, Fog, Image, Material, ModelPart, Object, Result, Scene, Texture, ToneMapping,
-    linear_to_srgb, parse_scene, primitive, render, srgb_color, srgb_to_linear,
+    Assets, Bloom, Environment, Fog, Image, Light, LightKind, Material, ModelPart, Object, Result, Scene, Ssao,
+    Texture, ToneMapping, linear_to_srgb, parse_scene, primitive, render, srgb_color, srgb_to_linear,
 };
 
 #[path = "support/look_scene.rs"]
@@ -284,5 +284,120 @@ fn clearcoat_adds_a_crisp_specular_sheen_over_a_matte_material() -> Result<()> {
     let parsed = parse_scene(&json, &mut NoAssets)?;
     let Object::Mesh { material, .. } = &parsed.objects[0] else { panic!("a mesh") };
     assert!((material.clearcoat - 0.8).abs() < 1e-6 && (material.clearcoat_roughness - 0.12).abs() < 1e-6);
+    Ok(())
+}
+
+fn ssao_corner_scene(ssao: Option<Ssao>, ortho: bool) -> Result<Scene> {
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.shadows = false;
+    scene.antialias = 1;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.background = Some(Vec4::new(0.05, 0.05, 0.08, 1.0));
+    scene.camera.position = Vec3::new(0.0, 1.8, 3.8);
+    scene.camera.target = Vec3::new(0.0, 0.3, 0.0);
+    if ortho {
+        scene.camera.ortho_height = Some(4.0);
+    }
+    let mut ambient = Light::default();
+    ambient.kind = LightKind::Ambient;
+    ambient.color = Vec3::ONE;
+    ambient.intensity = 0.75;
+    let mut dir = Light::default();
+    dir.kind = LightKind::Directional;
+    dir.color = Vec3::ONE;
+    dir.intensity = 0.5;
+    dir.position = Vec3::new(2.0, 5.0, 4.0);
+    scene.lights = vec![ambient, dir];
+    let mut mat = Material::default();
+    mat.color = Vec4::new(0.85, 0.85, 0.85, 1.0);
+    mat.roughness = 0.9;
+    scene.objects = vec![
+        Object::Mesh {
+            mesh: Arc::new(primitive("box", &[6.0, 0.1, 6.0])?),
+            matrix: Mat4::from_translation(Vec3::new(0.0, -0.05, 0.0)),
+            material: mat.clone(),
+        },
+        Object::Mesh {
+            mesh: Arc::new(primitive("box", &[1.2, 1.2, 1.2])?),
+            matrix: Mat4::from_translation(Vec3::new(0.0, 0.6, 0.0)),
+            material: mat,
+        },
+    ];
+    scene.ssao = ssao;
+    Ok(scene)
+}
+
+fn ssao_cfg(radius: f32, intensity: f32, bias: f32) -> Ssao {
+    let mut ssao = Ssao::default();
+    ssao.radius = radius;
+    ssao.intensity = intensity;
+    ssao.bias = bias;
+    ssao
+}
+
+#[test]
+fn ssao_darkens_concave_corner_and_spares_flat_surface() -> Result<()> {
+    let base = render(&ssao_corner_scene(None, false)?, 160, 160, 1)?;
+    let zero = render(&ssao_corner_scene(Some(ssao_cfg(0.5, 0.0, 0.025)), false)?, 160, 160, 1)?;
+    assert_eq!(base.rgba, zero.rgba, "intensity 0 matches baseline bit-identically");
+
+    let with_ssao = render(&ssao_corner_scene(Some(ssao_cfg(0.6, 1.4, 0.025)), false)?, 160, 160, 1)?;
+    let base_px = |x, y| pixel(&base, x, y)[0];
+    let ssao_px = |x, y| pixel(&with_ssao, x, y)[0];
+
+    let max_darken = (88..112).map(|y| i32::from(base_px(80, y)) - i32::from(ssao_px(80, y))).max().unwrap_or(0);
+    assert!(max_darken >= 25, "crease in front of box should darken noticeably, got delta {max_darken}");
+
+    let open_floor_base = base_px(25, 130);
+    let open_floor_ssao = ssao_px(25, 130);
+    assert!(
+        (i32::from(open_floor_base) - i32::from(open_floor_ssao)).abs() <= 2,
+        "open flat floor stays bright: base={open_floor_base} ssao={open_floor_ssao}"
+    );
+
+    let one = render(&ssao_corner_scene(Some(Ssao::default()), false)?, 128, 128, 1)?;
+    let four = render(&ssao_corner_scene(Some(Ssao::default()), false)?, 128, 128, 4)?;
+    assert_eq!(one.rgba, four.rgba, "perspective SSAO 1T == 4T");
+
+    let ortho_base = render(&ssao_corner_scene(None, true)?, 128, 128, 1)?;
+    let ortho_one = render(&ssao_corner_scene(Some(ssao_cfg(0.6, 1.4, 0.025)), true)?, 128, 128, 1)?;
+    let ortho_four = render(&ssao_corner_scene(Some(ssao_cfg(0.6, 1.4, 0.025)), true)?, 128, 128, 4)?;
+    assert_eq!(ortho_one.rgba, ortho_four.rgba, "orthographic SSAO 1T == 4T");
+    let ortho_darken = (0..128)
+        .map(|y| i32::from(pixel(&ortho_base, 64, y)[0]) - i32::from(pixel(&ortho_one, 64, y)[0]))
+        .max()
+        .unwrap_or(0);
+    assert!(ortho_darken >= 20, "orthographic SSAO darkens crease, got delta {ortho_darken}");
+    Ok(())
+}
+
+#[test]
+fn ssao_rejects_invalid_radius_intensity_and_bias_naming_ssao() -> Result<()> {
+    for (field, val) in [("radius", "0"), ("radius", "-0.5"), ("intensity", "-1"), ("bias", "-0.01")] {
+        let json = format!(r#"{{{CAMERA},"ssao":{{{field:?}:{val}}},"objects":[]}}"#);
+        let msg = parse_scene(&json, &mut NoAssets).expect_err("invalid ssao json").to_string();
+        assert!(msg.contains("Scene3D") && msg.contains("ssao"), "expected Scene3D + ssao in {msg}");
+    }
+
+    for invalid in [
+        ssao_cfg(0.0, 1.0, 0.025),
+        ssao_cfg(-0.2, 1.0, 0.025),
+        ssao_cfg(f32::NAN, 1.0, 0.025),
+        ssao_cfg(0.5, -0.1, 0.025),
+        ssao_cfg(0.5, f32::INFINITY, 0.025),
+        ssao_cfg(0.5, 1.0, -0.01),
+        ssao_cfg(0.5, 1.0, f32::NAN),
+    ] {
+        let mut scene = ssao_corner_scene(Some(invalid), false)?;
+        scene.objects.clear();
+        let msg = render(&scene, 32, 32, 1).expect_err("invalid ssao render").to_string();
+        assert!(msg.contains("Scene3D") && msg.contains("ssao"), "expected Scene3D + ssao in {msg}");
+    }
+
+    let ok_bool = parse_scene(&format!(r#"{{{CAMERA},"ssao":true,"objects":[]}}"#), &mut NoAssets)?;
+    assert_eq!(ok_bool.ssao, Some(Ssao::default()));
+    let off_bool = parse_scene(&format!(r#"{{{CAMERA},"ssao":false,"objects":[]}}"#), &mut NoAssets)?;
+    assert_eq!(off_bool.ssao, None);
     Ok(())
 }

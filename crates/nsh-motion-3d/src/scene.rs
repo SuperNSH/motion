@@ -568,6 +568,35 @@ impl Default for Bloom {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Ssao {
+    pub radius: f32,
+    pub intensity: f32,
+    pub bias: f32,
+}
+
+impl Default for Ssao {
+    fn default() -> Self {
+        Self { radius: 0.5, intensity: 1.0, bias: 0.025 }
+    }
+}
+
+impl Ssao {
+    pub(crate) fn check(&self) -> Result<()> {
+        if !(self.radius.is_finite() && self.radius > 0.0) {
+            return Err(Error::new(format!("Scene3D: ssao radius must be above 0, not {}", self.radius)));
+        }
+        if !(self.intensity.is_finite() && self.intensity >= 0.0) {
+            return Err(Error::new(format!("Scene3D: ssao intensity must be 0 or more, not {}", self.intensity)));
+        }
+        if !(self.bias.is_finite() && self.bias >= 0.0) {
+            return Err(Error::new(format!("Scene3D: ssao bias must be 0 or more, not {}", self.bias)));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Scene {
@@ -586,6 +615,7 @@ pub struct Scene {
     pub exposure: f32,
     pub fog: Option<Fog>,
     pub bloom: Option<Bloom>,
+    pub ssao: Option<Ssao>,
 }
 
 impl Default for Scene {
@@ -606,6 +636,7 @@ impl Default for Scene {
             exposure: 1.0,
             fog: None,
             bloom: None,
+            ssao: None,
         }
     }
 }
