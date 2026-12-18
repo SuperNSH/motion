@@ -559,7 +559,23 @@ where
     Ok(items.collect())
 }
 
-type SamplerKey = (usize, bool, u8, u8, u8);
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UvTransform {
+    offset: Vec2,
+    scale: Vec2,
+    rotation: f32,
+}
+
+impl UvTransform {
+    const IDENTITY: Self = Self { offset: Vec2::ZERO, scale: Vec2::ONE, rotation: 0.0 };
+
+    fn key(self) -> [u32; 5] {
+        let bits = |value: f32| if value == 0.0 { 0.0f32.to_bits() } else { value.to_bits() };
+        [bits(self.scale.x), bits(self.scale.y), bits(self.offset.x), bits(self.offset.y), bits(self.rotation)]
+    }
+}
+
+type SamplerKey = (usize, bool, u8, u8, u8, [u32; 5]);
 
 struct TextureCache<'a> {
     buffers: &'a [gltf::buffer::Data],
@@ -569,7 +585,12 @@ struct TextureCache<'a> {
 }
 
 impl TextureCache<'_> {
-    fn load_texture(&mut self, texture: gltf::Texture<'_>, linear: bool) -> Result<Arc<Texture>> {
+    fn load_texture(
+        &mut self,
+        texture: gltf::Texture<'_>,
+        linear: bool,
+        transform: UvTransform,
+    ) -> Result<Arc<Texture>> {
         let image = texture.source();
         let sampler = texture.sampler();
         let wrap_u = map_wrap(sampler.wrap_s());
@@ -578,7 +599,7 @@ impl TextureCache<'_> {
             Some(gltf::texture::MagFilter::Nearest) => TextureFilter::Nearest,
             _ => TextureFilter::Linear,
         };
-        let key: SamplerKey = (image.index(), linear, wrap_u as u8, wrap_v as u8, filter as u8);
+        let key: SamplerKey = (image.index(), linear, wrap_u as u8, wrap_v as u8, filter as u8, transform.key());
         if let Some(hit) = self.sampled.get(&key) {
             return Ok(hit.clone());
         }
@@ -591,7 +612,11 @@ impl TextureCache<'_> {
             self.decoded.insert(decode_key, decoded.clone());
             decoded
         };
-        let entry = Arc::new(base_texture.with_sampler(wrap_u, wrap_v, filter));
+        let mut entry = base_texture.with_sampler(wrap_u, wrap_v, filter);
+        entry.repeat = transform.scale;
+        entry.offset = transform.offset;
+        entry.rotation = transform.rotation;
+        let entry = Arc::new(entry);
         self.sampled.insert(key, entry.clone());
         Ok(entry)
     }
@@ -1011,33 +1036,75 @@ fn normalized_weights(weights: Vec4) -> Vec4 {
 
 fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>) -> Result<(Material, u32)> {
     let gltf_mat = primitive.material();
+    let mat_name = gltf_mat.name().unwrap_or("");
     let pbr = gltf_mat.pbr_metallic_roughness();
     let (texture, tex_coord) = match pbr.base_color_texture() {
-        Some(info) => (Some(cache.load_texture(info.texture(), false)?), info.tex_coord()),
+        Some(info) => {
+            let transform = texture_transform(info.extensions(), mat_name, "baseColorTexture")?;
+            (Some(cache.load_texture(info.texture(), false, transform)?), info.tex_coord())
+        }
         None => (None, 0),
     };
     let roughness_map = match pbr.metallic_roughness_texture() {
-        Some(info) => Some(cache.load_texture(info.texture(), true)?),
+        Some(info) => {
+            let transform = texture_transform(info.extensions(), mat_name, "metallicRoughnessTexture")?;
+            Some(cache.load_texture(info.texture(), true, transform)?)
+        }
         None => None,
     };
     let normal_map = match gltf_mat.normal_texture() {
-        Some(info) => Some(cache.load_texture(info.texture(), true)?),
+        Some(info) => {
+            let transform = texture_transform(info.extensions(), mat_name, "normalTexture")?;
+            Some(cache.load_texture(info.texture(), true, transform)?)
+        }
         None => None,
     };
     let emissive_map = match gltf_mat.emissive_texture() {
-        Some(info) => Some(cache.load_texture(info.texture(), false)?),
+        Some(info) => {
+            let transform = texture_transform(info.extensions(), mat_name, "emissiveTexture")?;
+            Some(cache.load_texture(info.texture(), false, transform)?)
+        }
         None => None,
     };
     let ao_map = match gltf_mat.occlusion_texture() {
-        Some(info) => Some(cache.load_texture(info.texture(), true)?),
+        Some(info) => {
+            let transform = texture_transform(info.extensions(), mat_name, "occlusionTexture")?;
+            Some(cache.load_texture(info.texture(), true, transform)?)
+        }
         None => None,
     };
     let extensions = gltf_mat.extensions();
+    let defaults = Material::default();
+    let (sheen, sheen_color, sheen_roughness) = match extension_object(extensions, "KHR_materials_sheen", mat_name)? {
+        Some(ext) => {
+            let color = ext_vec3(ext, "sheenColorFactor", mat_name, "KHR_materials_sheen")?.unwrap_or(Vec3::ZERO);
+            let roughness = ext_f32(ext, "sheenRoughnessFactor", mat_name, "KHR_materials_sheen")?.unwrap_or(0.0);
+            let factor = if color.max_element() > 0.0 { 1.0 } else { 0.0 };
+            (factor, color, roughness)
+        }
+        None => (defaults.sheen, defaults.sheen_color, defaults.sheen_roughness),
+    };
+    let (anisotropy, anisotropy_rotation) = match extension_object(extensions, "KHR_materials_anisotropy", mat_name)? {
+        Some(ext) => (
+            ext_f32(ext, "anisotropyStrength", mat_name, "KHR_materials_anisotropy")?.unwrap_or(0.0),
+            ext_f32(ext, "anisotropyRotation", mat_name, "KHR_materials_anisotropy")?.unwrap_or(0.0),
+        ),
+        None => (defaults.anisotropy, defaults.anisotropy_rotation),
+    };
+    let (iridescence, iridescence_ior, iridescence_thickness) =
+        match extension_object(extensions, "KHR_materials_iridescence", mat_name)? {
+            Some(ext) => (
+                ext_f32(ext, "iridescenceFactor", mat_name, "KHR_materials_iridescence")?.unwrap_or(0.0),
+                ext_f32(ext, "iridescenceIor", mat_name, "KHR_materials_iridescence")?.unwrap_or(1.3),
+                ext_f32(ext, "iridescenceThicknessMaximum", mat_name, "KHR_materials_iridescence")?.unwrap_or(400.0),
+            ),
+            None => (defaults.iridescence, defaults.iridescence_ior, defaults.iridescence_thickness),
+        };
     let transmission =
         extension_factor(extension(extensions, "KHR_materials_transmission"), "transmissionFactor").unwrap_or(0.0);
     let volume = extension(extensions, "KHR_materials_volume");
     let clearcoat = extension(extensions, "KHR_materials_clearcoat");
-    let clearcoat_roughness = clearcoat.map_or(Material::default().clearcoat_roughness, |_| {
+    let clearcoat_roughness = clearcoat.map_or(defaults.clearcoat_roughness, |_| {
         extension_factor(clearcoat, "clearcoatRoughnessFactor").unwrap_or(0.0)
     });
     let emissive_strength =
@@ -1057,6 +1124,14 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
         roughness: pbr.roughness_factor().max(0.04),
         clearcoat: extension_factor(clearcoat, "clearcoatFactor").unwrap_or(0.0),
         clearcoat_roughness,
+        sheen,
+        sheen_color,
+        sheen_roughness,
+        anisotropy,
+        anisotropy_rotation,
+        iridescence,
+        iridescence_ior,
+        iridescence_thickness,
         emissive: Vec3::from_array(gltf_mat.emissive_factor()) * emissive_strength,
         double_sided: gltf_mat.double_sided(),
         unlit,
@@ -1074,11 +1149,9 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
         attenuation_distance: volume
             .and_then(|volume| extension_factor(Some(volume), "attenuationDistance"))
             .unwrap_or(f32::INFINITY),
-        ..Material::default()
+        ..defaults
     };
-    material.check().map_err(|error| {
-        Error::new(format!("a model material {:?}: {}", gltf_mat.name().unwrap_or(""), error.message()))
-    })?;
+    material.check().map_err(|error| Error::new(format!("a model material {mat_name:?}: {}", error.message())))?;
     Ok((material, tex_coord))
 }
 
@@ -1087,6 +1160,98 @@ fn extension<'a>(
     name: &str,
 ) -> Option<&'a serde_json::Value> {
     extensions?.get(name)
+}
+
+fn extension_object<'a>(
+    extensions: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    name: &str,
+    mat_name: &str,
+) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>> {
+    let Some(value) = extension(extensions, name) else {
+        return Ok(None);
+    };
+    value
+        .as_object()
+        .map(Some)
+        .ok_or_else(|| Error::new(format!("a model material {mat_name:?}: {name} must be an object")))
+}
+
+fn finite_f32(value: &serde_json::Value, what: &str) -> Result<f32> {
+    let number = value.as_f64().ok_or_else(|| Error::new(format!("{what} must be a finite number")))?;
+    let cast = number as f32;
+    if !cast.is_finite() {
+        return Err(Error::new(format!("{what} must be a finite number, not {number}")));
+    }
+    Ok(cast)
+}
+
+fn ext_f32(
+    ext: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    mat_name: &str,
+    ext_name: &str,
+) -> Result<Option<f32>> {
+    let Some(value) = ext.get(key) else {
+        return Ok(None);
+    };
+    finite_f32(value, &format!("a model material {mat_name:?}: {ext_name} {key}")).map(Some)
+}
+
+fn ext_vec2(
+    ext: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    mat_name: &str,
+    ext_name: &str,
+) -> Result<Option<Vec2>> {
+    let Some(value) = ext.get(key) else {
+        return Ok(None);
+    };
+    let what = format!("a model material {mat_name:?}: {ext_name} {key}");
+    let Some(items) = value.as_array() else {
+        return Err(Error::new(format!("{what} must be an array of 2 finite numbers")));
+    };
+    if items.len() != 2 {
+        return Err(Error::new(format!("{what} must have 2 elements, not {}", items.len())));
+    }
+    Ok(Some(Vec2::new(finite_f32(&items[0], &what)?, finite_f32(&items[1], &what)?)))
+}
+
+fn ext_vec3(
+    ext: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    mat_name: &str,
+    ext_name: &str,
+) -> Result<Option<Vec3>> {
+    let Some(value) = ext.get(key) else {
+        return Ok(None);
+    };
+    let what = format!("a model material {mat_name:?}: {ext_name} {key}");
+    let Some(items) = value.as_array() else {
+        return Err(Error::new(format!("{what} must be an array of 3 finite numbers")));
+    };
+    if items.len() != 3 {
+        return Err(Error::new(format!("{what} must have 3 elements, not {}", items.len())));
+    }
+    Ok(Some(Vec3::new(finite_f32(&items[0], &what)?, finite_f32(&items[1], &what)?, finite_f32(&items[2], &what)?)))
+}
+
+fn texture_transform(
+    extensions: Option<&serde_json::Map<String, serde_json::Value>>,
+    mat_name: &str,
+    slot: &str,
+) -> Result<UvTransform> {
+    let Some(value) = extension(extensions, "KHR_texture_transform") else {
+        return Ok(UvTransform::IDENTITY);
+    };
+    let ext_name = format!("{slot} KHR_texture_transform");
+    let Some(ext) = value.as_object() else {
+        return Err(Error::new(format!("a model material {mat_name:?}: {ext_name} must be an object")));
+    };
+    Ok(UvTransform {
+        offset: ext_vec2(ext, "offset", mat_name, &ext_name)?.unwrap_or(Vec2::ZERO),
+        scale: ext_vec2(ext, "scale", mat_name, &ext_name)?.unwrap_or(Vec2::ONE),
+        rotation: ext_f32(ext, "rotation", mat_name, &ext_name)?.unwrap_or(0.0),
+    })
 }
 
 fn extension_factor(extension: Option<&serde_json::Value>, key: &str) -> Option<f32> {
@@ -1481,6 +1646,566 @@ mod tests {
         let material = &parts[0].material;
         assert!(material.unlit, "KHR_materials_unlit maps to unlit");
         assert!((material.emissive - Vec3::new(2.0, 4.0, 0.8)).length() < 1e-6, "emissiveStrength scales emissive");
+        Ok(())
+    }
+
+    #[test]
+    fn gltf_texture_transform_applies_independently_across_shared_images() -> Result<()> {
+        let mut bin = Bin::new();
+        let png = png_bytes(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]);
+        let img_view = bin.views.len();
+        bin.views.push(json!({"buffer": 0, "byteOffset": bin.bytes.len(), "byteLength": png.len()}));
+        bin.bytes.extend_from_slice(&png);
+        let uvs = bin.f32("VEC2", &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        let quad_left = quad_primitive(
+            &mut bin,
+            &[-2.0, 0.5, 0.0, -1.0, 0.5, 0.0, -1.0, -0.5, 0.0, -2.0, -0.5, 0.0],
+            &[("TEXCOORD_0", uvs)],
+        );
+        let mut quad_right = quad_primitive(
+            &mut bin,
+            &[-0.5, 0.5, 0.0, 0.5, 0.5, 0.0, 0.5, -0.5, 0.0, -0.5, -0.5, 0.0],
+            &[("TEXCOORD_0", uvs)],
+        );
+        quad_right["material"] = json!(1);
+        let mut quad_default = quad_primitive(
+            &mut bin,
+            &[1.0, 0.5, 0.0, 2.0, 0.5, 0.0, 2.0, -0.5, 0.0, 1.0, -0.5, 0.0],
+            &[("TEXCOORD_0", uvs)],
+        );
+        quad_default["material"] = json!(2);
+        let mut quad_copy = quad_primitive(
+            &mut bin,
+            &[-2.0, -1.0, 0.0, -1.0, -1.0, 0.0, -1.0, -2.0, 0.0, -2.0, -2.0, 0.0],
+            &[("TEXCOORD_0", uvs)],
+        );
+        quad_copy["material"] = json!(3);
+        let xform_left = json!({"KHR_texture_transform": {"offset": [0.5, 0.0], "scale": [1.0, 1.0], "rotation": 0.0}});
+        let xform_emissive =
+            json!({"KHR_texture_transform": {"offset": [0.25, 0.5], "scale": [2.0, 3.0], "rotation": 0.25}});
+        let xform_normal =
+            json!({"KHR_texture_transform": {"offset": [0.1, 0.2], "scale": [0.5, 0.5], "rotation": -0.5}});
+        let xform_mr = json!({"KHR_texture_transform": {"offset": [0.0, 0.25], "scale": [4.0, 2.0], "rotation": 1.0}});
+        let xform_ao = json!({"KHR_texture_transform": {"offset": [0.75, 0.25], "scale": [1.5, 0.5], "rotation": 0.5}});
+        let xform_right = json!({"KHR_texture_transform": {"offset": [0.0, 0.0], "scale": [2.0, 2.0], "rotation": std::f32::consts::FRAC_PI_2}});
+        let glb = bin.glb(json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [quad_left, quad_right, quad_default, quad_copy]}],
+            "images": [{"bufferView": img_view, "mimeType": "image/png"}],
+            "samplers": [
+                {"wrapS": 10497, "wrapT": 10497, "magFilter": 9728},
+                {"wrapS": 33071, "wrapT": 33071, "magFilter": 9728}
+            ],
+            "textures": [
+                {"source": 0, "sampler": 0},
+                {"source": 0, "sampler": 1}
+            ],
+            "materials": [
+                {
+                    "name": "Left",
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": {"index": 0, "extensions": xform_left},
+                        "metallicRoughnessTexture": {"index": 0, "extensions": xform_mr},
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 1.0
+                    },
+                    "emissiveTexture": {"index": 0, "extensions": xform_emissive},
+                    "normalTexture": {"index": 0, "extensions": xform_normal},
+                    "occlusionTexture": {"index": 0, "extensions": xform_ao}
+                },
+                {
+                    "name": "Right",
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": {"index": 1, "extensions": xform_right},
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 1.0
+                    }
+                },
+                {
+                    "name": "Default",
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": {"index": 0},
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 1.0
+                    }
+                },
+                {
+                    "name": "LeftCopy",
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": {"index": 0, "extensions": xform_left},
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 1.0
+                    }
+                }
+            ]
+        }));
+        let parts = load(&glb)?;
+        let left_mat = &parts[0].material;
+        let right_mat = &parts[1].material;
+        let default_mat = &parts[2].material;
+        let copy_mat = &parts[3].material;
+        let left = left_mat.texture.as_ref().expect("left baseColor");
+        let right = right_mat.texture.as_ref().expect("right baseColor");
+        let default = default_mat.texture.as_ref().expect("default baseColor");
+        let copy = copy_mat.texture.as_ref().expect("copy baseColor");
+        assert!(!Arc::ptr_eq(left, right), "distinct transforms do not share an Arc<Texture>");
+        assert!(!Arc::ptr_eq(left, default), "transformed and identity textures do not share an Arc<Texture>");
+        assert!(Arc::ptr_eq(left, copy), "identical sampler and transform reuse the cached Arc<Texture>");
+        assert_eq!(left.offset, Vec2::new(0.5, 0.0));
+        assert_eq!(left.repeat, Vec2::ONE);
+        assert_eq!(left.rotation, 0.0);
+        assert_eq!(left.wrap_u, TextureWrap::Repeat);
+        assert_eq!(right.offset, Vec2::ZERO);
+        assert_eq!(right.repeat, Vec2::new(2.0, 2.0));
+        assert!((right.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert_eq!(right.wrap_u, TextureWrap::ClampToEdge);
+        assert_eq!(right.wrap_v, TextureWrap::ClampToEdge);
+        assert_eq!(default.offset, Vec2::ZERO);
+        assert_eq!(default.repeat, Vec2::ONE);
+        assert_eq!(default.rotation, 0.0);
+
+        let em = left_mat.emissive_map.as_ref().expect("emissive");
+        assert_eq!((em.offset, em.repeat, em.rotation), (Vec2::new(0.25, 0.5), Vec2::new(2.0, 3.0), 0.25));
+        let nm = left_mat.normal_map.as_ref().expect("normal");
+        assert_eq!((nm.offset, nm.repeat, nm.rotation), (Vec2::new(0.1, 0.2), Vec2::new(0.5, 0.5), -0.5));
+        let mr = left_mat.roughness_map.as_ref().expect("metallicRoughness");
+        assert_eq!((mr.offset, mr.repeat, mr.rotation), (Vec2::new(0.0, 0.25), Vec2::new(4.0, 2.0), 1.0));
+        let ao = left_mat.ao_map.as_ref().expect("occlusion");
+        assert_eq!((ao.offset, ao.repeat, ao.rotation), (Vec2::new(0.75, 0.25), Vec2::new(1.5, 0.5), 0.5));
+
+        let shifted_quad = build_glb(
+            &build_gltf_json(
+                {
+                    let (mut b, _, _, _) = quad_bin();
+                    b.extend_from_slice(&png);
+                    b.len()
+                },
+                None,
+                quad_bin().1,
+                quad_bin().2,
+                quad_bin().3,
+                r#"{"bufferView":3,"mimeType":"image/png"}"#,
+                &format!(r#",{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#, quad_bin().0.len(), png.len()),
+                r#"{"doubleSided":true,"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"offset":[0.5,0.0],"scale":[1.0,1.0],"rotation":0.0}}},"metallicFactor":0,"roughnessFactor":1}}"#,
+            )
+            .replace("33071", "10497"),
+            &{
+                let (mut b, _, _, _) = quad_bin();
+                b.extend_from_slice(&png);
+                b
+            },
+        );
+        let shifted_img = render_parts(load(&shifted_quad)?);
+        let top_left = at(&shifted_img, 20, 20);
+        let top_right = at(&shifted_img, 44, 20);
+        assert!(top_left[1] > 200 && top_left[0] < 20, "offset 0.5 shifts top-left to green: {top_left:?}");
+        assert!(top_right[0] > 200 && top_right[1] < 20, "offset 0.5 wraps top-right to red: {top_right:?}");
+
+        let rotated_quad = build_glb(
+            &build_gltf_json(
+                {
+                    let (mut b, _, _, _) = quad_bin();
+                    b.extend_from_slice(&png);
+                    b.len()
+                },
+                None,
+                quad_bin().1,
+                quad_bin().2,
+                quad_bin().3,
+                r#"{"bufferView":3,"mimeType":"image/png"}"#,
+                &format!(r#",{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#, quad_bin().0.len(), png.len()),
+                &format!(
+                    r#"{{"doubleSided":true,"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0,"extensions":{{"KHR_texture_transform":{{"rotation":{}}}}}}},"metallicFactor":0,"roughnessFactor":1}}}}"#,
+                    std::f32::consts::FRAC_PI_2
+                ),
+            )
+            .replace("33071", "10497"),
+            &{
+                let (mut b, _, _, _) = quad_bin();
+                b.extend_from_slice(&png);
+                b
+            },
+        );
+        let rot_img = render_parts(load(&rotated_quad)?);
+        let rot_tl = at(&rot_img, 20, 20);
+        let rot_bl = at(&rot_img, 20, 44);
+        assert!(rot_tl[1] > 200 && rot_tl[0] < 20, "rotation pi/2 hits green at top-left: {rot_tl:?}");
+        assert!(rot_bl[0] > 200 && rot_bl[1] < 20, "rotation pi/2 hits red at bottom-left: {rot_bl:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn gltf_sheen_anisotropy_and_iridescence_extensions_map_to_material() -> Result<()> {
+        let (bin, uv_offset, idx_offset, pos_len) = quad_bin();
+        let load_mat = |mat_json: &Value| -> Result<Material> {
+            let json = build_gltf_json(bin.len(), None, uv_offset, idx_offset, pos_len, "", "", &mat_json.to_string());
+            Ok(load(&build_glb(&json, &bin))?[0].material.clone())
+        };
+
+        let full = load_mat(&json!({
+            "name": "DesignerFabric",
+            "extensions": {
+                "KHR_materials_sheen": {
+                    "sheenColorFactor": [0.8, 0.4, 0.2],
+                    "sheenRoughnessFactor": 0.35
+                },
+                "KHR_materials_anisotropy": {
+                    "anisotropyStrength": 0.7,
+                    "anisotropyRotation": 0.6
+                },
+                "KHR_materials_iridescence": {
+                    "iridescenceFactor": 0.9,
+                    "iridescenceIor": 1.8,
+                    "iridescenceThicknessMaximum": 520.0
+                }
+            }
+        }))?;
+        assert_eq!(full.sheen, 1.0);
+        assert!((full.sheen_color - Vec3::new(0.8, 0.4, 0.2)).length() < 1e-6);
+        assert!((full.sheen_roughness - 0.35).abs() < 1e-6);
+        assert!((full.anisotropy - 0.7).abs() < 1e-6);
+        assert!((full.anisotropy_rotation - 0.6).abs() < 1e-6);
+        assert!((full.iridescence - 0.9).abs() < 1e-6);
+        assert!((full.iridescence_ior - 1.8).abs() < 1e-6);
+        assert!((full.iridescence_thickness - 520.0).abs() < 1e-6);
+
+        let empty_exts = load_mat(&json!({
+            "name": "Defaults",
+            "extensions": {
+                "KHR_materials_sheen": {},
+                "KHR_materials_anisotropy": {},
+                "KHR_materials_iridescence": {}
+            }
+        }))?;
+        assert_eq!(empty_exts.sheen, 0.0);
+        assert_eq!(empty_exts.sheen_color, Vec3::ZERO);
+        assert_eq!(empty_exts.sheen_roughness, 0.0);
+        assert_eq!(empty_exts.anisotropy, 0.0);
+        assert_eq!(empty_exts.anisotropy_rotation, 0.0);
+        assert_eq!(empty_exts.iridescence, 0.0);
+        assert!((empty_exts.iridescence_ior - 1.3).abs() < 1e-6);
+        assert!((empty_exts.iridescence_thickness - 400.0).abs() < 1e-6);
+
+        let hdr_sheen = load_mat(&json!({
+            "name": "HdrSheen",
+            "extensions": {
+                "KHR_materials_sheen": {"sheenColorFactor": [1.5, 0.5, 0.0]}
+            }
+        }))?;
+        assert_eq!(hdr_sheen.sheen, 1.0);
+        assert!((hdr_sheen.sheen_color - Vec3::new(1.5, 0.5, 0.0)).length() < 1e-6);
+
+        let zero_sheen = load_mat(&json!({
+            "name": "ZeroSheen",
+            "extensions": {
+                "KHR_materials_sheen": {"sheenColorFactor": [0.0, 0.0, 0.0], "sheenRoughnessFactor": 0.8}
+            }
+        }))?;
+        assert_eq!(zero_sheen.sheen, 0.0);
+        assert_eq!(zero_sheen.sheen_color, Vec3::ZERO);
+        assert!((zero_sheen.sheen_roughness - 0.8).abs() < 1e-6);
+
+        let plain = load_mat(&json!({"pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1]}}))?;
+        let def = Material::default();
+        assert_eq!(
+            (plain.sheen, plain.sheen_color, plain.sheen_roughness),
+            (def.sheen, def.sheen_color, def.sheen_roughness)
+        );
+        assert_eq!((plain.anisotropy, plain.anisotropy_rotation), (def.anisotropy, def.anisotropy_rotation));
+        assert_eq!(
+            (plain.iridescence, plain.iridescence_ior, plain.iridescence_thickness),
+            (def.iridescence, def.iridescence_ior, def.iridescence_thickness)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_gltf_material_and_texture_extensions_fail_naming_the_material() -> Result<()> {
+        let (mut bin, uv_offset, idx_offset, pos_len) = quad_bin();
+        let png = png_bytes(1, 1, &[255, 255, 255, 255]);
+        let img_offset = bin.len();
+        bin.extend_from_slice(&png);
+        let img_view = format!(r#",{{"buffer":0,"byteOffset":{img_offset},"byteLength":{}}}"#, png.len());
+        let load_err = |mat_json: Value| -> String {
+            let json = build_gltf_json(
+                bin.len(),
+                None,
+                uv_offset,
+                idx_offset,
+                pos_len,
+                r#"{"bufferView":3,"mimeType":"image/png"}"#,
+                &img_view,
+                &mat_json.to_string(),
+            );
+            error_of(load(&build_glb(&json, &bin)))
+        };
+
+        let cases = [
+            (
+                json!({"name": "BadTexObj", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0, "extensions": {"KHR_texture_transform": 42}}}}),
+                "BadTexObj",
+                "KHR_texture_transform",
+            ),
+            (
+                json!({"name": "BadOffsetLen", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"offset": [0.1, 0.2, 0.3]}}}}}),
+                "BadOffsetLen",
+                "offset",
+            ),
+            (
+                json!({"name": "BadScaleInf", "normalTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"scale": [1e39, 1.0]}}}}),
+                "BadScaleInf",
+                "scale",
+            ),
+            (
+                json!({"name": "BadRotType", "emissiveTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"rotation": "half"}}}}),
+                "BadRotType",
+                "rotation",
+            ),
+            (
+                json!({"name": "BadRotInf", "occlusionTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"rotation": 1e39}}}}),
+                "BadRotInf",
+                "rotation",
+            ),
+            (
+                json!({"name": "BadMrOffset", "pbrMetallicRoughness": {"metallicRoughnessTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"offset": [0.5]}}}}}),
+                "BadMrOffset",
+                "offset",
+            ),
+            (
+                json!({"name": "BadSheenObj", "extensions": {"KHR_materials_sheen": []}}),
+                "BadSheenObj",
+                "KHR_materials_sheen",
+            ),
+            (
+                json!({"name": "BadSheenLen", "extensions": {"KHR_materials_sheen": {"sheenColorFactor": [0.5, 0.2]}}}),
+                "BadSheenLen",
+                "sheenColorFactor",
+            ),
+            (
+                json!({"name": "BadSheenNeg", "extensions": {"KHR_materials_sheen": {"sheenColorFactor": [-0.1, 0.0, 0.0]}}}),
+                "BadSheenNeg",
+                "sheenColor",
+            ),
+            (
+                json!({"name": "BadSheenInf", "extensions": {"KHR_materials_sheen": {"sheenColorFactor": [1e39, 0.0, 0.0]}}}),
+                "BadSheenInf",
+                "sheenColorFactor",
+            ),
+            (
+                json!({"name": "BadSheenRough", "extensions": {"KHR_materials_sheen": {"sheenRoughnessFactor": 1.2}}}),
+                "BadSheenRough",
+                "sheenRoughness",
+            ),
+            (
+                json!({"name": "BadSheenRoughInf", "extensions": {"KHR_materials_sheen": {"sheenRoughnessFactor": -1e39}}}),
+                "BadSheenRoughInf",
+                "sheenRoughnessFactor",
+            ),
+            (
+                json!({"name": "BadAnisoObj", "extensions": {"KHR_materials_anisotropy": null}}),
+                "BadAnisoObj",
+                "KHR_materials_anisotropy",
+            ),
+            (
+                json!({"name": "BadAnisoStr", "extensions": {"KHR_materials_anisotropy": {"anisotropyStrength": 1.5}}}),
+                "BadAnisoStr",
+                "anisotropy",
+            ),
+            (
+                json!({"name": "BadAnisoNeg", "extensions": {"KHR_materials_anisotropy": {"anisotropyStrength": -0.2}}}),
+                "BadAnisoNeg",
+                "anisotropy",
+            ),
+            (
+                json!({"name": "BadAnisoRot", "extensions": {"KHR_materials_anisotropy": {"anisotropyRotation": 1e39}}}),
+                "BadAnisoRot",
+                "anisotropyRotation",
+            ),
+            (
+                json!({"name": "BadIridObj", "extensions": {"KHR_materials_iridescence": true}}),
+                "BadIridObj",
+                "KHR_materials_iridescence",
+            ),
+            (
+                json!({"name": "BadIridFactor", "extensions": {"KHR_materials_iridescence": {"iridescenceFactor": 1.1}}}),
+                "BadIridFactor",
+                "iridescence",
+            ),
+            (
+                json!({"name": "BadIridIorLow", "extensions": {"KHR_materials_iridescence": {"iridescenceIor": 0.9}}}),
+                "BadIridIorLow",
+                "iridescenceIor",
+            ),
+            (
+                json!({"name": "BadIridIorHigh", "extensions": {"KHR_materials_iridescence": {"iridescenceIor": 2.8}}}),
+                "BadIridIorHigh",
+                "iridescenceIor",
+            ),
+            (
+                json!({"name": "BadIridThickNeg", "extensions": {"KHR_materials_iridescence": {"iridescenceThicknessMaximum": -10.0}}}),
+                "BadIridThickNeg",
+                "iridescenceThickness",
+            ),
+            (
+                json!({"name": "BadIridThickHigh", "extensions": {"KHR_materials_iridescence": {"iridescenceThicknessMaximum": 1500.0}}}),
+                "BadIridThickHigh",
+                "iridescenceThickness",
+            ),
+            (
+                json!({"name": "BadIridThickInf", "extensions": {"KHR_materials_iridescence": {"iridescenceThicknessMaximum": 1e39}}}),
+                "BadIridThickInf",
+                "iridescenceThicknessMaximum",
+            ),
+        ];
+        for (mat_json, mat_name, field) in cases {
+            let message = load_err(mat_json);
+            assert!(
+                message.contains(mat_name) && message.contains(field),
+                "expected {mat_name} and {field} in: {message}"
+            );
+        }
+        Ok(())
+    }
+
+    fn extended_materials_scene(with_extensions: bool) -> Result<Scene> {
+        let mut bin = Bin::new();
+        let png = png_bytes(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]);
+        let img_view = bin.views.len();
+        bin.views.push(json!({"buffer": 0, "byteOffset": bin.bytes.len(), "byteLength": png.len()}));
+        bin.bytes.extend_from_slice(&png);
+        let uvs = bin.f32("VEC2", &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        let normals = bin.f32("VEC3", &QUAD_NORMALS);
+        let mut p0 = quad_primitive(
+            &mut bin,
+            &[-1.8, 0.5, 0.0, -0.9, 0.5, 0.0, -0.9, -0.5, 0.0, -1.8, -0.5, 0.0],
+            &[("NORMAL", normals), ("TEXCOORD_0", uvs)],
+        );
+        p0["material"] = json!(0);
+        let mut p1 = quad_primitive(
+            &mut bin,
+            &[-0.8, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0, -0.5, 0.0, -0.8, -0.5, 0.0],
+            &[("NORMAL", normals)],
+        );
+        p1["material"] = json!(1);
+        let mut p2 = quad_primitive(
+            &mut bin,
+            &[0.1, 0.5, 0.0, 0.9, 0.5, 0.0, 0.9, -0.5, 0.0, 0.1, -0.5, 0.0],
+            &[("NORMAL", normals)],
+        );
+        p2["material"] = json!(2);
+        let mut p3 = quad_primitive(
+            &mut bin,
+            &[1.0, 0.5, 0.0, 1.8, 0.5, 0.0, 1.8, -0.5, 0.0, 1.0, -0.5, 0.0],
+            &[("NORMAL", normals)],
+        );
+        p3["material"] = json!(3);
+        let materials = if with_extensions {
+            json!([
+                {
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": {
+                            "index": 0,
+                            "extensions": {"KHR_texture_transform": {"offset": [0.25, 0.0], "scale": [2.0, 2.0], "rotation": std::f32::consts::FRAC_PI_4}}
+                        },
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 0.8
+                    }
+                },
+                {
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": {"baseColorFactor": [0.2, 0.2, 0.35, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.8},
+                    "extensions": {"KHR_materials_sheen": {"sheenColorFactor": [1.0, 0.85, 0.7], "sheenRoughnessFactor": 0.25}}
+                },
+                {
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": {"baseColorFactor": [0.85, 0.85, 0.9, 1.0], "metallicFactor": 1.0, "roughnessFactor": 0.25},
+                    "extensions": {"KHR_materials_anisotropy": {"anisotropyStrength": 0.85, "anisotropyRotation": 0.7}}
+                },
+                {
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.82, 0.88, 1.0], "metallicFactor": 0.9, "roughnessFactor": 0.2},
+                    "extensions": {"KHR_materials_iridescence": {"iridescenceFactor": 1.0, "iridescenceIor": 1.6, "iridescenceThicknessMaximum": 420.0}}
+                }
+            ])
+        } else {
+            json!([
+                {"doubleSided": true, "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0, "roughnessFactor": 0.8}},
+                {"doubleSided": true, "pbrMetallicRoughness": {"baseColorFactor": [0.2, 0.2, 0.35, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.8}},
+                {"doubleSided": true, "pbrMetallicRoughness": {"baseColorFactor": [0.85, 0.85, 0.9, 1.0], "metallicFactor": 1.0, "roughnessFactor": 0.25}},
+                {"doubleSided": true, "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.82, 0.88, 1.0], "metallicFactor": 0.9, "roughnessFactor": 0.2}}
+            ])
+        };
+        let glb = bin.glb(json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [p0, p1, p2, p3]}],
+            "images": [{"bufferView": img_view, "mimeType": "image/png"}],
+            "samplers": [{"wrapS": 10497, "wrapT": 10497, "magFilter": 9728}],
+            "textures": [{"source": 0, "sampler": 0}],
+            "materials": materials
+        }));
+        let parts = load(&glb)?;
+        Ok(Scene {
+            camera: Camera { position: Vec3::new(0.0, 0.4, 3.6), ..Camera::default() },
+            environment: Environment::Studio,
+            lights: vec![
+                Light { kind: LightKind::Ambient, intensity: 0.2, ..Light::default() },
+                Light {
+                    kind: LightKind::Directional,
+                    intensity: 2.5,
+                    position: Vec3::new(2.0, 2.0, 3.0),
+                    ..Light::default()
+                },
+            ],
+            antialias: 1,
+            objects: parts
+                .into_iter()
+                .map(|part| Object::Mesh { mesh: part.mesh, matrix: part.matrix, material: part.material })
+                .collect(),
+            ..Scene::default()
+        })
+    }
+
+    #[test]
+    fn gltf_material_and_texture_extensions_render_with_cpu_gpu_parity_and_determinism() -> Result<()> {
+        let plain = render::render(&extended_materials_scene(false)?, 160, 96, 1)?;
+        let scene = extended_materials_scene(true)?;
+        let cpu_one = render::render(&scene, 160, 96, 1)?;
+        let cpu_four = render::render(&scene, 160, 96, 4)?;
+        assert_eq!(cpu_one.rgba, cpu_four.rgba, "extended glTF CPU 1T == 4T");
+        assert_ne!(plain.rgba, cpu_one.rgba, "extensions visibly change the rendered image");
+        #[cfg(feature = "gpu")]
+        if let Some((device, queue)) = gpu_device() {
+            let gpu = crate::gpu::render_gpu(&device, &queue, &scene, 160, 96)?.read(&device, &queue)?;
+            let db = psnr(&cpu_one.rgba, &gpu.rgba);
+            assert!(db >= 35.0, "extended glTF GPU matches CPU: {db:.2} dB");
+            let renderer = Arc::new(crate::gpu::GpuRenderer::new(&device, &queue)?);
+            let paint = |renderer: &crate::gpu::GpuRenderer| {
+                let image = renderer.encode_and_submit(&scene, 160, 96).expect("encodes");
+                blake3::hash(&image.read(&device, &queue).expect("readback").rgba)
+            };
+            let one = paint(&renderer);
+            let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..4)
+                    .map(|_| {
+                        let renderer = renderer.clone();
+                        scope.spawn(move || paint(&renderer))
+                    })
+                    .collect();
+                handles.into_iter().map(|handle| handle.join().expect("thread")).collect()
+            });
+            assert!(hashes.iter().all(|hash| *hash == one), "extended glTF GPU 1T == 4T");
+        }
         Ok(())
     }
 
