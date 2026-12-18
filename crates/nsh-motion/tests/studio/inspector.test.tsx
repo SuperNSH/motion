@@ -1,4 +1,4 @@
-import { expect, open, test, type App } from "nsh/test";
+import { expect, open, test, type AccessibilityNode, type App } from "nsh/test";
 import { exportDisabled } from "../../../../tsx/native-studio-inspector";
 import { displayNumber } from "../../../../tsx/native-studio-ui";
 
@@ -16,6 +16,19 @@ const styleField = (app: App, id: string, key: string): string => style(app, id)
 const selected = (app: App, label: string): boolean => app.accessibility(`label:${label}`)?.selected === true;
 const has = (app: App, id: string, needle: string): boolean => text(app, `id:harness-layer-${id}`).includes(needle);
 const checked = (app: App, label: string): boolean => app.accessibility(`label:${label}`)?.checked === "true";
+
+function labelCounts(app: App): Record<string, number> {
+  const counts: Record<string, number> = {};
+  const walk = (node: AccessibilityNode): void => {
+    if (node.label) counts[node.label] = (counts[node.label] ?? 0) + 1;
+    for (const child of node.children) walk(child);
+  };
+  const root = app.accessibility();
+  if (root) walk(root);
+  return counts;
+}
+
+const repeatedLabels = (app: App): string[] => Object.entries(labelCounts(app)).filter(([, count]) => count > 1).map(([label]) => label);
 
 async function dragSlider(app: App, track: string, label: string, fraction: number): Promise<void> {
   const box = app.layout(track);
@@ -505,18 +518,12 @@ test("a sidecar whose read is still pending keeps Save and Export off on the Pro
   expect([app.shows("text:Not loaded"), app.shows("text:Loading…"), app.shows('text:Not loaded: main: layers[0].kind must be text, shape, badge or image, got "sticker". The file was left unchanged; Save and Export are off until it loads.')]).toEqual([true, false, true]);
 });
 
-// why: the page's own label texts (exact.html: f-fontSize, f-from, f-duration, f-radius, f-rotation, f-opacity, f-scale, f-shadowX, f-shadowY, f-transitionInDuration and f-transitionOutDuration), which the window uses verbatim.
-test("the inspector's field labels read the browser page's words", async () => {
+// why: the words are tied to exact.html by tests/studio_words.rs; this is the behaviour around them.
+test("the transform and shadow sliders drag by their labels and read back in the page's units", async () => {
   const app = await sidebar();
-  await app.press("label:Add text layer");
-  expect([app.count("label:Size"), app.count("label:Start"), app.count("label:Duration"), app.count("label:Font size"), app.count("label:Start f"), app.count("label:Duration f")]).toEqual([1, 1, 1, 0, 0, 0]);
   await app.press("label:Add shape layer");
-  expect([app.count("label:Radius"), app.count("label:Corner radius")]).toEqual([1, 0]);
-  expect([app.count("label:Rotation"), app.count("label:Scale"), app.count("label:Opacity"), app.count("label:Rotate °"), app.count("label:Scale %"), app.count("label:Opacity %")]).toEqual([1, 1, 1, 0, 0, 0]);
   expect([text(app, "id:scale-value"), text(app, "id:opacity-value")]).toEqual(["100%", "100%"]);
-  // why: the page groups the shadow's X and Y under its fieldset legend "Shadow", and the Transform's X and Y already answer to label:X and label:Y here, so the shadow's carry the section word.
   await app.press("label:Layer shadow");
-  expect([app.count("label:Shadow X"), app.count("label:Shadow Y"), app.count("label:X offset"), app.count("label:Y offset"), app.count("label:X"), app.count("label:Y")]).toEqual([1, 1, 0, 0, 1, 1]);
   const position = [text(app, "id:x-value"), text(app, "id:y-value")];
   await dragSlider(app, "id:inspector-shadow-x", "Shadow X", 0.9);
   await dragSlider(app, "id:inspector-shadow-y", "Shadow Y", -0.9);
@@ -524,15 +531,29 @@ test("the inspector's field labels read the browser page's words", async () => {
   await dragSlider(app, "id:inspector-rotation", "Rotation", 0.25);
   expect(Math.abs(Number(text(app, "id:rotation-value")) - 180)).toBeLessThanOrEqual(4);
   await dragSlider(app, "id:inspector-scale", "Scale", -1);
-  expect([text(app, "id:scale-value"), numbers(app, "2")[7]]).toEqual(["10%", 0.1]);
+  expect([text(app, "id:scale-value"), numbers(app, "1")[7]]).toEqual(["10%", 0.1]);
   await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
-  expect([text(app, "id:opacity-value"), numbers(app, "2")[8]]).toEqual(["0%", 0]);
+  expect([text(app, "id:opacity-value"), numbers(app, "1")[8]]).toEqual(["0%", 0]);
   await dragSlider(app, "id:inspector-opacity", "Opacity", 0.5);
-  expect([Number(text(app, "id:opacity-value").replace("%", "")) > 40, numbers(app, "2")[8] > 0.4]).toEqual([true, true]);
+  expect([Number(text(app, "id:opacity-value").replace("%", "")) > 40, numbers(app, "1")[8] > 0.4]).toEqual([true, true]);
   await app.press("label:Motion tab");
   await app.press("label:Transition in fade");
   await app.press("label:Transition out fade");
-  expect([app.count("label:In duration"), app.count("label:Out duration"), app.count("label:In length"), app.count("label:Out length")]).toEqual([1, 1, 0, 0]);
+  expect([app.count("label:In duration"), app.count("label:Out duration")]).toEqual([1, 1]);
+});
+
+test("on the Style tab with a shadow on, every control has a label of its own: the shadow's Blur is Shadow Blur, beside Appearance's Blur", async () => {
+  const app = await sidebar();
+  for (const add of ["Add text layer", "Add shape layer", "Add badge layer"]) {
+    await app.press(`label:${add}`);
+    await app.press("label:Layer shadow");
+    expect([app.count("label:Blur"), app.count("label:Shadow Blur"), repeatedLabels(app)], add).toEqual([1, 1, []]);
+    await app.press("label:Delete layer");
+  }
+  await selectSupersetLayer(app, "image-1", "Logo");
+  expect([app.count("label:Layer shadow"), app.count("label:Blur"), app.count("label:Shadow Blur"), repeatedLabels(app)]).toEqual([1, 1, 1, []]);
+  await dragSlider(app, "id:inspector-shadow-blur", "Shadow Blur", 0.5);
+  expect([Math.abs(Number(text(app, "id:shadow-blur-value")) - 108) <= 3, text(app, "id:blur-value")]).toEqual([true, "0"]);
 });
 
 const styleHas = (app: App, id: string, needle: string): boolean => text(app, `id:harness-style-${id}`).includes(needle);

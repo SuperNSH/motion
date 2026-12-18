@@ -50,6 +50,7 @@ export type StudioStore = {
   loadError: () => string | null;
   saveStatus: () => SaveStatus;
   saveError: () => string | null;
+  editedWhileSaving: () => boolean;
   mp4Status: () => Mp4Status;
   mp4Message: () => string | null;
 };
@@ -68,6 +69,7 @@ type Internals = {
   loadError: Signal<string | null>;
   saveStatus: Signal<SaveStatus>;
   saveError: Signal<string | null>;
+  editedWhileSaving: Signal<boolean>;
   mp4Status: Signal<Mp4Status>;
   mp4Message: Signal<string | null>;
 };
@@ -134,6 +136,7 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
   const loadError = signal<string | null>(null);
   const saveStatus = signal<SaveStatus>("idle");
   const saveError = signal<string | null>(null);
+  const editedWhileSaving = signal(false);
   const mp4Status = signal<Mp4Status>("idle");
   const mp4Message = signal<string | null>(null);
 
@@ -230,6 +233,7 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
     loadError,
     saveStatus,
     saveError,
+    editedWhileSaving,
     mp4Status,
     mp4Message,
   };
@@ -240,6 +244,7 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
     loadError,
     saveStatus,
     saveError,
+    editedWhileSaving,
     mp4Status,
     mp4Message,
   });
@@ -315,8 +320,10 @@ export async function saveStudioSidecar(store: StudioStore): Promise<void> {
   }
   io.saveStatus.set("saving");
   io.saveError.set(null);
+  io.editedWhileSaving.set(false);
   try {
-    const sidecar = serializeStudioSidecar(untracked(store.state));
+    const snapshot = untracked(store.state);
+    const sidecar = serializeStudioSidecar(snapshot);
     const tooLarge = await sidecarTooLarge(sidecar);
     if (tooLarge !== null) {
       io.saveError.set(tooLarge);
@@ -324,7 +331,11 @@ export async function saveStudioSidecar(store: StudioStore): Promise<void> {
       return;
     }
     await io.write(path, sidecarText(sidecar));
-    store.dispatch({ type: "MARK_SAVED" });
+    // why: the size count and the write span macrotasks, so an edit can land in between; marking it saved would leave it off disk under a Saved status.
+    const current = untracked(store.state);
+    const edited = current.documents !== snapshot.documents;
+    if (!edited) store.dispatch({ type: "MARK_SAVED" });
+    io.editedWhileSaving.set(edited && current.dirty);
     io.saveStatus.set("saved");
   } catch (error) {
     io.saveError.set(messageOf(error));

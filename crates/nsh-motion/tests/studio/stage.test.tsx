@@ -1,6 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
 import { appearanceStyle, applyResize, arrowPath, badgeItemAlign, boxEffects, edgeClip, gizmoPoints, hitTestLayer, imageBoxStyle, imageItemStyle, inverseRotate, lineBarStyle, resizeRotated, rotationFor, rotatePoint, shapeKey, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
-import { defaultLayer, evalLayerAtFrame, parseStudioDocument, type StudioLayer, type StudioTransition } from "../../../../tsx/native-studio-state.ts";
+import { defaultLayer, evalLayerAtFrame, parseStudioSidecar, type StudioLayer, type StudioTransition } from "../../../../tsx/native-studio-state.ts";
 import superset from "../fixtures/studio/superset-sidecar.json";
 import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 
@@ -330,7 +330,7 @@ test("the stage draws every shape kind, the grid and the multi-selection box at 
 test("the stage paints an image, a gradient with blend, blur and backdrop blur, and a styled text as the painter and the export do", async () => {
   const app = await stage();
   await app.press("label:Load the superset sidecar");
-  const [logo, glass, note, tag] = parseStudioDocument(superset.compositions.main, 30).layers;
+  const [logo, glass, note, tag] = parseStudioSidecar(superset, () => 30).main.layers;
   expect([text(app, "id:harness-layers"), text(app, "id:harness-order"), text(app, "id:harness-markers")]).toEqual(["4", "image-1,glass,note,tag", "5"]);
   expect([imageBoxStyle(logo), imageItemStyle(logo)]).toEqual([
     { width: "100%", height: "100%", overflow: "hidden", borderRadius: 6, borderWidth: 2, borderColor: "#ffffff40", boxShadow: "0px 4px 8px #00000080" },

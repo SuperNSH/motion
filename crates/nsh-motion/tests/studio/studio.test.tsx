@@ -477,12 +477,13 @@ test("while the sidecar's first read is pending, Save and Export MP4 are off in 
   expect([text(app, "id:pending-written"), text(app, "id:save-status"), app.shows("text:Saved")]).toEqual(["original,layer-1", "Saved scene.studio.json", true]);
 });
 
-test("saveStatusText orders saving, save errors, load errors, loading, dirty, saved, loaded and missing", () => {
-  const store = (patch: Partial<Record<"saveStatus" | "saveError" | "loadStatus" | "loadError" | "dirty" | "sidecarPath", () => unknown>>): StudioStore =>
-    ({ saveStatus: () => "idle", saveError: () => null, loadStatus: () => "missing", loadError: () => null, dirty: () => false, sidecarPath: () => "/tmp/reel.studio.json", ...patch }) as unknown as StudioStore;
+test("saveStatusText orders saving, save errors, load errors, loading, saved but overtaken, dirty, saved, loaded and missing", () => {
+  const store = (patch: Partial<Record<"saveStatus" | "saveError" | "editedWhileSaving" | "loadStatus" | "loadError" | "dirty" | "sidecarPath", () => unknown>>): StudioStore =>
+    ({ saveStatus: () => "idle", saveError: () => null, editedWhileSaving: () => false, loadStatus: () => "missing", loadError: () => null, dirty: () => false, sidecarPath: () => "/tmp/reel.studio.json", ...patch }) as unknown as StudioStore;
   expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true }))).toEqual({ text: "Unsaved changes", color: INK.amber });
+  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true, editedWhileSaving: () => true }))).toEqual({ text: "Saved reel.studio.json, except the changes made while it was saving", color: INK.amber });
   expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded" }))).toEqual({ text: "Saved reel.studio.json", color: INK.emerald });
-  expect(saveStatusText(store({ saveStatus: () => "saving", dirty: () => true }))).toEqual({ text: "Saving…", color: INK.muted });
+  expect(saveStatusText(store({ saveStatus: () => "saving", loadStatus: () => "loaded", dirty: () => true, editedWhileSaving: () => true }))).toEqual({ text: "Saving…", color: INK.muted });
   expect(saveStatusText(store({ saveStatus: () => "error", saveError: () => "disk full", dirty: () => true }))).toEqual({ text: "Not saved: disk full", color: INK.rose });
   expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", dirty: () => true }))).toEqual({ text: "Not loaded: bad json. The file was left unchanged; Save and Export are off until it loads.", color: INK.rose });
   expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", saveStatus: () => "error", saveError: () => "the sidecar could not be loaded, so it was left unchanged (bad json)", dirty: () => true }))).toEqual({ text: "Not saved: the sidecar could not be loaded, so it was left unchanged (bad json)", color: INK.rose });

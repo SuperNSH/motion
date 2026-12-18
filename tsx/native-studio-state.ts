@@ -247,8 +247,8 @@ export type StudioAction =
   | { type: "SET_TAB"; tab: StudioTab }
   | { type: "TOGGLE_SAFE" }
   | { type: "TOGGLE_GRID" }
-  | { type: "LOAD_SIDECAR"; json: unknown; documents?: undefined }
-  | { type: "LOAD_SIDECAR"; documents: StudioDocuments; format: number; json?: undefined }
+  | { type: "LOAD_SIDECAR"; json: unknown; documents?: never; format?: never }
+  | { type: "LOAD_SIDECAR"; documents: StudioDocuments; format: number; json?: never }
   | { type: "MARK_SAVED" }
   | { type: "SYNC_PLAYBACK"; frame?: number; playing?: boolean; loop?: boolean; rate?: number; inFrame?: number | null; outFrame?: number | null; compId?: string }
   | { type: "LOAD_COMPS"; comps: StudioComp[] }
@@ -1996,10 +1996,6 @@ export function serializeStudioSidecar(state: StudioState, compIds?: readonly st
   return { format: SIDECAR_FORMAT, compositions };
 }
 
-export function serializeStudioSidecarText(state: StudioState, compIds?: readonly string[]): string {
-  return sidecarText(serializeStudioSidecar(state, compIds));
-}
-
 export function sidecarText(sidecar: ReturnType<typeof serializeStudioSidecar>): string {
   return `${JSON.stringify(sidecar, null, 2)}\n`;
 }
@@ -2490,10 +2486,6 @@ function drained<T>(steps: Generator<unknown, T, void>): T {
   let next = steps.next();
   while (!next.done) next = steps.next();
   return next.value;
-}
-
-export function parseStudioDocument(value: unknown, fps: number): StudioDocument {
-  return drained(documentSteps(value, fps));
 }
 
 export function parseStudioSidecar(json: unknown, fpsOf: (id: string) => number): StudioDocuments {

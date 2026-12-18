@@ -527,7 +527,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             <>
               <Field {...drag} id="shadow-x" label="Shadow X" min={-50} max={50} step={1} value={() => l().shadow?.x ?? 0} onChange={(x) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), x: Math.round(x) } })}  disabled={locked()} />
               <Field {...drag} id="shadow-y" label="Shadow Y" min={-50} max={50} step={1} value={() => l().shadow?.y ?? 0} onChange={(y) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), y: Math.round(y) } })}  disabled={locked()} />
-              <Field {...drag} id="shadow-blur" label="Blur" min={0} max={MAX_SHADOW_BLUR} step={1} value={() => l().shadow?.blur ?? 0} onChange={(blur) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), blur: Math.round(blur) } })}  disabled={locked()} />
+              <Field {...drag} id="shadow-blur" label="Shadow Blur" min={0} max={MAX_SHADOW_BLUR} step={1} value={() => l().shadow?.blur ?? 0} onChange={(blur) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), blur: Math.round(blur) } })}  disabled={locked()} />
             </>
           )}
         </If>
