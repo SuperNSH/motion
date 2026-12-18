@@ -258,6 +258,10 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
 }
 
 fn video_hashes(fixture: &str, composition: &str, workers: usize) -> String {
+    video_hashes_with_renderer(fixture, composition, workers, Renderer::Auto)
+}
+
+fn video_hashes_with_renderer(fixture: &str, composition: &str, workers: usize, renderer: Renderer) -> String {
     let dir = tempfile::tempdir().expect("a temp dir");
     let hashes = dir.path().join("hashes.txt");
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(fixture);
@@ -266,6 +270,7 @@ fn video_hashes(fixture: &str, composition: &str, workers: usize) -> String {
     job.concurrency = Some(workers);
     job.frame_hashes = Some(hashes.clone());
     job.hardware = nsh_media::Hardware::Software;
+    job.renderer = renderer;
     nsh_motion::render(&job, |_| {}).expect("renders");
     std::fs::read_to_string(&hashes).expect("the hash file")
 }
@@ -1707,5 +1712,59 @@ fn reactive_iridescence_renders_with_cpu_gpu_parity_and_determinism() {
             .expect_err("invalid iridescence should fail");
         let msg = err.to_string();
         assert!(msg.contains(expected), "expected {expected} for {mode}, got: {msg}");
+    }
+}
+
+#[test]
+fn gltf_material_and_texture_extensions_render_with_cpu_gpu_parity_and_determinism() {
+    let fixture = || {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        for name in ["gltf_exts.tsx", "gltf_exts.gltf"] {
+            let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(name);
+            std::fs::copy(from, dir.path().join(name)).expect("the fixture");
+        }
+        let entry = dir.path().join("gltf_exts.tsx");
+        (dir, entry)
+    };
+    let still_exts = |frame: u32, renderer: Renderer| {
+        let (dir, entry) = fixture();
+        let out = dir.path().join("gltf_exts.png");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some("exts".to_owned());
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (_, cpu) = still_exts(0, Renderer::Cpu).expect("CPU gltf_exts");
+    match still_exts(0, Renderer::Gpu) {
+        Ok((_, gpu)) => {
+            let db = psnr(&cpu, &gpu);
+            assert!(db >= 40.0, "glTF extensions GPU matches CPU: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    }
+
+    let hashes = |workers: usize, renderer: Renderer| {
+        let (dir, entry) = fixture();
+        let hashes = dir.path().join("hashes.txt");
+        let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+        job.composition = Some("exts".to_owned());
+        job.concurrency = Some(workers);
+        job.renderer = renderer;
+        job.frame_hashes = Some(hashes.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        nsh_motion::render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(&hashes).expect("the hash file")
+    };
+
+    let one = hashes(1, Renderer::Cpu);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, hashes(4, Renderer::Cpu), "glTF extensions CPU 1T == 4T");
+    if cfg!(target_os = "macos") {
+        let gpu_one = hashes(1, Renderer::Gpu);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(gpu_one, hashes(4, Renderer::Gpu), "glTF extensions GPU 1T == 4T");
     }
 }
