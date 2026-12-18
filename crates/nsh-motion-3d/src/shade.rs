@@ -48,6 +48,10 @@ pub(crate) struct Surface {
     pub roughness: f32,
     pub clearcoat: f32,
     pub clearcoat_roughness: f32,
+    pub sheen: f32,
+    pub sheen_color: Vec3,
+    pub sheen_roughness: f32,
+    pub toon_steps: u32,
     pub emissive: Vec3,
     pub ao: f32,
     pub receive_shadow: bool,
@@ -161,6 +165,21 @@ impl Lighting {
         let coat_roughness = surface.clearcoat_roughness.clamp(0.04, 1.0);
         let coat_alpha = (coat_roughness * coat_roughness).max(1e-3);
         let coat_alpha2 = coat_alpha * coat_alpha;
+        let sheen = surface.sheen.clamp(0.0, 1.0);
+        let has_sheen = sheen > 0.0;
+        let sheen_color = if has_sheen { surface.sheen_color.max(Vec3::ZERO) } else { Vec3::ZERO };
+        let sheen_tint = sheen_color * sheen;
+        let sheen_inv_alpha = if has_sheen {
+            let sr = surface.sheen_roughness.clamp(0.04, 1.0);
+            1.0 / (sr * sr).max(0.0016)
+        } else {
+            0.0
+        };
+        let is_toon = surface.toon_steps >= 2;
+        let toon_f = surface.toon_steps as f32;
+        let rim_factor = if has_sheen { (1.0 - nv).powi(3) } else { 0.0 };
+        let sheen_atten =
+            if has_sheen { 1.0 - 0.15 * sheen * sheen_color.max_element().min(1.0) * rim_factor } else { 1.0 };
         let mut color = Vec3::ZERO;
         for (index, light) in self.direct.iter().enumerate() {
             if let Direct::RectArea(rect) = *light {
@@ -169,6 +188,9 @@ impl Lighting {
                     normal,
                     view,
                     nv,
+                    albedo: surface.albedo,
+                    metalness: surface.metalness,
+                    roughness,
                     alpha,
                     alpha2,
                     f0,
@@ -177,6 +199,12 @@ impl Lighting {
                     coat,
                     coat_alpha,
                     coat_alpha2,
+                    sheen,
+                    sheen_tint,
+                    sheen_inv_alpha,
+                    rim_factor,
+                    sheen_atten,
+                    toon_steps: surface.toon_steps,
                 };
                 color += shade_rect_area(rect, params);
                 continue;
@@ -200,16 +228,51 @@ impl Lighting {
             let half = (to_light + view).normalize_or_zero();
             let nh = normal.dot(half).max(0.0);
             let vh = view.dot(half).max(0.0);
-            let fresnel = f0 + (Vec3::ONE - f0) * (1.0 - vh).powi(5);
-            let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
-            let diffuse = (Vec3::ONE - fresnel) * diffuse_albedo / PI;
-            let mut contrib = diffuse + specular;
-            if coat > 0.0 {
-                let f_coat = (0.04 + 0.96 * (1.0 - vh).powi(5)) * coat;
-                let coat_spec = f_coat * ggx(nh, coat_alpha2) * smith(nl, nv, coat_alpha2);
-                contrib = contrib * (1.0 - f_coat) + Vec3::splat(coat_spec);
+            let f_pow5 = (1.0 - vh).powi(5);
+            if !is_toon && !has_sheen {
+                let fresnel = f0 + (Vec3::ONE - f0) * f_pow5;
+                let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
+                let diffuse = (Vec3::ONE - fresnel) * diffuse_albedo / PI;
+                let mut contrib = diffuse + specular;
+                if coat > 0.0 {
+                    let f_coat = (0.04 + 0.96 * f_pow5) * coat;
+                    let coat_spec = f_coat * ggx(nh, coat_alpha2) * smith(nl, nv, coat_alpha2);
+                    contrib = contrib * (1.0 - f_coat) + Vec3::splat(coat_spec);
+                }
+                color += contrib * radiance * (nl * visibility);
+            } else if is_toon {
+                let toon_nl = quantize_toon(nl, toon_f);
+                let diffuse = (Vec3::ONE - f0) * (diffuse_albedo / PI) * toon_nl;
+                let gloss = ((0.8 - roughness) / 0.8).clamp(0.0, 1.0);
+                let spec_edge = 1.0 - 0.04 - roughness * 0.08;
+                let cel_spec = smoothstep(spec_edge - 0.008, spec_edge + 0.008, nh) * smoothstep(0.0, 0.05, nl);
+                let specular = Vec3::splat(0.4).lerp(surface.albedo, surface.metalness) * (cel_spec * gloss);
+                let mut contrib = diffuse + specular;
+                if has_sheen {
+                    let sheen_direct =
+                        sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + 0.25 * rim_factor / PI);
+                    contrib = contrib * sheen_atten + sheen_direct * nl;
+                }
+                if coat > 0.0 {
+                    let f_coat = (0.04 + 0.96 * f_pow5) * coat;
+                    let coat_spec = f_coat * ggx(nh, coat_alpha2) * smith(nl, nv, coat_alpha2) * nl;
+                    contrib = contrib * (1.0 - f_coat) + Vec3::splat(coat_spec);
+                }
+                color += contrib * radiance * visibility;
+            } else {
+                let fresnel = f0 + (Vec3::ONE - f0) * f_pow5;
+                let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
+                let diffuse = (Vec3::ONE - fresnel) * diffuse_albedo / PI;
+                let sheen_direct =
+                    sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + 0.25 * rim_factor / PI);
+                let mut contrib = (diffuse + specular) * sheen_atten + sheen_direct;
+                if coat > 0.0 {
+                    let f_coat = (0.04 + 0.96 * f_pow5) * coat;
+                    let coat_spec = f_coat * ggx(nh, coat_alpha2) * smith(nl, nv, coat_alpha2);
+                    contrib = contrib * (1.0 - f_coat) + Vec3::splat(coat_spec);
+                }
+                color += contrib * radiance * (nl * visibility);
             }
-            color += contrib * radiance * (nl * visibility);
         }
         let mut indirect_diffuse = self.ambient;
         for hemi in &self.hemispheres {
@@ -217,6 +280,8 @@ impl Lighting {
             indirect_diffuse += hemi.ground.lerp(hemi.sky, weight);
         }
         let mut ibl = diffuse_albedo * indirect_diffuse;
+        let mut sheen_env = indirect_diffuse;
+        let mut coat_ibl = None;
         if self.environment != Environment::None && self.env_intensity > 0.0 {
             let env_scale = self.env_intensity;
             let env_normal = self.rotate_env(normal);
@@ -237,15 +302,25 @@ impl Lighting {
             let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
             let diffuse_ibl = (Vec3::ONE - fss_ess - fms * ems).max(Vec3::ZERO) * diffuse_albedo * diffuse_light;
             ibl += diffuse_ibl + specular_ibl;
+            if has_sheen {
+                sheen_env += diffuse_light;
+            }
             if coat > 0.0 {
                 let coat_brdf = env_brdf(coat_roughness, nv);
                 let coat_f = (0.04 * coat_brdf.x + coat_brdf.y) * coat;
                 let coat_env = radiance(coat_roughness) * env_scale;
                 let coat_prefiltered = coat_env.lerp(env_blur, coat_roughness * coat_roughness * coat_roughness);
-                ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
+                coat_ibl = Some((coat_f, coat_prefiltered));
             }
         }
-        color + ibl * surface.ao + surface.emissive
+        if has_sheen {
+            ibl = ibl * sheen_atten + sheen_tint * (rim_factor * 0.5) * sheen_env;
+        }
+        if let Some((coat_f, coat_prefiltered)) = coat_ibl {
+            ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
+        }
+        let out = color + ibl * surface.ao + surface.emissive;
+        if (has_sheen || is_toon) && !out.is_finite() { Vec3::ZERO } else { out }
     }
 }
 
@@ -274,6 +349,9 @@ struct ShadePoint {
     normal: Vec3,
     view: Vec3,
     nv: f32,
+    albedo: Vec3,
+    metalness: f32,
+    roughness: f32,
     alpha: f32,
     alpha2: f32,
     f0: Vec3,
@@ -282,6 +360,12 @@ struct ShadePoint {
     coat: f32,
     coat_alpha: f32,
     coat_alpha2: f32,
+    sheen: f32,
+    sheen_tint: Vec3,
+    sheen_inv_alpha: f32,
+    rim_factor: f32,
+    sheen_atten: f32,
+    toon_steps: u32,
 }
 
 fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
@@ -342,8 +426,18 @@ fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
     let half_diff = (to_diff + s.view).normalize_or_zero();
     let vh_diff = s.view.dot(half_diff).max(0.0);
     let f_diff_pow5 = (1.0 - vh_diff).powi(5);
-    let fresnel_diff = s.f0 + (Vec3::ONE - s.f0) * f_diff_pow5;
-    let mut diffuse = (Vec3::ONE - fresnel_diff) * (s.diffuse_albedo / PI) * form_factor;
+    let is_toon = s.toon_steps >= 2;
+    let has_sheen = s.sheen > 0.0;
+    let mut diffuse = if is_toon {
+        let q_ff = quantize_toon(form_factor, s.toon_steps as f32);
+        (Vec3::ONE - s.f0) * (s.diffuse_albedo / PI) * q_ff
+    } else {
+        let fresnel_diff = s.f0 + (Vec3::ONE - s.f0) * f_diff_pow5;
+        (Vec3::ONE - fresnel_diff) * (s.diffuse_albedo / PI) * form_factor
+    };
+    if has_sheen {
+        diffuse = diffuse * s.sheen_atten + s.sheen_tint * (0.25 * s.rim_factor / PI * form_factor);
+    }
     if s.coat > 0.0 {
         let f_coat_diff = (0.04 + 0.96 * f_diff_pow5) * s.coat;
         diffuse *= 1.0 - f_coat_diff;
@@ -371,20 +465,71 @@ fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
         let nh = s.normal.dot(half).max(0.0);
         let vh = s.view.dot(half).max(0.0);
         let f_pow5 = (1.0 - vh).powi(5);
-        let fresnel = s.f0 + (Vec3::ONE - s.f0) * f_pow5;
-        let radius = (area * cos_l / PI).sqrt();
-        let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
-        let spec_norm = (s.alpha / (s.alpha + alpha_area)).powi(2);
-        let mut base_spec = fresnel * s.energy_comp * (ggx(nh, s.alpha2) * smith(nl, s.nv, s.alpha2) * spec_norm);
-        if s.coat > 0.0 {
-            let f_coat = (0.04 + 0.96 * f_pow5) * s.coat;
-            let coat_norm = (s.coat_alpha / (s.coat_alpha + alpha_area)).powi(2);
-            let coat_spec = f_coat * ggx(nh, s.coat_alpha2) * smith(nl, s.nv, s.coat_alpha2) * coat_norm;
-            base_spec = base_spec * (1.0 - f_coat) + Vec3::splat(coat_spec);
+        if !is_toon && !has_sheen {
+            let fresnel = s.f0 + (Vec3::ONE - s.f0) * f_pow5;
+            let radius = (area * cos_l / PI).sqrt();
+            let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
+            let spec_norm = (s.alpha / (s.alpha + alpha_area)).powi(2);
+            let mut base_spec = fresnel * s.energy_comp * (ggx(nh, s.alpha2) * smith(nl, s.nv, s.alpha2) * spec_norm);
+            if s.coat > 0.0 {
+                let f_coat = (0.04 + 0.96 * f_pow5) * s.coat;
+                let coat_norm = (s.coat_alpha / (s.coat_alpha + alpha_area)).powi(2);
+                let coat_spec = f_coat * ggx(nh, s.coat_alpha2) * smith(nl, s.nv, s.coat_alpha2) * coat_norm;
+                base_spec = base_spec * (1.0 - f_coat) + Vec3::splat(coat_spec);
+            }
+            specular_total = base_spec * (solid_angle * nl);
+        } else if is_toon {
+            let gloss = ((0.8 - s.roughness) / 0.8).clamp(0.0, 1.0);
+            let spec_edge = 1.0 - 0.04 - s.roughness * 0.08;
+            let cel_spec = smoothstep(spec_edge - 0.008, spec_edge + 0.008, nh) * smoothstep(0.0, 0.05, nl);
+            let mut base_spec = Vec3::splat(0.4).lerp(s.albedo, s.metalness) * (cel_spec * gloss * solid_angle);
+            if has_sheen {
+                base_spec = base_spec * s.sheen_atten
+                    + s.sheen_tint * (charlie_d(nh, s.sheen_inv_alpha) * sheen_vis(nl, s.nv) * solid_angle * nl);
+            }
+            if s.coat > 0.0 {
+                let radius = (area * cos_l / PI).sqrt();
+                let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
+                let f_coat = (0.04 + 0.96 * f_pow5) * s.coat;
+                let coat_norm = (s.coat_alpha / (s.coat_alpha + alpha_area)).powi(2);
+                let coat_spec =
+                    f_coat * ggx(nh, s.coat_alpha2) * smith(nl, s.nv, s.coat_alpha2) * coat_norm * (solid_angle * nl);
+                base_spec = base_spec * (1.0 - f_coat) + Vec3::splat(coat_spec);
+            }
+            specular_total = base_spec;
+        } else {
+            let fresnel = s.f0 + (Vec3::ONE - s.f0) * f_pow5;
+            let radius = (area * cos_l / PI).sqrt();
+            let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
+            let spec_norm = (s.alpha / (s.alpha + alpha_area)).powi(2);
+            let mut base_spec = fresnel * s.energy_comp * (ggx(nh, s.alpha2) * smith(nl, s.nv, s.alpha2) * spec_norm);
+            base_spec =
+                base_spec * s.sheen_atten + s.sheen_tint * (charlie_d(nh, s.sheen_inv_alpha) * sheen_vis(nl, s.nv));
+            if s.coat > 0.0 {
+                let f_coat = (0.04 + 0.96 * f_pow5) * s.coat;
+                let coat_norm = (s.coat_alpha / (s.coat_alpha + alpha_area)).powi(2);
+                let coat_spec = f_coat * ggx(nh, s.coat_alpha2) * smith(nl, s.nv, s.coat_alpha2) * coat_norm;
+                base_spec = base_spec * (1.0 - f_coat) + Vec3::splat(coat_spec);
+            }
+            specular_total = base_spec * (solid_angle * nl);
         }
-        specular_total = base_spec * (solid_angle * nl);
     }
     (diffuse + specular_total) * rect.radiance
+}
+
+fn charlie_d(nh: f32, inv_alpha: f32) -> f32 {
+    let cos2h = nh * nh;
+    let sin2h = (1.0 - cos2h).max(0.0078125);
+    let d = (2.0 + inv_alpha) * sin2h.powf(inv_alpha * 0.5) / (2.0 * PI);
+    if d.is_finite() { d } else { 0.0 }
+}
+
+fn sheen_vis(nl: f32, nv: f32) -> f32 {
+    1.0 / (4.0 * (nl + nv - nl * nv).max(0.1))
+}
+
+fn quantize_toon(value: f32, steps: f32) -> f32 {
+    if value <= 0.0 { 0.0 } else { (value.clamp(0.0, 1.0) * steps).ceil().min(steps) / steps }
 }
 
 fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {

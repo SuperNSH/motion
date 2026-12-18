@@ -733,6 +733,26 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
     if let Some(value) = fields.get("clearcoatRoughness").filter(|value| !value.is_null()) {
         material.clearcoat_roughness = unit(Some(value), "material clearcoatRoughness")?;
     }
+    if let Some(value) = fields.get("sheen").filter(|value| !value.is_null()) {
+        material.sheen = unit(Some(value), "material sheen")?;
+    }
+    if let Some(value) = fields.get("sheenColor").filter(|value| !value.is_null()) {
+        material.sheen_color = color3(Some(value), "material sheenColor")?;
+    }
+    if let Some(value) = fields.get("sheenRoughness").filter(|value| !value.is_null()) {
+        material.sheen_roughness = unit(Some(value), "material sheenRoughness")?;
+    }
+    if let Some(value) = fields.get("toonSteps").filter(|value| !value.is_null()) {
+        let Some(steps) = value.as_u64() else {
+            return Err(Error::new(format!(
+                "material toonSteps must be 0 or a whole number from 2 to 16, not {value}"
+            )));
+        };
+        if steps == 1 || steps > 16 {
+            return Err(Error::new(format!("material toonSteps must be 0 or from 2 to 16, not {steps}")));
+        }
+        material.toon_steps = steps as u32;
+    }
     material.wireframe = flag(fields.get("wireframe"), "material wireframe", false)?;
     material.flat_shading = flag(fields.get("flatShading"), "material flatShading", false)?;
     material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", false)?;

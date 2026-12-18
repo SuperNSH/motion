@@ -788,3 +788,186 @@ fn post_rejects_invalid_values_and_parses_json() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sheen_adds_magenta_grazing_rim_and_zero_matches_baseline() -> Result<()> {
+    let make_scene = |sheen: f32, sheen_color: Vec3, sheen_roughness: f32| -> Result<Scene> {
+        let mut mat = Material::default();
+        mat.color = srgb_color(0.18, 0.20, 0.26).extend(1.0);
+        mat.roughness = 0.75;
+        mat.sheen = sheen;
+        mat.sheen_color = sheen_color;
+        mat.sheen_roughness = sheen_roughness;
+        let mut key = Light::default();
+        key.kind = LightKind::Directional;
+        key.position = Vec3::new(0.0, 0.2, 4.0);
+        key.intensity = 2.0;
+        let mut amb = Light::default();
+        amb.kind = LightKind::Ambient;
+        amb.intensity = 0.35;
+        let mut scene = dark_scene(vec![Object::Mesh {
+            mesh: Arc::new(primitive("sphere", &[1.0])?),
+            matrix: Mat4::IDENTITY,
+            material: mat,
+        }]);
+        scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.lights = vec![key, amb];
+        scene.environment = Environment::Studio;
+        scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+        Ok(scene)
+    };
+
+    let base_scene = make_scene(0.0, Vec3::ONE, 0.5)?;
+    let base_img = render(&base_scene, 160, 160, 1)?;
+    let explicit_zero = make_scene(0.0, srgb_color(1.0, 0.4, 0.8), 0.4)?;
+    let zero_img = render(&explicit_zero, 160, 160, 1)?;
+    assert_eq!(base_img.rgba, zero_img.rgba, "sheen 0 matches baseline bit-identically");
+
+    let velvet_scene = make_scene(1.0, srgb_color(1.0, 0.4, 0.8), 0.4)?;
+    let velvet_img = render(&velvet_scene, 160, 160, 1)?;
+    let velvet_4t = render(&velvet_scene, 160, 160, 4)?;
+    assert_eq!(velvet_img.rgba, velvet_4t.rgba, "CPU sheen 1T == 4T");
+
+    let luma = |p: [u8; 4]| 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]);
+    let rim_base = pixel(&base_img, 125, 80);
+    let rim_velvet = pixel(&velvet_img, 125, 80);
+    assert!(
+        luma(rim_velvet) > luma(rim_base) + 20.0,
+        "velvet rim must be brighter: base={rim_base:?}, velvet={rim_velvet:?}"
+    );
+    assert!(
+        rim_velvet[0] > rim_velvet[1] + 20 && rim_velvet[2] > rim_velvet[1] + 10,
+        "velvet rim must be magenta-tinted: {rim_velvet:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn toon_steps_quantizes_bands_and_works_with_clearcoat_shadows_and_emissive() -> Result<()> {
+    let make_toon = |toon_steps: u32, roughness: f32| -> Result<Scene> {
+        let mut mat = Material::default();
+        mat.color = srgb_color(0.85, 0.85, 0.83).extend(1.0);
+        mat.roughness = roughness;
+        mat.toon_steps = toon_steps;
+        let mut key = Light::default();
+        key.kind = LightKind::Directional;
+        key.position = Vec3::new(1.8, 1.0, 3.0);
+        key.intensity = 2.2;
+        let mut scene = dark_scene(vec![Object::Mesh {
+            mesh: Arc::new(primitive("sphere", &[1.0])?),
+            matrix: Mat4::IDENTITY,
+            material: mat,
+        }]);
+        scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.lights = vec![key];
+        scene.tone_mapping = ToneMapping::Linear;
+        scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+        Ok(scene)
+    };
+
+    let smooth = render(&make_toon(0, 0.85)?, 160, 160, 1)?;
+    let cel = render(&make_toon(3, 0.85)?, 160, 160, 1)?;
+    let cel_4t = render(&make_toon(3, 0.85)?, 160, 160, 4)?;
+    assert_eq!(cel.rgba, cel_4t.rgba, "CPU toon 1T == 4T");
+
+    let unique_in_row = |img: &Image| -> std::collections::BTreeSet<[u8; 3]> {
+        (38..122)
+            .map(|x| {
+                let p = pixel(img, x, 80);
+                [p[0], p[1], p[2]]
+            })
+            .collect()
+    };
+    let smooth_levels = unique_in_row(&smooth);
+    let cel_levels = unique_in_row(&cel);
+    assert!(smooth_levels.len() > 25, "PBR gradient has many levels: {}", smooth_levels.len());
+    assert!(
+        (2..=4).contains(&cel_levels.len()),
+        "toonSteps 3 produces 2..=4 flat quantized bands, got {}: {cel_levels:?}",
+        cel_levels.len()
+    );
+
+    let mut glossy = Material::default();
+    glossy.color = srgb_color(0.2, 0.5, 0.9).extend(1.0);
+    glossy.roughness = 0.2;
+    glossy.clearcoat = 0.8;
+    glossy.clearcoat_roughness = 0.08;
+    glossy.emissive = Vec3::new(0.05, 0.02, 0.0);
+    glossy.toon_steps = 3;
+    glossy.double_sided = true;
+    glossy.clip_plane = Some(Vec4::new(0.0, 1.0, 0.0, 0.3));
+    let mut floor_mat = Material::default();
+    floor_mat.color = srgb_color(0.7, 0.7, 0.7).extend(1.0);
+    floor_mat.roughness = 0.9;
+    floor_mat.toon_steps = 3;
+    let mut combo = make_toon(3, 0.85)?;
+    combo.shadows = true;
+    combo.camera.position = Vec3::new(0.0, 1.2, 4.2);
+    combo.objects = vec![
+        Object::Mesh {
+            mesh: Arc::new(primitive("sphere", &[0.7])?),
+            matrix: Mat4::from_translation(Vec3::new(0.0, 0.6, 0.0)),
+            material: glossy,
+        },
+        Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[6.0, 6.0])?),
+            matrix: Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            material: floor_mat,
+        },
+    ];
+    let combo_1 = render(&combo, 128, 128, 1)?;
+    let combo_4 = render(&combo, 128, 128, 4)?;
+    assert_eq!(combo_1.rgba, combo_4.rgba, "combo toon+clearcoat+shadows+clip+emissive 1T == 4T");
+    Ok(())
+}
+
+#[test]
+fn sheen_and_toon_reject_invalid_values_and_parse_json() -> Result<()> {
+    let json = format!(
+        r#"{{{CAMERA},"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","matrix":{IDENTITY},"material":{{"sheen":0.85,"sheenColor":[1,0.4,0.8],"sheenRoughness":0.4,"toonSteps":4}}}}]}}"#
+    );
+    let scene = parse_scene(&json, &mut NoAssets)?;
+    let Object::Mesh { material, .. } = &scene.objects[0] else { panic!("mesh") };
+    assert!((material.sheen - 0.85).abs() < 1e-6);
+    assert!((material.sheen_roughness - 0.4).abs() < 1e-6);
+    assert_eq!(material.toon_steps, 4);
+    assert!((material.sheen_color - srgb_color(1.0, 0.4, 0.8)).length() < 1e-4);
+
+    for (mat_json, expected_key) in [
+        (r#""sheen":2"#, "sheen"),
+        (r#""sheen":-0.1"#, "sheen"),
+        (r#""sheenRoughness":-0.1"#, "sheenRoughness"),
+        (r#""sheenRoughness":1.5"#, "sheenRoughness"),
+        (r#""toonSteps":1"#, "toonSteps"),
+        (r#""toonSteps":99"#, "toonSteps"),
+        (r#""toonSteps":2.5"#, "toonSteps"),
+    ] {
+        let bad = format!(
+            r#"{{{CAMERA},"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","matrix":{IDENTITY},"material":{{{mat_json}}}}}]}}"#
+        );
+        let msg = parse_scene(&bad, &mut NoAssets).expect_err("invalid material JSON").to_string();
+        assert!(msg.contains(expected_key), "expected {expected_key} in {msg}");
+    }
+
+    let check_bad = |mutate: fn(&mut Material), needle: &str| {
+        let mut mat = Material::default();
+        mutate(&mut mat);
+        let mut s = dark_scene(vec![Object::Mesh {
+            mesh: Arc::new(primitive("sphere", &[0.5]).expect("sphere")),
+            matrix: Mat4::IDENTITY,
+            material: mat,
+        }]);
+        s.camera.position = Vec3::new(0.0, 0.0, 3.0);
+        let msg = render(&s, 32, 32, 1).expect_err("invalid Material struct must fail").to_string();
+        assert!(msg.contains(needle), "expected {needle} in {msg}");
+    };
+    check_bad(|m| m.sheen = 2.0, "sheen");
+    check_bad(|m| m.sheen = f32::NAN, "sheen");
+    check_bad(|m| m.sheen_roughness = -0.1, "sheenRoughness");
+    check_bad(|m| m.sheen_roughness = f32::INFINITY, "sheenRoughness");
+    check_bad(|m| m.toon_steps = 1, "toonSteps");
+    check_bad(|m| m.toon_steps = 99, "toonSteps");
+    Ok(())
+}

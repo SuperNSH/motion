@@ -1254,3 +1254,96 @@ fn reactive_sprite3d_animates_with_cpu_gpu_parity_and_determinism() {
         assert!(err.contains("Sprite3D"), "expected Sprite3D in error for {bad}, got: {err}");
     }
 }
+
+#[test]
+fn reactive_sheen_and_toon_render_with_cpu_gpu_parity_and_determinism() {
+    let still_mat = |composition: &str, props: Option<serde_json::Value>, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("sheen_toon.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/sheen_toon.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some(composition.to_owned());
+        job.props = props;
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (w, no_sheen) = still_mat("velvet", None, 0, Renderer::Cpu).expect("CPU velvet frame 0");
+    let (_, with_sheen) = still_mat("velvet", None, 2, Renderer::Cpu).expect("CPU velvet frame 2");
+    let (_, rough_sheen) = still_mat("velvet", None, 3, Renderer::Cpu).expect("CPU velvet frame 3");
+    assert_ne!(no_sheen, with_sheen, "reactive sheen changes image");
+    assert_ne!(with_sheen, rough_sheen, "reactive sheenRoughness changes image");
+
+    let luma = |p: [u8; 4]| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+    let rim_off = pixel_at(w, &no_sheen, 125, 80);
+    let rim_on = pixel_at(w, &with_sheen, 125, 80);
+    assert!(luma(rim_on) > luma(rim_off) + 20.0, "velvet rim brighter: off={rim_off:?} on={rim_on:?}");
+    assert!(rim_on[0] > rim_on[1] + 20 && rim_on[2] > rim_on[1] + 10, "velvet rim magenta: {rim_on:?}");
+
+    let (_, smooth_toon) = still_mat("toon", None, 0, Renderer::Cpu).expect("CPU toon frame 0");
+    let (_, cel_toon) = still_mat("toon", None, 2, Renderer::Cpu).expect("CPU toon frame 2");
+    let unique_row = |pixels: &[u8]| -> std::collections::BTreeSet<[u8; 3]> {
+        (38..122)
+            .map(|x| {
+                let p = pixel_at(w, pixels, x, 80);
+                [p[0], p[1], p[2]]
+            })
+            .collect()
+    };
+    assert!(unique_row(&smooth_toon).len() > 25, "smooth PBR has continuous gradient");
+    let cel_bands = unique_row(&cel_toon);
+    assert!((2..=4).contains(&cel_bands.len()), "toonSteps=3 has 2..=4 quantized bands, got {}", cel_bands.len());
+
+    let (_, base) = still_mat("baseline", Some(json!({ "mode": "default" })), 0, Renderer::Cpu).expect("baseline");
+    let (_, zero) = still_mat("baseline", Some(json!({ "mode": "explicit-zero" })), 0, Renderer::Cpu).expect("zero");
+    assert_eq!(base, zero, "sheen=0 toonSteps=0 matches baseline bit-identically");
+
+    for (comp, frame) in [("velvet", 2), ("toon", 2)] {
+        match still_mat(comp, None, frame, Renderer::Gpu) {
+            Ok((_, gpu)) => {
+                let (_, cpu) = still_mat(comp, None, frame, Renderer::Cpu).expect("CPU frame");
+                let db = psnr(&cpu, &gpu);
+                assert!(db >= 45.0, "TSX {comp} GPU matches CPU: {db:.2} dB");
+            }
+            Err(_) if !cfg!(target_os = "macos") => {}
+            Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+        }
+    }
+
+    for comp in ["velvet", "toon"] {
+        let one = video_hashes("sheen_toon.tsx", comp, 1);
+        assert_eq!(one.lines().count(), 4);
+        assert_eq!(one, video_hashes("sheen_toon.tsx", comp, 4), "TSX {comp} CPU 1T == 4T");
+        if cfg!(target_os = "macos") {
+            let gpu_hashes = |workers: usize| {
+                let dir = tempfile::tempdir().expect("a temp dir");
+                let hashes = dir.path().join("hashes.txt");
+                let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/sheen_toon.tsx");
+                let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+                job.composition = Some(comp.to_owned());
+                job.concurrency = Some(workers);
+                job.renderer = Renderer::Gpu;
+                job.frame_hashes = Some(hashes.clone());
+                job.hardware = nsh_media::Hardware::Software;
+                nsh_motion::render(&job, |_| {}).expect("renders");
+                std::fs::read_to_string(&hashes).expect("the hash file")
+            };
+            let gpu_one = gpu_hashes(1);
+            assert_eq!(gpu_one.lines().count(), 4);
+            assert_eq!(gpu_one, gpu_hashes(4), "TSX {comp} GPU 1T == 4T");
+        }
+    }
+
+    for (mode, expected) in [
+        ("bad-sheen", "sheen"),
+        ("bad-sheen-roughness", "sheenRoughness"),
+        ("bad-toon-one", "toonSteps"),
+        ("bad-toon-high", "toonSteps"),
+    ] {
+        let err = still_in("sheen_toon.tsx", Some("baseline"), Some(json!({ "mode": mode })), 0)
+            .expect_err("invalid sheen/toon should fail");
+        let msg = err.to_string();
+        assert!(msg.contains(expected), "expected {expected} for {mode}, got: {msg}");
+    }
+}

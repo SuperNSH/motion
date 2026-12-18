@@ -30,7 +30,7 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 15;
 const INSTANCE_FLOATS: usize = 29;
-const DRAW_BYTES: u64 = 336;
+const DRAW_BYTES: u64 = 352;
 const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 5 + 80 * MAX_LIGHTS;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
@@ -3519,7 +3519,7 @@ fn pipeline_kind(
         return PipelineKind::AlphaTest;
     }
     let plain = material.texture.is_none() && !has_vertex_color;
-    let no_coat = material.clearcoat <= 0.0;
+    let no_coat = material.clearcoat <= 0.0 && material.sheen <= 0.0 && material.toon_steps == 0;
     if material.double_sided {
         if plain && no_coat {
             PipelineKind::OpaquePlainNoCoatDouble
@@ -3581,6 +3581,10 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.roughness.to_bits() == b.roughness.to_bits()
         && a.clearcoat.to_bits() == b.clearcoat.to_bits()
         && a.clearcoat_roughness.to_bits() == b.clearcoat_roughness.to_bits()
+        && a.sheen.to_bits() == b.sheen.to_bits()
+        && a.sheen_color.to_array().map(f32::to_bits) == b.sheen_color.to_array().map(f32::to_bits)
+        && a.sheen_roughness.to_bits() == b.sheen_roughness.to_bits()
+        && a.toon_steps == b.toon_steps
         && a.emissive.to_array().map(f32::to_bits) == b.emissive.to_array().map(f32::to_bits)
         && a.wireframe == b.wireframe
         && a.flat_shading == b.flat_shading
@@ -3930,7 +3934,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
     draw.mat4(matrix);
     draw.mat4(&Mat4::from_mat3(Mat3::from_mat4(*matrix).inverse().transpose()));
     draw.vec4(material.color);
-    draw.vec4(material.emissive.extend(0.0));
+    draw.vec4(material.emissive.extend(material.sheen_roughness));
     let (mode, cutoff) = match material.alpha_mode {
         AlphaMode::Auto | AlphaMode::Blend => (0, 0.0),
         AlphaMode::Opaque => (1, 0.0),
@@ -3939,6 +3943,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
     draw.f32s(&[material.metalness, material.roughness, cutoff, material.shadow_catcher.unwrap_or(0.0)]);
     let ao_repeat = material.ao_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     draw.f32s(&[material.clearcoat, material.clearcoat_roughness, ao_repeat.x, ao_repeat.y]);
+    draw.vec4(material.sheen_color.extend(material.sheen));
     let albedo_repeat = material.texture.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     let emissive_repeat = material.emissive_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     let normal_repeat = material.normal_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
@@ -3961,7 +3966,8 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (u32::from(material.metalness_from_roughness) << 8)
         | (u32::from(material.ao_map.is_some()) << 9)
         | (u32::from(material.clip_plane.is_some()) << 10)
-        | (u32::from(material.point_disc) << 11);
+        | (u32::from(material.point_disc) << 11)
+        | ((material.toon_steps & 31) << 12);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
     draw.vec4(material.clip_plane.map_or(Vec4::ZERO, |plane| plane / plane.truncate().length()));
 }
