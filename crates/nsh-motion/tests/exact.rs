@@ -423,6 +423,30 @@ fn the_studio_page_carries_the_round_13_fixes() {
 }
 
 #[test]
+fn the_studio_page_carries_the_round_14_fixes() {
+    let dir = scratch("round-14");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hooks = [
+        "const MISSING_IMAGE_ERROR = /^layers\\[(\\d+)\\]\\.src\\b/;",
+        "if (MISSING_IMAGE_ERROR.test(message)) studio.refusedStatus = message;",
+        "const gone = next === null && stickyIsStudioError();",
+        "return text === studio.refusedStatus || text.replace(/ \\(composition .*\\)$/, \"\") === studio.state.studioError;",
+        "if (previous === next && !gone) return;",
+        "showFieldError(input, null); refusedFields.delete(input); studio.refusedStatus = null;",
+        "if (app.stickyStatus && !sticky) return;",
+    ];
+    let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
+    assert!(missing.is_empty(), "the page needs {missing:?}");
+    assert!(
+        !flat.contains("if (previous && $(\"status\").textContent === previous) clearStickyStatus();"),
+        "a sticky left by a refused edit clears once the poll reports its error gone, with or without the server's composition suffix"
+    );
+    server.shutdown();
+}
+
+#[test]
 fn consecutive_frames_and_a_frame_behind_the_engine_match_the_stills() {
     let dir = scratch("sequence");
     let entry = entry_in(dir.path());

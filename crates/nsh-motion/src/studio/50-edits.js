@@ -1,6 +1,7 @@
 const MAX_EDITS_BYTES = 2 * 1024 * 1024 - 4096;
 const NUDGE_RESET_MS = 500;
 const WIRE_DEFAULTS = { blend: "normal", blur: 0, backdropBlur: 0, fontStyle: "normal", textTransform: "none", textDecoration: "none", starPoints: 5, starInner: 0.45, headLength: 24, headAngle: 30, fit: "fill" };
+const MISSING_IMAGE_ERROR = /^layers\[(\d+)\]\.src\b/;
 const refusedFields = new Set();
 
 const studio = {
@@ -18,6 +19,7 @@ const studio = {
   copiedFromTsx: null,
   lastPost: null,
   docComposition: null,
+  refusedStatus: null,
   load: null
 };
 
@@ -436,6 +438,7 @@ function rollbackEdits(message, refused) {
   if (activeDiamond && !layerById(activeDiamond.id)) setActiveDiamond(null);
   detectRefusedFeature(message);
   setStatus(message, "bad", true);
+  if (MISSING_IMAGE_ERROR.test(message)) studio.refusedStatus = message;
   logClientError(message);
   afterEdit();
   markRefusedField(message, refused);
@@ -473,7 +476,7 @@ function markRefusedField(message, refused) {
 }
 
 function missingImageLayer() {
-  const match = studio.state && studio.state.studioError ? /^layers\[(\d+)\]\.src\b/.exec(studio.state.studioError) : null;
+  const match = studio.state && studio.state.studioError ? MISSING_IMAGE_ERROR.exec(studio.state.studioError) : null;
   const posted = studio.doc.layers.filter((layer) => !isImagePlaceholder(layer));
   const layer = match ? posted[Number(match[1])] : null;
   return layer && layer.kind === "image" ? layer : null;
@@ -485,12 +488,27 @@ function markStudioError() {
   else showFieldError($("f-src-field"), null);
 }
 
+// why: the server suffixes a refused edit's message with " (composition id)", which its polled studioError lacks
+function stickyIsStudioError() {
+  if (!app.stickyStatus) return false;
+  const text = $("status").textContent;
+  return text === studio.refusedStatus || text.replace(/ \(composition .*\)$/, "") === studio.state.studioError;
+}
+
 function syncStudioError(error) {
   const next = error || null;
-  if (!studio.state || studio.state.studioError === next) return;
+  if (!studio.state) return;
   const previous = studio.state.studioError;
+  const gone = next === null && stickyIsStudioError();
+  if (previous === next && !gone) return;
   studio.state.studioError = next;
-  if (previous && $("status").textContent === previous) clearStickyStatus();
+  if (gone) {
+    clearStickyStatus();
+    const input = $(FIELD_INPUTS.src);
+    showFieldError(input, null);
+    refusedFields.delete(input);
+    studio.refusedStatus = null;
+  }
   if (next) setStatus(next, "bad", true);
   clearFrameCache();
   ensureFrame();
