@@ -1,6 +1,6 @@
 const PI: f32 = 3.14159265358979;
 const MAX_LIGHTS: u32 = 32u;
-const NO_SHADOW: u32 = 0xffffffffu;
+const MAX_SHADOW_LAYERS: u32 = 24u;
 const SHADOW_BIAS: f32 = 0.002;
 
 struct Light {
@@ -9,19 +9,24 @@ struct Light {
     radiance: vec4f,
     axis: vec4f,
     cone: vec4f,
+    shadow: vec4f,
+}
+
+struct ShadowLayer {
+    view_projection: mat4x4f,
+    params: vec4f,
+    bounds: vec4f,
 }
 
 struct Frame {
     view_projection: mat4x4f,
-    light_view_projection: mat4x4f,
     eye: vec4f,
     ambient: vec4f,
     sh: array<vec4f, 9>,
     info: vec4u,
-    shadow: vec4f,
-    shadow_bounds: vec4f,
     fog: vec4f,
     fog_params: vec4f,
+    shadows: array<ShadowLayer, MAX_SHADOW_LAYERS>,
     lights: array<Light, MAX_LIGHTS>,
 }
 
@@ -38,7 +43,7 @@ struct Draw {
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
-@group(0) @binding(1) var shadow_map: texture_depth_2d;
+@group(0) @binding(1) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 @group(0) @binding(3) var env_map: texture_2d<f32>;
 @group(0) @binding(4) var env_sampler: sampler;
@@ -106,10 +111,6 @@ struct VertexOutShadow {
     @location(2) @interpolate(perspective, centroid) alpha: f32,
 }
 
-struct VertexShadowIn {
-    @location(0) position: vec3f,
-}
-
 fn normalize_or(value: vec3f, fallback: vec3f) -> vec3f {
     let length_squared = dot(value, value);
     if length_squared > 1e-20 && length_squared < 3.0e38 {
@@ -168,17 +169,6 @@ fn vs_instanced(vertex: VertexIn, inst: InstanceIn) -> VertexOut {
     out.color = vertex.color * inst.color;
     out.bary = vertex.bary;
     return out;
-}
-
-@vertex
-fn vs_shadow(vertex: VertexShadowIn) -> @builtin(position) vec4f {
-    return frame.light_view_projection * draw.model * vec4f(vertex.position, 1.0);
-}
-
-@vertex
-fn vs_shadow_instanced(vertex: VertexShadowIn, inst: InstanceIn) -> @builtin(position) vec4f {
-    let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
-    return frame.light_view_projection * model * vec4f(vertex.position, 1.0);
 }
 
 fn ggx(nh: f32, alpha2: f32) -> f32 {
@@ -446,25 +436,49 @@ fn irradiance_div_pi(n: vec3f) -> vec3f {
         + frame.sh[5].xyz * (n.y * n.z);
 }
 
-fn shadow_factor(position: vec3f, normal: vec3f) -> f32 {
-    let size = frame.shadow.y;
-    let softness = frame.shadow.w;
-    let offset = position + normal * frame.shadow.x * 1.5 * max(softness, 1.0);
-    let clip = frame.light_view_projection * vec4f(offset, 1.0);
-    let u = (clip.x * 0.5 + 0.5) * size;
-    let v = (0.5 - clip.y * 0.5) * size;
-    if u < frame.shadow_bounds.x
-        || u >= frame.shadow_bounds.z
-        || v < frame.shadow_bounds.y
-        || v >= frame.shadow_bounds.w
-        || clip.z < 0.0
-        || clip.z > 1.0
+fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
+    let local = light.kind.x > 0.5;
+    var index = i32(light.shadow.x);
+    var texel = frame.shadows[index].params.x;
+    let softness = light.shadow.z;
+    if local {
+        let to_light = light.vector.xyz - position;
+        texel *= length(to_light);
+        if light.kind.y < 0.5 {
+            let d = -to_light;
+            let x = abs(d.x);
+            let y = abs(d.y);
+            let z = abs(d.z);
+            if x >= y && x >= z {
+                index += select(0i, 1i, d.x < 0.0);
+            } else if y >= z {
+                index += select(2i, 3i, d.y < 0.0);
+            } else {
+                index += select(4i, 5i, d.z < 0.0);
+            }
+        }
+    }
+    let layer = frame.shadows[index];
+    let size = light.shadow.y;
+    let offset = position + normal * texel * 1.5 * max(softness, 1.0);
+    let clip = layer.view_projection * vec4f(offset, 1.0);
+    let ndc = select(clip.xyz, clip.xyz / clip.w, local);
+    let u = (ndc.x * 0.5 + 0.5) * size;
+    let v = (0.5 - ndc.y * 0.5) * size;
+    if u < layer.bounds.x
+        || u >= layer.bounds.z
+        || v < layer.bounds.y
+        || v >= layer.bounds.w
+        || ndc.z < 0.0
+        || ndc.z > 1.0
     {
         return 1.0;
     }
-    let inv_size = frame.shadow.z;
+    let params = layer.params;
+    let depth = ndc.z
+        - select(SHADOW_BIAS, params.w * (params.z - ndc.z) * (params.z - ndc.z), local);
+    let inv_size = params.y;
     let hi = size - 0.5;
-    let depth = clip.z - SHADOW_BIAS;
     let px = u - 0.5;
     let py = v - 0.5;
     let x0 = floor(px);
@@ -479,12 +493,24 @@ fn shadow_factor(position: vec3f, normal: vec3f) -> f32 {
     let u1 = clamp(u + (1.0 - fx + fx / w1x) * softness, 0.5, hi) * inv_size;
     let v0 = clamp(v + (-1.0 - fy + 1.0 / w0y) * softness, 0.5, hi) * inv_size;
     let v1 = clamp(v + (1.0 - fy + fy / w1y) * softness, 0.5, hi) * inv_size;
-    let s00 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v0), depth);
-    let s10 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u1, v0), depth);
-    let s01 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v1), depth);
-    let s11 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u1, v1), depth);
+    let layer_index = u32(index);
+    let s00 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v0), layer_index, depth);
+    let s10 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u1, v0), layer_index, depth);
+    let s01 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v1), layer_index, depth);
+    let s11 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u1, v1), layer_index, depth);
     let raw = ((w0x * s00 + w1x * s10) * w0y + (w0x * s01 + w1x * s11) * w1y) / 9.0;
-    return 1.0 - frame.eye.w * (1.0 - raw);
+    return 1.0 - light.shadow.w * (1.0 - raw);
+}
+
+fn shadow_mask(position: vec3f, normal: vec3f) -> f32 {
+    var mask = 1.0;
+    for (var index = 0u; index < frame.info.x; index++) {
+        let light = frame.lights[index];
+        if light.shadow.x >= 0.0 {
+            mask *= shadow_factor(position, normal, light);
+        }
+    }
+    return mask;
 }
 
 fn smoothstep_clamped(edge0: f32, edge1: f32, value: f32) -> f32 {
@@ -559,8 +585,8 @@ fn shade(
             continue;
         }
         var visibility = 1.0;
-        if index == frame.info.z && receive {
-            visibility = shadow_factor(position, normal);
+        if light.shadow.x >= 0.0 && receive {
+            visibility = shadow_factor(position, normal, light);
         }
         if visibility <= 0.0 {
             continue;
@@ -712,8 +738,8 @@ fn shade_no_coat(
             continue;
         }
         var visibility = 1.0;
-        if index == frame.info.z && receive {
-            visibility = shadow_factor(position, normal);
+        if light.shadow.x >= 0.0 && receive {
+            visibility = shadow_factor(position, normal, light);
         }
         if visibility <= 0.0 {
             continue;
@@ -885,15 +911,14 @@ fn fs_shadow_catcher(input: VertexOutShadow, @builtin(front_facing) front_facing
     let mirrored = (draw.flags.w & 2u) != 0u;
     let back = front_facing == mirrored;
     let alpha = select(draw.color.w * input.alpha, 1.0, draw.flags.x == 1u);
-    if (back && !double_sided) || frame.info.z == NO_SHADOW || alpha <= 0.0 {
+    if (back && !double_sided) || frame.info.z == 0u || alpha <= 0.0 {
         discard;
     }
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if back && double_sided {
         normal = -normal;
     }
-    let visibility = shadow_factor(input.world, normal);
-    let darkness = draw.surface.w * (1.0 - visibility);
+    let darkness = draw.surface.w * (1.0 - shadow_mask(input.world, normal));
     if darkness <= 0.0 {
         discard;
     }
@@ -958,11 +983,7 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
         normal = -normal;
     }
     if (draw.flags.w & 8u) != 0u {
-        var visibility = 1.0;
-        if frame.info.z != NO_SHADOW {
-            visibility = shadow_factor(input.world, normal);
-        }
-        let darkness = draw.surface.w * (1.0 - visibility);
+        let darkness = draw.surface.w * (1.0 - shadow_mask(input.world, normal));
         if darkness <= 0.0 {
             discard;
         }

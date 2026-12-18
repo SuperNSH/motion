@@ -74,6 +74,7 @@ pub struct Light {
     pub shadow_softness: f32,
     pub shadow_strength: f32,
     pub shadow_bounds: Option<f32>,
+    pub cast_shadow: bool,
 }
 
 impl Default for Light {
@@ -88,6 +89,7 @@ impl Default for Light {
             shadow_softness: 1.0,
             shadow_strength: 1.0,
             shadow_bounds: None,
+            cast_shadow: true,
         }
     }
 }

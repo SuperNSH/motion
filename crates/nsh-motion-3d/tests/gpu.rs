@@ -616,6 +616,106 @@ fn instanced_auto_per_instance_alpha_and_additive_over_translucent_match_cpu() -
     Ok(())
 }
 
+const RED: Vec4 = Vec4::new(1.0, 0.0, 0.0, 1.0);
+const BLUE: Vec4 = Vec4::new(0.0, 0.0, 1.0, 1.0);
+
+fn multi_shadow_scene(point_casts: bool) -> Result<Scene> {
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.shadows = true;
+    scene.antialias = 2;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.background = Some(Vec4::new(0.1, 0.12, 0.16, 1.0));
+    scene.camera.position = Vec3::new(3.0, 4.0, 5.0);
+    scene.camera.target = Vec3::new(0.0, 0.4, 0.0);
+    let mut second_sun = light(LightKind::Directional, Vec3::new(-4.0, 5.0, -2.0), 1.2, srgb_color(1.0, 0.9, 0.7));
+    second_sun.shadow_map_size = Some(512);
+    second_sun.shadow_softness = 1.5;
+    second_sun.shadow_strength = 0.7;
+    let mut spot =
+        light(LightKind::Spot { cone_degrees: 32.0 }, Vec3::new(1.5, 4.0, 0.5), 40.0, srgb_color(0.6, 0.8, 1.0));
+    spot.target = Vec3::new(0.0, 0.0, 0.0);
+    spot.shadow_map_size = Some(256);
+    let mut point = light(LightKind::Point, Vec3::new(0.0, 1.6, 1.0), 10.0, srgb_color(1.0, 0.6, 0.3));
+    point.cast_shadow = point_casts;
+    point.shadow_softness = 2.0;
+    scene.lights = vec![
+        light(LightKind::Directional, Vec3::new(3.0, 5.0, 0.0), 1.4, Vec3::ONE),
+        second_sun,
+        spot,
+        point,
+        light(LightKind::Ambient, Vec3::ZERO, 0.15, Vec3::ONE),
+    ];
+    let mut catcher = Material::default();
+    catcher.shadow_catcher = Some(0.7);
+    catcher.cast_shadow = false;
+    scene.objects = vec![
+        Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[10.0, 10.0])?),
+            matrix: Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            material: catcher,
+        },
+        mesh("box", &[0.4, 1.6, 0.4], Mat4::from_translation(Vec3::new(0.0, 0.8, 0.0)), material(Vec4::ONE, 0.0, 0.6))?,
+        Object::InstancedMesh {
+            mesh: Arc::new(primitive("box", &[0.6, 0.6, 0.6])?),
+            matrix: Mat4::IDENTITY,
+            material: material(Vec4::ONE, 0.1, 0.5),
+            instances: vec![
+                Instance { matrix: Mat4::from_translation(Vec3::new(1.6, 0.3, 0.0)), color: RED },
+                Instance {
+                    matrix: Mat4::from_translation(Vec3::new(-1.6, 0.3, 0.0))
+                        * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)),
+                    color: BLUE,
+                },
+            ],
+        },
+        mesh("torus", &[0.5, 0.18], Mat4::from_translation(Vec3::new(0.2, 0.18, 1.6)), material(Vec4::ONE, 1.0, 0.3))?,
+    ];
+    Ok(scene)
+}
+
+#[test]
+fn every_light_kind_casts_shadows_on_the_gpu_like_the_cpu_and_stays_deterministic() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let scene = Arc::new(multi_shadow_scene(true)?);
+    let cpu_one = render(&scene, 200, 150, 1)?;
+    let cpu_four = render(&scene, 200, 150, 4)?;
+    assert_eq!(cpu_one.rgba, cpu_four.rgba, "multi-light shadows CPU 1T == 4T");
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let gpu = renderer.encode_and_submit(&scene, 200, 150)?.read(&device, &queue)?;
+    let (db, similar) = (psnr(&cpu_four.rgba, &gpu.rgba), ssim(&cpu_four.rgba, &gpu.rgba, 200, 150));
+    eprintln!("multi-light shadows: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 34.0 && similar >= 0.99, "multi-light shadows GPU vs CPU: {db:.2} dB, SSIM {similar:.5}");
+    let paint = |renderer: &GpuRenderer| {
+        blake3::hash(
+            &renderer.encode_and_submit(&scene, 160, 120).expect("encodes").read(&device, &queue).expect("read").rgba,
+        )
+    };
+    let one = paint(&renderer);
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let renderer = renderer.clone();
+                let paint = &paint;
+                scope.spawn(move || paint(&renderer))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().expect("a thread"))
+            .collect()
+    });
+    assert!(hashes.iter().all(|hash| *hash == one), "multi-light shadows GPU 1T == 4T");
+    let opted_out = Arc::new(multi_shadow_scene(false)?);
+    let gpu_opted_out = renderer.encode_and_submit(&opted_out, 200, 150)?.read(&device, &queue)?;
+    assert_ne!(gpu.rgba, gpu_opted_out.rgba, "the point light's shadow is on the GPU");
+    let cpu_opted_out = render(&opted_out, 200, 150, 2)?;
+    let db = psnr(&cpu_opted_out.rgba, &gpu_opted_out.rgba);
+    assert!(db >= 34.0, "opting the point light out matches the CPU: {db:.2} dB");
+    Ok(())
+}
+
 #[test]
 fn instanced_shadow_catcher_expands_shadow_bounds_on_gpu() -> Result<()> {
     let Some((device, queue)) = device() else {

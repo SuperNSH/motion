@@ -19,9 +19,15 @@ use crate::scene::{
     TextureWrap, ToneMapping, check_transform, linear_to_srgb,
 };
 use crate::shade::project;
+use crate::shadow::{self, DepthBias, MAX_LAYERS};
 
-const SHADOW_SIZE: u32 = 2048;
 const MAX_LIGHTS: usize = 32;
+const LIGHT_BYTES: usize = 96;
+const SHADOW_LAYER_BYTES: u64 = 64;
+const FRAME_HEAD_BYTES: usize = 64 + 16 + 16 + 16 * 9 + 16 + 16 + 16;
+const SHADOWS_OFFSET: usize = FRAME_HEAD_BYTES;
+const LIGHTS_OFFSET: usize = SHADOWS_OFFSET + 96 * MAX_LAYERS;
+const FRAME_BYTES: usize = LIGHTS_OFFSET + LIGHT_BYTES * MAX_LIGHTS;
 const RADIANCE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const GLOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -29,7 +35,6 @@ const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 15;
 const INSTANCE_FLOATS: usize = 29;
 const DRAW_BYTES: u64 = 240;
-const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 5 + 80 * MAX_LIGHTS;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
 const TONE_BYTES: usize = 48 + 16 * 4;
@@ -130,6 +135,7 @@ pub struct GpuRenderer {
     blur_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_instanced_pipeline: wgpu::RenderPipeline,
+    shadow_stride: u64,
     scene_module: wgpu::ShaderModule,
     scene_layout: wgpu::PipelineLayout,
     tone_pipeline: wgpu::RenderPipeline,
@@ -209,12 +215,13 @@ struct GpuEnv {
 
 #[derive(Default)]
 struct Lane {
-    shadow_map: Option<(u32, wgpu::TextureView)>,
+    shadow_maps: Option<ShadowMaps>,
     targets: FxHashMap<(u32, u32, u32), Targets>,
     glows: FxHashMap<(u32, u32), [wgpu::TextureView; 2]>,
     down_rads: FxHashMap<(u32, u32), wgpu::TextureView>,
     bright_storages: FxHashMap<(u32, u32), wgpu::TextureView>,
     frame_buffer: Option<wgpu::Buffer>,
+    shadow_layer_buffer: Option<wgpu::Buffer>,
     shadow_frame_group: Option<wgpu::BindGroup>,
     frame_group_shadowed: Option<(Option<wgpu::TextureView>, wgpu::BindGroup)>,
     frame_group_unshadowed: Option<(Option<wgpu::TextureView>, wgpu::BindGroup)>,
@@ -238,6 +245,15 @@ struct Targets {
     radiance: wgpu::TextureView,
     multisampled: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
+}
+
+#[derive(Clone)]
+struct ShadowMaps {
+    layers: u32,
+    size: u32,
+    texture: wgpu::Texture,
+    array: wgpu::TextureView,
+    views: Vec<wgpu::TextureView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -297,7 +313,7 @@ struct PreparedFrame {
     draw_bytes: Vec<u8>,
     frame_bytes: [u8; FRAME_BYTES],
     frame_write_len: usize,
-    shadow_size: Option<u32>,
+    shadow: Option<ShadowSet>,
     env: Option<GpuEnv>,
     bloom: Option<PreparedBloom>,
     tone_bytes: [u8; TONE_BYTES],
@@ -310,6 +326,29 @@ struct BoundBox {
     max: Vec3,
     matrix: Mat4,
     caster: bool,
+}
+
+struct ShadowSet {
+    lights: Vec<ShadowLight>,
+    layers: Vec<ShadowLayer>,
+    size: u32,
+    bytes: Vec<u8>,
+}
+
+struct ShadowLight {
+    light: usize,
+    first: usize,
+    size: f32,
+    softness: f32,
+    strength: f32,
+}
+
+struct ShadowLayer {
+    view_projection: Mat4,
+    size: u32,
+    texel: f32,
+    depth_bias: DepthBias,
+    bounds: [f32; 4],
 }
 
 struct WorldTriangle {
@@ -357,7 +396,7 @@ impl GpuRenderer {
                     fragment,
                     wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                 ),
@@ -368,7 +407,7 @@ impl GpuRenderer {
         });
         let shadow_frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nsh-motion-3d shadow frame"),
-            entries: &[entry(0, wgpu::ShaderStages::VERTEX, uniform(false))],
+            entries: &[entry(0, wgpu::ShaderStages::VERTEX, uniform(true))],
         });
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nsh-motion-3d draw"),
@@ -415,6 +454,10 @@ impl GpuRenderer {
         let scene_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nsh-motion-3d scene"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("scene.wgsl"))),
+        });
+        let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nsh-motion-3d shadow"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shadow.wgsl"))),
         });
         let tone_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nsh-motion-3d tone"),
@@ -501,7 +544,7 @@ impl GpuRenderer {
             label: Some("nsh-motion-3d shadow"),
             layout: Some(&shadow_layout),
             vertex: wgpu::VertexState {
-                module: &scene_module,
+                module: &shadow_module,
                 entry_point: Some("vs_shadow"),
                 compilation_options: Default::default(),
                 buffers: &[Some(shadow_vertex_layout())],
@@ -517,7 +560,7 @@ impl GpuRenderer {
             label: Some("nsh-motion-3d shadow instanced"),
             layout: Some(&shadow_layout),
             vertex: wgpu::VertexState {
-                module: &scene_module,
+                module: &shadow_module,
                 entry_point: Some("vs_shadow_instanced"),
                 compilation_options: Default::default(),
                 buffers: &[Some(shadow_vertex_layout()), Some(instance_vertex_layout())],
@@ -668,7 +711,7 @@ impl GpuRenderer {
             env_sampler,
             white: white.create_view(&Default::default()),
             flat_normal: flat_normal.create_view(&Default::default()),
-            unshadowed: depth_target(device, "nsh-motion-3d unshadowed", 1, 1, 1, true),
+            unshadowed: shadow_array(device, "nsh-motion-3d unshadowed", 1, 1).1,
             no_glow: no_glow.create_view(&Default::default()),
             env_dummy,
             env_dummy_group,
@@ -676,6 +719,8 @@ impl GpuRenderer {
             encoding: Mutex::new(()),
             lanes: Mutex::new(VecDeque::new()),
             outputs: Mutex::new(Vec::new()),
+            shadow_stride: SHADOW_LAYER_BYTES
+                .next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment)),
         }
     }
 
@@ -1185,8 +1230,8 @@ impl GpuRenderer {
                 }
             }
         }
-        let shadow = if scene.shadows && has_casters { shadow_view_boxes(scene, &shadow_boxes) } else { None };
-        let shadow_size = shadow.as_ref().map(|s| s.size);
+        let shadow =
+            if scene.shadows && has_casters { shadow_set(scene, &shadow_boxes, self.shadow_stride)? } else { None };
         let (frame_bytes, frame_write_len) = frame_uniform(scene, view_projection, shadow.as_ref())?;
         let bloom = scene.bloom.map(|bloom| {
             let half = width >= 512
@@ -1217,7 +1262,7 @@ impl GpuRenderer {
             draw_bytes,
             frame_bytes,
             frame_write_len,
-            shadow_size,
+            shadow,
             env,
             bloom,
             tone_bytes,
@@ -1273,55 +1318,65 @@ impl GpuRenderer {
             }
         }
 
-        let has_shadow = prepared.shadow_size.is_some();
-        let shadow_view = match prepared.shadow_size {
-            Some(size) => lane.shadow_map(&self.device, size),
-            None => self.unshadowed.clone(),
-        };
+        let maps = prepared
+            .shadow
+            .as_ref()
+            .filter(|set| !set.layers.is_empty())
+            .map(|set| lane.shadow_maps(&self.device, set.layers.len() as u32, set.size))
+            .cloned();
+        let shadow_view = maps.as_ref().map_or(&self.unshadowed, |maps| &maps.array);
         let shadow_group = lane.shadow_frame_group(self);
+        let shadow_layer_buffer = lane.shadow_layer_buffer(&self.device, self.shadow_stride).clone();
         let env_view = prepared.env.as_ref().map(|env| &env.view);
-        let frame_group = lane.frame_group(self, has_shadow, &shadow_view, env_view);
+        let frame_group = lane.frame_group(self, maps.is_some(), shadow_view, env_view);
 
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh-motion-3d") });
-        if has_shadow && let Some(default_group) = &default_group {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nsh-motion-3d shadow"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &shadow_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &shadow_group, &[]);
-            let mut bound_mesh: Option<usize> = None;
-            let mut instanced_active: Option<bool> = None;
-            for draw in &prepared.draws {
-                if !draw.casts_shadow {
-                    continue;
+        if let (Some(maps), Some(set), Some(default_group)) = (maps.as_ref(), &prepared.shadow, &default_group) {
+            self.queue.write_buffer(&shadow_layer_buffer, 0, &set.bytes);
+            for (index, layer) in set.layers.iter().enumerate() {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("nsh-motion-3d shadow"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &maps.views[index],
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &shadow_group, &[index as u32 * self.shadow_stride as u32]);
+                pass.set_viewport(0.0, 0.0, layer.size as f32, layer.size as f32, 0.0, 1.0);
+                let mut bound_mesh: Option<usize> = None;
+                let mut instanced_active: Option<bool> = None;
+                for draw in &prepared.draws {
+                    if !draw.casts_shadow {
+                        continue;
+                    }
+                    let is_instanced = matches!(draw.mesh, DrawMesh::Instanced { .. });
+                    if instanced_active != Some(is_instanced) {
+                        pass.set_pipeline(if is_instanced {
+                            &self.shadow_instanced_pipeline
+                        } else {
+                            &self.shadow_pipeline
+                        });
+                        instanced_active = Some(is_instanced);
+                    }
+                    record(
+                        &mut pass,
+                        draw,
+                        default_group,
+                        world_buffer.as_ref(),
+                        instance_buffer.as_ref(),
+                        draw.draw_offset,
+                        &mut bound_mesh,
+                    );
                 }
-                let is_instanced = matches!(draw.mesh, DrawMesh::Instanced { .. });
-                if instanced_active != Some(is_instanced) {
-                    pass.set_pipeline(if is_instanced {
-                        &self.shadow_instanced_pipeline
-                    } else {
-                        &self.shadow_pipeline
-                    });
-                    instanced_active = Some(is_instanced);
-                }
-                record(
-                    &mut pass,
-                    draw,
-                    default_group,
-                    world_buffer.as_ref(),
-                    instance_buffer.as_ref(),
-                    draw.draw_offset,
-                    &mut bound_mesh,
-                );
             }
         }
         let target_key = (width * factor, height * factor, samples);
@@ -1773,16 +1828,23 @@ impl Lane {
         groups
     }
 
-    fn shadow_map(&mut self, device: &wgpu::Device, size: u32) -> wgpu::TextureView {
-        if let Some((cached_size, view)) = &self.shadow_map
-            && *cached_size == size
-        {
-            return view.clone();
+    fn shadow_maps(&mut self, device: &wgpu::Device, layers: u32, size: u32) -> &ShadowMaps {
+        if !self.shadow_maps.as_ref().is_some_and(|maps| maps.layers >= layers && maps.size == size) {
+            let (texture, array) = shadow_array(device, "nsh-motion-3d shadow map", size, layers);
+            self.shadow_maps = Some(ShadowMaps { layers, size, texture, array, views: Vec::new() });
+            self.frame_group_shadowed = None;
         }
-        let view = depth_target(device, "nsh-motion-3d shadow map", size, size, 1, true);
-        self.shadow_map = Some((size, view.clone()));
-        self.frame_group_shadowed = None;
-        view
+        let maps = self.shadow_maps.as_mut().expect("shadow maps allocated");
+        while maps.views.len() < layers as usize {
+            let base_array_layer = maps.views.len() as u32;
+            maps.views.push(maps.texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                base_array_layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            }));
+        }
+        maps
     }
 
     fn targets(&mut self, device: &wgpu::Device, key: (u32, u32, u32)) -> Targets {
@@ -1835,15 +1897,33 @@ impl Lane {
         })
     }
 
+    fn shadow_layer_buffer(&mut self, device: &wgpu::Device, stride: u64) -> &wgpu::Buffer {
+        self.shadow_layer_buffer.get_or_insert_with(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nsh-motion-3d shadow layers"),
+                size: stride * MAX_LAYERS as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })
+    }
+
     fn shadow_frame_group(&mut self, renderer: &GpuRenderer) -> wgpu::BindGroup {
         if let Some(group) = &self.shadow_frame_group {
             return group.clone();
         }
-        let buffer = self.frame_buffer(&renderer.device).clone();
+        let buffer = self.shadow_layer_buffer(&renderer.device, renderer.shadow_stride).clone();
         let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nsh-motion-3d shadow frame"),
             layout: &renderer.shadow_frame_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(SHADOW_LAYER_BYTES),
+                }),
+            }],
         });
         self.shadow_frame_group = Some(group.clone());
         group
@@ -2444,6 +2524,24 @@ fn depth_target(
         .create_view(&Default::default())
 }
 
+fn shadow_array(device: &wgpu::Device, label: &str, size: u32, layers: u32) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let array = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    (texture, array)
+}
+
 fn depth_state(write: bool) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
         format: DEPTH,
@@ -2884,100 +2982,87 @@ fn box_corners(min: Vec3, max: Vec3) -> [Vec3; 8] {
     ]
 }
 
-struct ShadowInfo {
-    view_projection: Mat4,
-    texel: f32,
-    size: u32,
-    softness: f32,
-    strength: f32,
-    bounds: [f32; 4],
+fn shadow_set(scene: &Scene, boxes: &[BoundBox], stride: u64) -> Result<Option<ShadowSet>> {
+    if boxes.is_empty() || !scene.lights.iter().any(shadow::casts) {
+        return Ok(None);
+    }
+    let world_corners =
+        || boxes.iter().flat_map(|b| box_corners(b.min, b.max).map(|corner| b.matrix.transform_point3(corner)));
+    let (low, high) = world_corners()
+        .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| (low.min(point), high.max(point)));
+    let center = (low + high) / 2.0;
+    let radius = world_corners().map(|point| point.distance_squared(center)).fold(0.0f32, f32::max).sqrt().max(1e-3);
+    let plans = shadow::plan(&scene.lights, center, radius)?;
+    let layer_count: usize = plans.iter().map(|plan| plan.view_projections.len()).sum();
+    let casters: Vec<&BoundBox> = boxes.iter().filter(|b| b.caster).collect();
+    let mut bytes = vec![0u8; layer_count * stride as usize];
+    let mut lights = Vec::new();
+    let mut layers = Vec::with_capacity(layer_count);
+    for (light_index, light) in scene.lights.iter().enumerate() {
+        if !shadow::casts(light) {
+            continue;
+        }
+        let plan = &plans[lights.len()];
+        let first = layers.len();
+        for (face, &view_projection) in plan.view_projections.iter().enumerate() {
+            layers.push(ShadowLayer {
+                view_projection,
+                size: plan.size as u32,
+                texel: plan.texel,
+                depth_bias: plan.depth_bias,
+                bounds: texel_bounds(view_projection, plan.depth_bias, &casters, plan.size as f32, plan.softness),
+            });
+            let at = (first + face) * stride as usize;
+            bytes[at..at + SHADOW_LAYER_BYTES as usize]
+                .copy_from_slice(bytemuck::cast_slice(&view_projection.to_cols_array()));
+        }
+        lights.push(ShadowLight {
+            light: light_index,
+            first,
+            size: plan.size as f32,
+            softness: plan.softness,
+            strength: plan.strength,
+        });
+    }
+    let size = layers.iter().map(|layer| layer.size).max().unwrap_or(1).next_power_of_two();
+    Ok(Some(ShadowSet { lights, layers, size, bytes }))
 }
 
-fn shadow_view_boxes(scene: &Scene, boxes: &[BoundBox]) -> Option<ShadowInfo> {
-    let light = scene.lights.iter().find(|light| light.kind == LightKind::Directional)?;
-    if boxes.is_empty() {
-        return None;
-    }
-    let (center, radius) = if let Some(explicit) = light.shadow_bounds {
-        (light.target, explicit.max(1e-3))
-    } else {
-        let mut low = Vec3::splat(f32::MAX);
-        let mut high = Vec3::splat(f32::MIN);
-        for b in boxes {
-            for corner in box_corners(b.min, b.max) {
-                let world = b.matrix.transform_point3(corner);
-                low = low.min(world);
-                high = high.max(world);
-            }
-        }
-        let center = (low + high) / 2.0;
-        let mut max_dist_sq = 0.0f32;
-        for b in boxes {
-            for corner in box_corners(b.min, b.max) {
-                let dist_sq = b.matrix.transform_point3(corner).distance_squared(center);
-                max_dist_sq = max_dist_sq.max(dist_sq);
-            }
-        }
-        (center, max_dist_sq.sqrt().max(1e-3))
-    };
-    let to_light = (light.position - light.target).normalize_or(Vec3::Y);
-    let up = if to_light.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
-    let eye = center + to_light * radius * 2.0;
-    let view = Mat4::look_at_rh(eye, center, up);
-    let projection = Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, radius * 4.0);
-    let light_vp = projection * view;
-    let size_u32 = light.shadow_map_size.unwrap_or(SHADOW_SIZE).clamp(64, 4096);
-    let size = size_u32 as f32;
-    let softness = light.shadow_softness.max(0.0);
-    let strength = light.shadow_strength.clamp(0.0, 1.0);
+fn texel_bounds(
+    view_projection: Mat4,
+    depth_bias: DepthBias,
+    casters: &[&BoundBox],
+    size: f32,
+    softness: f32,
+) -> [f32; 4] {
     let mut min_u = size;
     let mut min_v = size;
     let mut max_u = 0.0f32;
     let mut max_v = 0.0f32;
-    for b in boxes {
-        if !b.caster {
-            continue;
-        }
-        let mvp = light_vp * b.matrix;
+    let mut in_front = true;
+    let perspective = depth_bias != DepthBias::Orthographic;
+    for b in casters {
+        let mvp = view_projection * b.matrix;
         for corner in box_corners(b.min, b.max) {
             let clip = mvp * corner.extend(1.0);
-            let u = (clip.x * 0.5 + 0.5) * size;
-            let v = (0.5 - clip.y * 0.5) * size;
+            if perspective && clip.w <= 0.0 {
+                in_front = false;
+                continue;
+            }
+            let ndc = if perspective { clip.truncate() / clip.w } else { clip.truncate() };
+            let u = (ndc.x * 0.5 + 0.5) * size;
+            let v = (0.5 - ndc.y * 0.5) * size;
             min_u = min_u.min(u);
             min_v = min_v.min(v);
             max_u = max_u.max(u);
             max_v = max_v.max(v);
         }
     }
-    let pad = 2.5 * softness.max(1.0);
-    let bounds = [(min_u - pad).max(0.0), (min_v - pad).max(0.0), (max_u + pad).min(size), (max_v + pad).min(size)];
-    Some(ShadowInfo {
-        view_projection: light_vp,
-        texel: 2.0 * radius / size,
-        size: size_u32,
-        softness,
-        strength,
-        bounds,
-    })
-}
-
-#[cfg(test)]
-fn shadow_view(scene: &Scene, casters: &[Vec3], catchers: &[Vec3]) -> Option<(Mat4, f32)> {
-    let light = scene.lights.iter().find(|light| light.kind == LightKind::Directional)?;
-    if casters.is_empty() {
-        return None;
+    if !in_front {
+        return [0.0, 0.0, size, size];
     }
-    let bounds = || casters.iter().chain(catchers);
-    let (low, high) = bounds()
-        .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| (low.min(*point), high.max(*point)));
-    let center = (low + high) / 2.0;
-    let radius = bounds().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
-    let to_light = (light.position - light.target).normalize_or(Vec3::Y);
-    let up = if to_light.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
-    let eye = center + to_light * radius * 2.0;
-    let view = Mat4::look_at_rh(eye, center, up);
-    let projection = Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, radius * 4.0);
-    Some((projection * view, 2.0 * radius / SHADOW_SIZE as f32))
+    let pad = 2.5 * softness.max(1.0);
+    [(min_u - pad).max(0.0), (min_v - pad).max(0.0), (max_u + pad).min(size), (max_v + pad).min(size)]
 }
 
 struct BloomTaps {
@@ -3145,7 +3230,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
 fn frame_uniform(
     scene: &Scene,
     view_projection: Mat4,
-    shadow: Option<&ShadowInfo>,
+    shadows: Option<&ShadowSet>,
 ) -> Result<([u8; FRAME_BYTES], usize)> {
     let direct = scene.lights.iter().filter(|light| light.kind != LightKind::Ambient).count();
     if direct > MAX_LIGHTS {
@@ -3156,11 +3241,14 @@ fn frame_uniform(
     let mut out = [0u8; FRAME_BYTES];
     let mut ambient = Vec3::ZERO;
     let mut count = 0u32;
-    let mut shadow_index = u32::MAX;
-    let lights_offset = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 5;
-    let mut lights = SliceBytes::new(&mut out[lights_offset..]);
-    for light in &scene.lights {
+    let mut lights = SliceBytes::new(&mut out[LIGHTS_OFFSET..]);
+    for (index, light) in scene.lights.iter().enumerate() {
         let radiance = light.color * light.intensity;
+        let shadow = shadows.and_then(|set| set.lights.iter().find(|entry| entry.light == index));
+        let slot = match shadow {
+            Some(entry) => [entry.first as f32, entry.size, entry.softness, entry.strength],
+            None => [-1.0, 0.0, 0.0, 0.0],
+        };
         match light.kind {
             LightKind::Ambient => {
                 ambient += radiance;
@@ -3172,21 +3260,21 @@ fn frame_uniform(
                 lights.vec4(radiance.extend(0.0));
                 lights.vec4((ground_color * light.intensity).extend(0.0));
                 lights.f32s(&[0.0; 4]);
+                lights.f32s(&slot);
             }
             LightKind::Directional => {
-                if shadow_index == u32::MAX && shadow.is_some() {
-                    shadow_index = count;
-                }
                 lights.f32s(&[0.0, 0.0, 0.0, 0.0]);
                 lights.vec4((light.position - light.target).normalize_or(Vec3::Y).extend(0.0));
                 lights.vec4(radiance.extend(0.0));
                 lights.f32s(&[0.0; 8]);
+                lights.f32s(&slot);
             }
             LightKind::Point => {
                 lights.f32s(&[1.0, 0.0, 0.0, 0.0]);
                 lights.vec4(light.position.extend(1.0));
                 lights.vec4(radiance.extend(0.0));
                 lights.f32s(&[0.0; 8]);
+                lights.f32s(&slot);
             }
             LightKind::Spot { cone_degrees } => {
                 let cone = cone_degrees.to_radians();
@@ -3195,14 +3283,14 @@ fn frame_uniform(
                 lights.vec4(radiance.extend(0.0));
                 lights.vec4((light.target - light.position).normalize_or(Vec3::NEG_Y).extend(0.0));
                 lights.f32s(&[cone.cos(), (cone * 0.8).cos(), 0.0, 0.0]);
+                lights.f32s(&slot);
             }
         }
         count += 1;
     }
-    let mut frame = SliceBytes::new(&mut out[..lights_offset]);
+    let mut frame = SliceBytes::new(&mut out[..LIGHTS_OFFSET]);
     frame.mat4(&view_projection);
-    frame.mat4(&shadow.map_or(Mat4::IDENTITY, |s| s.view_projection));
-    frame.vec4(scene.camera.position.extend(shadow.map_or(1.0, |s| s.strength)));
+    frame.f32s(&scene.camera.position.extend(0.0).to_array());
     frame.vec4(ambient.extend(scene.env_intensity.max(0.0)));
     let sh = scene.env_map.as_ref().map_or_else(|| project(scene.environment), |map| map.sh);
     let inv_pi = 1.0 / std::f32::consts::PI;
@@ -3243,13 +3331,8 @@ fn frame_uniform(
             0,
         ),
     };
-    frame.u32s(&[count, environment, shadow_index, env_level]);
-    let (texel, shadow_size, shadow_softness, shadow_bounds) = match shadow {
-        Some(s) => (s.texel, s.size as f32, s.softness, s.bounds),
-        None => (0.0, SHADOW_SIZE as f32, 1.0, [0.0, 0.0, SHADOW_SIZE as f32, SHADOW_SIZE as f32]),
-    };
-    frame.f32s(&[texel, shadow_size, 1.0 / shadow_size, shadow_softness]);
-    frame.f32s(&shadow_bounds);
+    let layer_count = shadows.map_or(0, |set| set.layers.len()) as u32;
+    frame.u32s(&[count, environment, layer_count, env_level]);
     let (fog_color, mode, params) = match scene.fog {
         None => (Vec3::ZERO, 0.0, [0.0; 4]),
         Some(Fog::Linear { near, far, color }) => (color, 1.0, [near, far, 0.0, 0.0]),
@@ -3257,7 +3340,20 @@ fn frame_uniform(
     };
     frame.vec4(fog_color.extend(mode));
     frame.f32s(&params);
-    let write_len = (lights_offset + count as usize * 80).next_multiple_of(4);
+    if let Some(set) = shadows {
+        let mut layers = SliceBytes::new(&mut out[SHADOWS_OFFSET..]);
+        let inv_layer_size = 1.0 / set.size as f32;
+        for layer in &set.layers {
+            let (offset, scale) = match layer.depth_bias {
+                DepthBias::Orthographic => (0.0, 0.0),
+                DepthBias::Perspective { offset, scale, .. } => (offset, scale),
+            };
+            layers.mat4(&layer.view_projection);
+            layers.f32s(&[layer.texel, inv_layer_size, offset, scale]);
+            layers.f32s(&layer.bounds);
+        }
+    }
+    let write_len = (LIGHTS_OFFSET + count as usize * LIGHT_BYTES).next_multiple_of(4);
     Ok((out, write_len))
 }
 
@@ -3348,7 +3444,7 @@ mod tests {
             let lane = lanes.front().expect("a lane after a frame");
             let targets = lane.targets.get(&key).cloned().expect("targets after a frame");
             (
-                lane.shadow_map.as_ref().expect("a shadow map after a shadowed frame").1.clone(),
+                lane.shadow_maps.as_ref().expect("a shadow map after a shadowed frame").array.clone(),
                 targets.radiance,
                 targets.depth,
             )
@@ -3443,8 +3539,9 @@ mod tests {
         renderer.encode_and_submit(&scene, 32, 32).expect("the scene encodes beside a busy lane");
         let lanes = renderer.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         let other = lanes.front().expect("a second lane");
-        assert!(busy.shadow_map.is_some() && other.shadow_map.is_some());
-        assert!(busy.shadow_map != other.shadow_map, "a busy lane's shadow map is not shared");
+        let array = |lane: &super::Lane| lane.shadow_maps.as_ref().map(|maps| maps.array.clone());
+        assert!(array(&busy).is_some() && array(other).is_some());
+        assert_ne!(array(&busy), array(other), "a busy lane's shadow map is not shared");
         let key = (32, 32, 4);
         assert!(busy.targets[&key].radiance != other.targets[&key].radiance, "a busy lane's targets are not shared");
     }
@@ -3498,16 +3595,29 @@ mod tests {
         let scene = shadowed_scene(1);
         let by_index: Vec<Vec3> = mesh.indices.iter().map(|&index| mesh.positions[index as usize]).collect();
         let by_corner: Vec<Vec3> = used.iter().map(|&index| mesh.positions[index as usize]).collect();
-        let (left, right) = (super::shadow_view(&scene, &by_index, &[]), super::shadow_view(&scene, &by_corner, &[]));
+        let planned = |points: &[Vec3]| {
+            let (center, radius) = crate::shadow::scene_bounds(points.iter().copied());
+            crate::shadow::plan(&scene.lights, center, radius).expect("a plan").remove(0)
+        };
+        let (left, right) = (planned(&by_index), planned(&by_corner));
         let [min, max] = super::local_bounds(&mesh).expect("box bounds");
         let streamed =
-            super::shadow_view_boxes(&scene, &[super::BoundBox { min, max, matrix: Mat4::IDENTITY, caster: true }])
-                .map(|info| (info.view_projection, info.texel));
-        let bits = |view: Option<(Mat4, f32)>| {
-            view.map(|(matrix, texel)| (matrix.to_cols_array().map(f32::to_bits), texel.to_bits()))
-        };
-        assert_eq!(bits(left), bits(right), "unique corners give bit-identical shadow bounds");
-        assert_eq!(bits(right), bits(streamed), "AABB shadow bounds are bit-identical for axis-aligned box");
+            super::shadow_set(&scene, &[super::BoundBox { min, max, matrix: Mat4::IDENTITY, caster: true }], 256)
+                .expect("a shadow set")
+                .expect("a layer")
+                .layers
+                .remove(0);
+        let bits = |matrix: &Mat4, texel: f32| (matrix.to_cols_array().map(f32::to_bits), texel.to_bits());
+        assert_eq!(
+            bits(&left.view_projections[0], left.texel),
+            bits(&right.view_projections[0], right.texel),
+            "unique corners give bit-identical shadow bounds"
+        );
+        assert_eq!(
+            bits(&right.view_projections[0], right.texel),
+            bits(&streamed.view_projection, streamed.texel),
+            "AABB shadow bounds are bit-identical for axis-aligned box"
+        );
     }
 
     #[test]
