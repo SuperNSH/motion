@@ -1034,3 +1034,73 @@ fn broken_morph_weights_fail_the_render_naming_mesh() {
     let error = morph_still("morph-broken", 0, Renderer::Cpu).expect_err("one weight for two targets").to_string();
     assert!(error.contains("Mesh: ") && error.contains("1 weights") && error.contains("2 morph targets"), "{error}");
 }
+
+#[test]
+fn reactive_edges3d_renders_crisp_creases_with_cpu_gpu_parity_and_determinism() {
+    let still_edges = |props: Option<serde_json::Value>, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("edges.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/edges.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.props = props;
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (w, f0) = still_edges(None, 0, Renderer::Cpu).expect("CPU frame 0");
+    let (_, f1) = still_edges(None, 1, Renderer::Cpu).expect("CPU frame 1");
+    let (_, f2) = still_edges(None, 2, Renderer::Cpu).expect("CPU frame 2");
+    let (_, f3) = still_edges(None, 3, Renderer::Cpu).expect("CPU frame 3");
+
+    assert_ne!(f0, f1, "reactive rotation animates Edges3D");
+    let white_edges = f0.as_chunks::<4>().0.iter().filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200).count();
+    assert!(white_edges > 100, "white crease edges stand out over dark cube: {white_edges}");
+    let centre = pixel_at(w, &f0, 120, 90);
+    assert!(centre[0] < 40 && centre[1] < 45 && centre[2] < 60, "dark cube face has no diagonal split: {centre:?}");
+
+    let f2_bright = f2.as_chunks::<4>().0.iter().filter(|p| p[0] > 120 || p[1] > 120 || p[2] > 120).count();
+    assert_eq!(f2_bright, 0, "reactive threshold 95 hides 90 deg cube creases: {f2_bright}");
+
+    let cyan_edges = f3.as_chunks::<4>().0.iter().filter(|p| p[2] > p[0] + 40 && p[2] > 80).count();
+    assert!(cyan_edges > 100, "reactive color and opacity draw translucent cyan edges: {cyan_edges}");
+
+    if cfg!(target_os = "macos") {
+        for frame in [0, 3] {
+            let (_, cpu) = still_edges(None, frame, Renderer::Cpu).expect("CPU frame");
+            let (_, gpu) = still_edges(None, frame, Renderer::Gpu).expect("GPU frame");
+            let db = psnr(&cpu, &gpu);
+            eprintln!("tsx Edges3D frame {frame} GPU vs CPU: {db:.2} dB");
+            assert!(db >= 40.0, "TSX Edges3D frame {frame} GPU matches CPU: {db:.2} dB");
+        }
+    }
+
+    let video_with_renderer = |renderer: Renderer, workers: usize| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let hashes = dir.path().join("hashes.txt");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/edges.tsx");
+        let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+        job.composition = Some("edges-cube".to_owned());
+        job.concurrency = Some(workers);
+        job.renderer = renderer;
+        job.frame_hashes = Some(hashes.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        nsh_motion::render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(&hashes).expect("the hash file")
+    };
+    let cpu_one = video_with_renderer(Renderer::Cpu, 1);
+    assert_eq!(cpu_one.lines().count(), 4);
+    assert_eq!(cpu_one, video_with_renderer(Renderer::Cpu, 4), "edges.tsx CPU 1T == 4T");
+    if cfg!(target_os = "macos") {
+        let gpu_one = video_with_renderer(Renderer::Gpu, 1);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(gpu_one, video_with_renderer(Renderer::Gpu, 4), "edges.tsx GPU 1T == 4T");
+    }
+
+    for bad in ["missing", "both", "bad-threshold", "bad-width", "bad-opacity", "bad-geom"] {
+        let err = still_edges(Some(json!({ "bad": bad })), 0, Renderer::Cpu)
+            .expect_err("invalid Edges3D prop should fail")
+            .to_string();
+        assert!(err.contains("Edges3D"), "expected Edges3D in error for {bad}, got: {err}");
+    }
+}

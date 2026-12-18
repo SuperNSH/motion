@@ -1,6 +1,7 @@
 use std::f32::consts::{PI, TAU};
 
 use glam::{Vec2, Vec3, Vec4};
+use rustc_hash::FxHashMap;
 
 use crate::error::{Error, Result};
 use crate::scene::Mesh;
@@ -462,6 +463,100 @@ pub fn tube(
     Ok(mesh)
 }
 
+pub fn edges(mesh: &Mesh, threshold_degrees: f32) -> Result<Vec<[Vec3; 2]>> {
+    mesh.check()?;
+    if !(threshold_degrees.is_finite() && (0.0..=180.0).contains(&threshold_degrees)) {
+        return Err(Error::new(format!(
+            "Edges3D: threshold must be a finite number from 0 to 180, not {threshold_degrees}"
+        )));
+    }
+    if mesh.positions.iter().any(|p| !p.is_finite()) {
+        return Err(Error::new("Edges3D: mesh positions must be finite"));
+    }
+    if mesh.indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_abs = mesh.positions.iter().map(|p| p.abs().max_element()).fold(1.0f32, f32::max);
+    let quant_scale = 1e5 / f64::from(max_abs);
+    type VertexKey = [i64; 3];
+    type EdgeKey = (VertexKey, VertexKey);
+    let keys: Vec<VertexKey> = mesh
+        .positions
+        .iter()
+        .map(|p| {
+            [
+                (f64::from(p.x) * quant_scale).round() as i64,
+                (f64::from(p.y) * quant_scale).round() as i64,
+                (f64::from(p.z) * quant_scale).round() as i64,
+            ]
+        })
+        .collect();
+    struct EdgeEntry {
+        points: [Vec3; 2],
+        first: Vec3,
+        second: Option<Vec3>,
+        extra: Vec<Vec3>,
+    }
+    let mut map: FxHashMap<EdgeKey, EdgeEntry> =
+        FxHashMap::with_capacity_and_hasher(mesh.indices.len(), Default::default());
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let [i0, i1, i2] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        let [p0, p1, p2] = [mesh.positions[i0], mesh.positions[i1], mesh.positions[i2]];
+        let cross = (p1 - p0).cross(p2 - p0);
+        if cross.length_squared() <= 1e-20 {
+            continue;
+        }
+        let normal = cross.normalize();
+        for (a_idx, b_idx) in [(i0, i1), (i1, i2), (i2, i0)] {
+            let (ka, kb) = (keys[a_idx], keys[b_idx]);
+            if ka == kb {
+                continue;
+            }
+            let (edge_key, seg) = if ka < kb {
+                ((ka, kb), [mesh.positions[a_idx], mesh.positions[b_idx]])
+            } else {
+                ((kb, ka), [mesh.positions[b_idx], mesh.positions[a_idx]])
+            };
+            match map.get_mut(&edge_key) {
+                Some(entry) => {
+                    if entry.second.is_none() {
+                        entry.second = Some(normal);
+                    } else {
+                        entry.extra.push(normal);
+                    }
+                }
+                None => {
+                    map.insert(edge_key, EdgeEntry { points: seg, first: normal, second: None, extra: Vec::new() });
+                }
+            }
+        }
+    }
+    let mut kept: Vec<(EdgeKey, [Vec3; 2])> = Vec::new();
+    for (edge_key, entry) in map {
+        let keep = match entry.second {
+            None => true,
+            Some(second) if entry.extra.is_empty() => {
+                entry.first.dot(second).clamp(-1.0, 1.0).acos().to_degrees() >= threshold_degrees
+            }
+            Some(second) => {
+                let mut all = Vec::with_capacity(2 + entry.extra.len());
+                all.push(entry.first);
+                all.push(second);
+                all.extend(entry.extra);
+                (0..all.len()).any(|i| {
+                    ((i + 1)..all.len())
+                        .any(|j| all[i].dot(all[j]).clamp(-1.0, 1.0).acos().to_degrees() >= threshold_degrees)
+                })
+            }
+        };
+        if keep {
+            kept.push((edge_key, entry.points));
+        }
+    }
+    kept.sort_unstable_by_key(|a| a.0);
+    Ok(kept.into_iter().map(|(_, seg)| seg).collect())
+}
+
 fn resample_polyline(points: &[Vec3], segments: usize) -> Vec<Vec3> {
     let mut cum = Vec::with_capacity(points.len());
     let mut total = 0.0f32;
@@ -900,7 +995,7 @@ fn seam_free(mut uvs: [Vec2; 3]) -> [Vec2; 3] {
 mod tests {
     use glam::Vec3;
 
-    use super::{RING, TUBE_RINGS, TUBE_SIDES, primitive};
+    use super::{RING, TUBE_RINGS, TUBE_SIDES, edges, primitive};
 
     #[test]
     fn lathe_shapes_carry_a_vertical_texture_coordinate() {
@@ -1054,6 +1149,36 @@ mod tests {
             assert!(primitive(name, &[f32::NAN, 0.0]).is_err(), "{name} rejects NaN radius");
             assert!(primitive(name, &[1.0, 5.0]).is_err(), "{name} rejects detail > 4");
             assert!(primitive(name, &[1.0, 1.5]).is_err(), "{name} rejects fractional detail");
+        }
+    }
+
+    #[test]
+    fn edges_extracts_exact_cube_edges_and_respects_threshold() {
+        let cube = primitive("box", &[1.0, 1.0, 1.0]).expect("box");
+        let crease = edges(&cube, 15.0).expect("cube edges at 15 deg");
+        assert_eq!(crease.len(), 12, "unit cube has 12 crease edges, not diagonal splits");
+        for [a, b] in &crease {
+            let len = (*b - *a).length();
+            assert!((len - 1.0).abs() < 1e-4, "cube edge length should be 1.0, got {len}");
+        }
+        let high = edges(&cube, 91.0).expect("cube edges at 91 deg");
+        assert!(high.is_empty(), "90 deg cube creases vanish above 91 deg: {}", high.len());
+
+        let plane = primitive("plane", &[2.0, 1.0]).expect("plane");
+        let boundary = edges(&plane, 15.0).expect("plane boundary edges");
+        assert_eq!(boundary.len(), 4, "single plane has 4 boundary edges");
+
+        let cylinder = primitive("cylinder", &[0.5, 1.0]).expect("cylinder");
+        let cyl_edges = edges(&cylinder, 15.0).expect("cylinder rim edges");
+        assert_eq!(
+            cyl_edges.len(),
+            RING as usize * 2,
+            "cylinder keeps top and bottom rims without cap spokes or wall seams"
+        );
+
+        for bad in [-1.0, 181.0, f32::NAN, f32::INFINITY] {
+            let err = edges(&cube, bad).expect_err("invalid threshold").to_string();
+            assert!(err.contains("Edges3D"), "expected Edges3D in error for {bad}: {err}");
         }
     }
 }

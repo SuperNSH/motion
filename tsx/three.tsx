@@ -83,7 +83,7 @@ export type LightDesc3D = {
 };
 
 export type ObjectDesc3D = ShadowFlags3D & {
-  kind: "mesh" | "model" | "custom" | "lathe" | "ring" | "polygon" | "tube" | "extrude" | "line" | "points" | "text";
+  kind: "mesh" | "model" | "custom" | "lathe" | "ring" | "polygon" | "tube" | "extrude" | "line" | "points" | "edges" | "text";
   component?: string;
   geometry?: Geometry;
   args?: number[];
@@ -120,6 +120,7 @@ export type ObjectDesc3D = ShadowFlags3D & {
   map?: TextureSource3D;
   text?: string;
   size?: number;
+  threshold?: number;
   lineHeight?: number;
   align?: TextAlign3D;
   fontData?: string;
@@ -333,6 +334,19 @@ export type Points3DProps = {
   sizeAttenuation?: boolean;
   blending?: Blending3D;
   map?: TextureSource3D;
+  position?: Vec3Input;
+  rotation?: Vec3Input;
+  scale?: Scale3D;
+};
+
+export type Edges3DProps = {
+  geometry?: Geometry;
+  args?: number[];
+  src?: string;
+  threshold?: Value<number>;
+  color?: Value<ColorInput3D>;
+  width?: Value<number>;
+  opacity?: Value<number>;
   position?: Vec3Input;
   rotation?: Vec3Input;
   scale?: Scale3D;
@@ -731,7 +745,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     return out;
   });
   const objects = (desc.objects ?? []).map((obj) => {
-    const label = obj.component ?? (obj.kind === "points" ? "Points3D" : "Mesh");
+    const label = obj.component ?? (obj.kind === "points" ? "Points3D" : obj.kind === "edges" ? "Edges3D" : "Mesh");
     const mat =
       obj.matrix !== undefined
         ? obj.matrix.map((v) => finite(label, "matrix", v))
@@ -797,6 +811,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (obj.map !== undefined) out.map = textureSourceJson(label, "map", obj.map);
     if (obj.text !== undefined) out.text = obj.text;
     if (obj.size !== undefined) out.size = positive(label, "size", obj.size);
+    if (obj.threshold !== undefined) out.threshold = finite(label, "threshold", obj.threshold);
     if (obj.lineHeight !== undefined) out.lineHeight = positive(label, "lineHeight", obj.lineHeight);
     if (obj.align !== undefined) out.align = obj.align;
     if (obj.fontData !== undefined) out.fontData = obj.fontData;
@@ -1459,6 +1474,48 @@ export function Points3D(props: Points3DProps): null {
         sizeAttenuation,
         blending,
         map,
+        matrix: multiply(world, localMatrix(component, props)),
+      }),
+    );
+  });
+  cleanup(remove);
+  return null;
+}
+
+export function Edges3D(props: Edges3DProps): null {
+  const component = "Edges3D";
+  const parent = requireParent(component, Scene3DContext());
+  const remove = parent.add((world, _lights, objects) => {
+    const geometry = props.geometry;
+    const src = props.src;
+    if ((geometry !== undefined) === (src !== undefined)) {
+      throw new Error(`${component}: give exactly one of geometry or src`);
+    }
+    if (geometry !== undefined && !GEOMETRIES.includes(geometry)) {
+      throw new Error(`${component}: unknown geometry "${geometry}"; use one of ${GEOMETRIES.join(", ")}`);
+    }
+    const args = (props.args ?? []).map((value) => finite(component, "args", value));
+    const threshold = props.threshold === undefined ? 15 : finite(component, "threshold", read(props.threshold));
+    if (threshold < 0 || threshold > 180) {
+      throw new Error(`${component}: threshold must be from 0 to 180, got ${threshold}`);
+    }
+    const width = positive(component, "width", props.width === undefined ? 0.02 : read(props.width));
+    const color = props.color === undefined ? [1, 1, 1, 1] : colorInputJson(component, read(props.color));
+    const opacity = props.opacity === undefined ? 1 : finite(component, "opacity", read(props.opacity));
+    if (opacity < 0 || opacity > 1) {
+      throw new Error(`${component}: opacity must be from 0 to 1, got ${opacity}`);
+    }
+    objects.push(
+      JSON.stringify({
+        kind: "edges",
+        component,
+        geometry: geometry ?? null,
+        args,
+        src: src ?? null,
+        threshold,
+        width,
+        color,
+        opacity,
         matrix: multiply(world, localMatrix(component, props)),
       }),
     );
