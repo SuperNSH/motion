@@ -1,4 +1,4 @@
-import { expect, open, test, type App } from "nsh/test";
+import { expect, open, test, type AccessibilityNode, type App } from "nsh/test";
 import { exportDisabled } from "../../../../tsx/native-studio-inspector";
 import { displayNumber } from "../../../../tsx/native-studio-ui";
 
@@ -16,6 +16,19 @@ const styleField = (app: App, id: string, key: string): string => style(app, id)
 const selected = (app: App, label: string): boolean => app.accessibility(`label:${label}`)?.selected === true;
 const has = (app: App, id: string, needle: string): boolean => text(app, `id:harness-layer-${id}`).includes(needle);
 const checked = (app: App, label: string): boolean => app.accessibility(`label:${label}`)?.checked === "true";
+
+function labelCounts(app: App): Record<string, number> {
+  const counts: Record<string, number> = {};
+  const walk = (node: AccessibilityNode): void => {
+    if (node.label) counts[node.label] = (counts[node.label] ?? 0) + 1;
+    for (const child of node.children) walk(child);
+  };
+  const root = app.accessibility();
+  if (root) walk(root);
+  return counts;
+}
+
+const repeatedLabels = (app: App): string[] => Object.entries(labelCounts(app)).filter(([, count]) => count > 1).map(([label]) => label);
 
 async function dragSlider(app: App, track: string, label: string, fraction: number): Promise<void> {
   const box = app.layout(track);
@@ -69,7 +82,7 @@ test("the inspector edits a text layer's text, preset, size, position, timing, o
   await app.clear("id:inspector-text");
   await app.type("id:inspector-text", "Hello studio");
   expect([app.value("id:inspector-text"), styleField(app, "1", "text")]).toEqual(["Hello studio", "Hello studio"]);
-  await dragSlider(app, "id:inspector-font-size", "Font size", 0.5);
+  await dragSlider(app, "id:inspector-font-size", "Size", 0.5);
   expect(Number(text(app, "id:font-size-value"))).toBeGreaterThan(30);
   expect(Number(styleField(app, "1", "size"))).toBe(Number(text(app, "id:font-size-value")));
   await app.press("label:Subtitle preset");
@@ -90,15 +103,15 @@ test("the inspector edits a text layer's text, preset, size, position, timing, o
   await dragSlider(app, "id:inspector-x", "X", 0.4);
   expect(Number(text(app, "id:x-value"))).toBeGreaterThanOrEqual(150);
   expect(numbers(app, "1")[2]).toBe(Number(text(app, "id:x-value")));
-  await dragSlider(app, "id:inspector-start", "Start f", 0.5);
+  await dragSlider(app, "id:inspector-start", "Start", 0.5);
   const start = Number(text(app, "id:start-value"));
   expect(start).toBeGreaterThanOrEqual(28);
   expect(start).toBeLessThanOrEqual(31);
   expect([numbers(app, "1")[0], numbers(app, "1")[1]]).toEqual([start, 60 - start]);
-  await dragSlider(app, "id:inspector-duration", "Duration f", -1);
+  await dragSlider(app, "id:inspector-duration", "Duration", -1);
   expect([text(app, "id:duration-value"), numbers(app, "1")[1]]).toEqual(["1", 1]);
-  await dragSlider(app, "id:inspector-opacity", "Opacity %", -1);
-  expect([text(app, "id:opacity-value"), numbers(app, "1")[8]]).toEqual(["0", 0]);
+  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
+  expect([text(app, "id:opacity-value"), numbers(app, "1")[8]]).toEqual(["0%", 0]);
   expect(checked(app, "Layer visible")).toBe(true);
   await app.press("label:Layer visible");
   expect(checked(app, "Layer visible")).toBe(false);
@@ -125,7 +138,7 @@ test("shape chips, fill, stroke, radius, badge padding, shadow, rotation, scale,
   await dragSlider(app, "id:inspector-stroke", "Stroke width", 0.5);
   expect(Number(text(app, "id:stroke-value"))).toBeGreaterThanOrEqual(19);
   expect(styleField(app, "1", "strokeW")).toBe(text(app, "id:stroke-value"));
-  await dragSlider(app, "id:inspector-radius", "Corner radius", -1);
+  await dragSlider(app, "id:inspector-radius", "Radius", -1);
   expect(text(app, "id:radius-value")).toBe("0");
   await app.press("label:Color #f5b541");
   expect(styleField(app, "1", "fill")).toBe("#f5b541");
@@ -136,11 +149,11 @@ test("shape chips, fill, stroke, radius, badge padding, shadow, rotation, scale,
   expect(has(app, "1", "shadow:1")).toBe(true);
   expect([text(app, "id:shadow-y-value"), text(app, "id:shadow-blur-value")]).toEqual(["4", "12"]);
 
-  await dragSlider(app, "id:inspector-rotation", "Rotate °", 0.25);
+  await dragSlider(app, "id:inspector-rotation", "Rotation", 0.25);
   expect(Math.abs(Number(text(app, "id:rotation-value")) - 180)).toBeLessThanOrEqual(4);
   expect(Math.abs(numbers(app, "1")[6] - 180)).toBeLessThanOrEqual(4);
-  await dragSlider(app, "id:inspector-scale", "Scale %", -1);
-  expect([text(app, "id:scale-value"), numbers(app, "1")[7]]).toEqual(["10", 0.1]);
+  await dragSlider(app, "id:inspector-scale", "Scale", -1);
+  expect([text(app, "id:scale-value"), numbers(app, "1")[7]]).toEqual(["10%", 0.1]);
   await dragSlider(app, "id:inspector-w", "W", 0.25);
   expect(Number(text(app, "id:w-value"))).toBeGreaterThan(150);
   expect(checked(app, "Lock layer")).toBe(false);
@@ -234,9 +247,9 @@ test("the Motion tab toggles, eases and deletes keyframes and sets transitions",
   expect([has(app, "1", "kf:x=1,y=0"), app.count("label:Delete keyframe x at 0")]).toEqual([true, 0]);
   expect(has(app, "1", "in:null")).toBe(true);
   await app.press("label:Transition in slideUp");
-  expect([has(app, "1", "in:slideUp 12 easeOut"), selected(app, "Transition in slideUp"), app.count("label:In length")]).toEqual([true, true, 1]);
+  expect([has(app, "1", "in:slideUp 12 easeOut"), selected(app, "Transition in slideUp"), app.count("label:In duration")]).toEqual([true, true, 1]);
   expect(text(app, "id:in-duration-value")).toBe("12");
-  await dragSlider(app, "id:inspector-in-duration", "In length", 0.5);
+  await dragSlider(app, "id:inspector-in-duration", "In duration", 0.5);
   const duration = Number(text(app, "id:in-duration-value"));
   expect(duration).toBeGreaterThanOrEqual(40);
   await app.press("label:In easing spring");
@@ -244,9 +257,26 @@ test("the Motion tab toggles, eases and deletes keyframes and sets transitions",
   await app.press("label:Transition out fade");
   expect(has(app, "1", "out:fade 12 easeOut")).toBe(true);
   await app.press("label:No transition in");
-  expect([has(app, "1", "in:null"), app.count("label:In length")]).toEqual([true, 0]);
+  expect([has(app, "1", "in:null"), app.count("label:In duration")]).toEqual([true, 0]);
   await app.press("label:Transition in slideUp");
   await shot(app, "animate-transitions");
+});
+
+test("the Motion chips caption transitions and easings with the browser page's words and keep the identifiers in their labels", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Motion tab");
+  await app.press("label:Toggle keyframe on x");
+  await app.press("label:Transition in slideUp");
+  const shown = app.texts();
+  for (const caption of ["Fade", "Slide Up", "Slide Down", "Slide Left", "Slide Right", "Scale Pop", "Blur", "Wipe", "Circle Iris", "Linear", "Ease in", "Ease out", "Ease in out", "Spring"]) {
+    expect(shown.includes(caption), caption).toBe(true);
+  }
+  expect(shown.filter((caption) => /^(fade|slideUp|slideDown|slideLeft|slideRight|scalePop|blur|wipe|circleIris|linear|easeIn|easeOut|easeInOut|spring)$/.test(caption))).toEqual([]);
+  expect([app.count("label:Transition in slideUp"), app.count("label:Transition out circleIris"), app.count("label:Easing of x at 0 easeInOut"), app.count("label:In easing spring"), app.count("label:In easing easeOut")]).toEqual([1, 1, 1, 1, 1]);
+  await app.press("label:Easing of x at 0 easeInOut");
+  await app.press("label:In easing spring");
+  expect([selected(app, "Easing of x at 0 easeInOut"), selected(app, "Easing of x at 0 linear"), has(app, "1", "in:slideUp 12 spring")]).toEqual([true, false, true]);
 });
 
 test("the Filled switch hides for a line or an arrow, which draw a stroke and no fill, and shows for every other shape and a badge", async () => {
@@ -438,18 +468,186 @@ test("the Duration field bakes a transition the shorter clip would re-time", asy
   await app.press("label:Transition in fade");
   expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
   await app.press("label:Style tab");
-  await dragSlider(app, "id:inspector-duration", "Duration f", -1);
-  expect([text(app, "id:duration-value"), has(app, "1", "in:null"), has(app, "1", "rotation=0,opacity=2")]).toEqual(["1", true, true]);
+  await dragSlider(app, "id:inspector-duration", "Duration", -1);
+  expect([text(app, "id:duration-value"), has(app, "1", "in:null"), has(app, "1", "rotation=0,opacity=1")]).toEqual(["1", true, true]);
   await app.press("label:Undo");
   expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
 });
 
-test("Export MP4 is disabled without an entry and while a render runs", () => {
+test("Export MP4 is disabled without an entry, while a render runs, while a Save is in flight and while the sidecar loads or fails to load", () => {
   expect(exportDisabled({ mp4Status: () => "idle" }, [])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "idle" }, ["out/main.mp4"])).toBe(false);
   expect(exportDisabled({ mp4Status: () => "rendering" }, ["out/main.mp4"])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "done" }, ["out/main.mp4"])).toBe(false);
   expect(exportDisabled({ mp4Status: () => "error" }, ["out/main.mp4"])).toBe(false);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "loaded", saveStatus: () => "saving" }, ["out/main.mp4"])).toBe(true);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "loaded", saveStatus: () => "saved" }, ["out/main.mp4"])).toBe(false);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "error" }, ["out/main.mp4"])).toBe(true);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "idle" }, ["out/main.mp4"])).toBe(true);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "missing" }, ["out/main.mp4"])).toBe(false);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "loaded" }, ["out/main.mp4"])).toBe(false);
+});
+
+test("while the sidecar fails to load, Save and Export MP4 are off and Copy TSX stays on, and the window says why", async () => {
+  const app = await sidebar();
+  await app.press("label:Break the sidecar");
+  await app.waitUntil(() => text(app, "id:harness-broken-load") === "error", { timeout: 5000 });
+  expect(text(app, "id:harness-broken-load-error")).toBe('main: layers[0].kind must be text, shape, badge or image, got "sticker"');
+  await app.press("label:Project tab");
+  expect([app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy")]).toEqual([false, false, true]);
+  expect([app.shows("text:Not loaded"), app.shows('text:Not loaded: main: layers[0].kind must be text, shape, badge or image, got "sticker". The file was left unchanged; Save and Export are off until it loads.')]).toEqual([true, true]);
+  await app.press("id:project-copy");
+  expect(app.texts().filter((t) => t.startsWith("Copied ")).length).toBe(1);
+  await app.press("label:Break the sidecar");
+  await app.waitUntil(() => text(app, "id:harness-broken-load") === "", { timeout: 5000 });
+  await app.press("label:Project tab");
+  expect([app.enabled("id:project-save"), app.enabled("id:project-copy"), app.shows("text:Not loaded")]).toEqual([true, true, false]);
+});
+
+test("a sidecar whose read is still pending keeps Save and Export off on the Project tab until it settles, keeps Copy TSX on and says it is loading", async () => {
+  const app = await sidebar();
+  await app.press("label:Set export paths");
+  await app.press("label:Hold a broken sidecar read");
+  expect([text(app, "id:harness-held-load"), app.count("id:project-save")]).toEqual(["idle", 0]);
+  await app.press("label:Project tab");
+  expect([app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy"), app.shows("text:Not loaded"), app.shows("text:Loading…")]).toEqual([false, false, true, false, true]);
+  await app.press("id:project-copy");
+  expect(app.texts().filter((t) => t.startsWith("Copied ")).length).toBe(1);
+  await app.press("label:Settle the held sidecar read");
+  await app.waitUntil(() => text(app, "id:harness-held-load") === "error", { timeout: 5000 });
+  expect(text(app, "id:harness-held-load-error")).toBe('main: layers[0].kind must be text, shape, badge or image, got "sticker"');
+  expect([app.accessibility("label:Project tab")?.selected, app.count("id:project-save"), app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy")]).toEqual([true, 1, false, false, true]);
+  expect([app.shows("text:Not loaded"), app.shows("text:Loading…"), app.shows('text:Not loaded: main: layers[0].kind must be text, shape, badge or image, got "sticker". The file was left unchanged; Save and Export are off until it loads.')]).toEqual([true, false, true]);
+});
+
+// why: the words are tied to exact.html by tests/studio_words.rs; this is the behaviour around them.
+test("the transform and shadow sliders drag by their labels and read back in the page's units", async () => {
+  const app = await sidebar();
+  await app.press("label:Add shape layer");
+  expect([text(app, "id:scale-value"), text(app, "id:opacity-value")]).toEqual(["100%", "100%"]);
+  await app.press("label:Layer shadow");
+  const position = [text(app, "id:x-value"), text(app, "id:y-value")];
+  await dragSlider(app, "id:inspector-shadow-x", "Shadow X", 0.9);
+  await dragSlider(app, "id:inspector-shadow-y", "Shadow Y", -0.9);
+  expect([text(app, "id:shadow-x-value"), text(app, "id:shadow-y-value"), text(app, "id:x-value"), text(app, "id:y-value")]).toEqual(["50", "-50", position[0], position[1]]);
+  await dragSlider(app, "id:inspector-rotation", "Rotation", 0.25);
+  expect(Math.abs(Number(text(app, "id:rotation-value")) - 180)).toBeLessThanOrEqual(4);
+  await dragSlider(app, "id:inspector-scale", "Scale", -1);
+  expect([text(app, "id:scale-value"), numbers(app, "1")[7]]).toEqual(["10%", 0.1]);
+  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
+  expect([text(app, "id:opacity-value"), numbers(app, "1")[8]]).toEqual(["0%", 0]);
+  await dragSlider(app, "id:inspector-opacity", "Opacity", 0.5);
+  expect([Number(text(app, "id:opacity-value").replace("%", "")) > 40, numbers(app, "1")[8] > 0.4]).toEqual([true, true]);
+  await app.press("label:Motion tab");
+  await app.press("label:Transition in fade");
+  await app.press("label:Transition out fade");
+  expect([app.count("label:In duration"), app.count("label:Out duration")]).toEqual([1, 1]);
+});
+
+test("on the Style tab with a shadow on, every control has a label of its own: the shadow's Blur is Shadow Blur, beside Appearance's Blur", async () => {
+  const app = await sidebar();
+  for (const add of ["Add text layer", "Add shape layer", "Add badge layer"]) {
+    await app.press(`label:${add}`);
+    await app.press("label:Layer shadow");
+    expect([app.count("label:Blur"), app.count("label:Shadow Blur"), repeatedLabels(app)], add).toEqual([1, 1, []]);
+    await app.press("label:Delete layer");
+  }
+  await selectSupersetLayer(app, "image-1", "Logo");
+  expect([app.count("label:Layer shadow"), app.count("label:Blur"), app.count("label:Shadow Blur"), repeatedLabels(app)]).toEqual([1, 1, 1, []]);
+  await dragSlider(app, "id:inspector-shadow-blur", "Shadow Blur", 0.5);
+  expect([Math.abs(Number(text(app, "id:shadow-blur-value")) - 108) <= 3, text(app, "id:blur-value")]).toEqual([true, "0"]);
+});
+
+const styleHas = (app: App, id: string, needle: string): boolean => text(app, `id:harness-style-${id}`).includes(needle);
+
+async function selectSupersetLayer(app: App, id: string, name: string): Promise<void> {
+  await app.press("label:Load the superset sidecar");
+  await app.waitUntil(() => text(app, "id:harness-selection") === "" && text(app, "id:harness-undo") === "0", { timeout: 2000 });
+  await app.press("label:Layers tab");
+  await app.press(`label:Select layer ${name}`);
+  await app.waitUntil(() => text(app, "id:harness-selection") === id, { timeout: 2000 });
+  await app.press("label:Style tab");
+  await app.waitUntil(() => app.value("id:inspector-name") === name && app.count("label:Blend normal") === 1, { timeout: 2000 });
+}
+
+test("the Style tab edits blend, blur and backdrop blur as the sidecar keeps them, shows an image's file and fit, and locks them with the layer", async () => {
+  const app = await sidebar();
+  await selectSupersetLayer(app, "glass", "Glass");
+  expect([selected(app, "Blend multiply"), text(app, "id:blur-value"), text(app, "id:backdrop-blur-value"), app.count("label:Blend plus-lighter"), app.count("label:Fit cover")]).toEqual([true, "2", "4", 1, 0]);
+  await app.press("label:Blend screen");
+  await dragSlider(app, "id:inspector-blur", "Blur", 0.5);
+  await dragSlider(app, "id:inspector-backdrop-blur", "Backdrop blur", 1);
+  const blur = styleField(app, "glass", "blur");
+  expect([styleHas(app, "glass", "blend:screen"), blur !== "" && Math.abs(Number(blur) - 50) <= 3, styleHas(app, "glass", "backdrop:100"), text(app, "id:blur-value")]).toEqual([true, true, true, blur]);
+  await app.press("label:Lock layer");
+  expect([app.enabled("label:Blend multiply"), app.enabled("label:Blend normal"), app.enabled("label:Blur"), app.enabled("label:Backdrop blur")]).toEqual([false, false, false, false]);
+  await app.press("label:Unlock layer");
+  await app.waitUntil(() => app.enabled("label:Blend multiply"), { timeout: 2000 });
+  await selectSupersetLayer(app, "image-1", "Logo");
+  expect([app.value("id:inspector-src"), selected(app, "Fit cover"), app.count("label:Backdrop blur"), app.count("label:Fit scale-down")]).toEqual(["assets/logo.png", true, 0, 1]);
+  await app.clear("id:inspector-src");
+  await app.type("id:inspector-src", "img/Logo.PNG");
+  await app.keyboard.press("Enter");
+  expect([styleHas(app, "image-1", "src:img/Logo.PNG"), app.value("id:inspector-src")]).toEqual([true, "img/Logo.PNG"]);
+  await app.clear("id:inspector-src");
+  await app.type("id:inspector-src", "/etc/passwd");
+  await app.keyboard.press("Enter");
+  expect([styleHas(app, "image-1", "src:img/Logo.PNG"), app.value("id:inspector-src")], "a path outside the project stays off the sidecar").toEqual([true, "img/Logo.PNG"]);
+  await app.press("label:Fit scale-down");
+  expect(styleHas(app, "image-1", "fit:scale-down")).toBe(true);
+  await app.press("label:Lock layer");
+  expect([app.enabled("id:inspector-src"), app.enabled("label:Fit cover")]).toEqual([false, false]);
+});
+
+test("an image's Style tab shows its file, fit, radius, stroke colour with a None state and stroke width, edits each as one undo step, locks them with the layer, and has no fill switch or colour swatches", async () => {
+  const app = await sidebar();
+  await selectSupersetLayer(app, "image-1", "Logo");
+  expect([app.count("id:inspector-src"), app.count("label:Fit cover"), text(app, "id:radius-value"), text(app, "id:stroke-value"), app.count("label:Stroke none"), app.count("label:Stroke #34d399")]).toEqual([1, 1, "6", "2", 1, 1]);
+  expect([app.count("label:Shape filled"), app.count("label:Color #34d399"), app.count("label:Color #ffffff"), app.texts().includes("Shape"), app.texts().includes("#FFFFFF")], "no fill switch, no colour swatches and no colour caption").toEqual([0, 0, 0, false, false]);
+  expect([selected(app, "Stroke none"), selected(app, "Stroke #ffffff"), app.shows("text:#FFFFFF40")], "the stroke readout names the stored colour").toEqual([false, false, true]);
+  const undo = Number(text(app, "id:harness-undo"));
+  await dragSlider(app, "id:inspector-radius", "Radius", 0.5);
+  expect([Number(text(app, "id:radius-value")) > 6, styleField(app, "image-1", "radius") === text(app, "id:radius-value"), text(app, "id:harness-undo")]).toEqual([true, true, String(undo + 1)]);
+  await app.press("label:Stroke #34d399");
+  expect([styleField(app, "image-1", "stroke"), selected(app, "Stroke #34d399"), app.shows("text:#34D399"), text(app, "id:harness-undo")]).toEqual(["#34d399", true, true, String(undo + 2)]);
+  await dragSlider(app, "id:inspector-stroke", "Stroke width", 0.5);
+  expect([Number(text(app, "id:stroke-value")) > 2, styleField(app, "image-1", "strokeW") === text(app, "id:stroke-value"), text(app, "id:harness-undo")]).toEqual([true, true, String(undo + 3)]);
+  await app.press("label:Stroke none");
+  expect([styleField(app, "image-1", "stroke"), selected(app, "Stroke none"), selected(app, "Stroke #34d399"), text(app, "id:harness-undo")]).toEqual(["null", true, false, String(undo + 4)]);
+  await app.press("label:Lock layer");
+  expect([app.enabled("id:inspector-src"), app.enabled("label:Fit cover"), app.enabled("id:inspector-radius"), app.enabled("label:Stroke none"), app.enabled("label:Stroke #34d399"), app.enabled("id:inspector-stroke")]).toEqual([false, false, false, false, false, false]);
+});
+
+test("the Style tab edits a text's style, transform, decoration and max width", async () => {
+  const app = await sidebar();
+  await selectSupersetLayer(app, "note", "Note");
+  expect([selected(app, "Style italic"), selected(app, "Transform uppercase"), app.shows("text:UPPERCASE"), selected(app, "Decoration underline"), app.value("id:inspector-max-width"), app.count("label:No width limit")]).toEqual([true, true, true, true, "100", 1]);
+  await app.press("label:Style normal");
+  await app.press("label:Transform capitalize");
+  await app.press("label:Decoration line-through");
+  await app.clear("id:inspector-max-width");
+  await app.type("id:inspector-max-width", "240");
+  await app.keyboard.press("Enter");
+  expect([styleHas(app, "note", "style:normal"), styleHas(app, "note", "transform:capitalize"), styleHas(app, "note", "decoration:line-through"), styleHas(app, "note", "maxW:240")]).toEqual([true, true, true, true]);
+  await app.press("label:No width limit");
+  expect([styleHas(app, "note", "maxW:-"), app.value("id:inspector-max-width")]).toEqual([true, "200"]);
+  await app.press("label:Lock layer");
+  expect([app.enabled("label:Style italic"), app.enabled("label:Decoration none"), app.enabled("id:inspector-max-width"), app.enabled("label:No width limit")]).toEqual([false, false, false, false]);
+});
+
+test("a gradient fill reads as one, with its angle and stops, and a colour can replace it", async () => {
+  const app = await sidebar();
+  await selectSupersetLayer(app, "glass", "Glass");
+  expect([app.shows("text:Gradient"), app.shows("text:90° · #ff0000 0% · #0000ff 100%"), app.count("label:Use a colour instead"), app.count("label:Shape filled")]).toEqual([true, true, 1, 1]);
+  expect(app.shows("text:#FF0000"), "the colour section shows the gradient's first stop").toBe(true);
+  await app.press("label:Use a colour instead");
+  expect([styleField(app, "glass", "fill"), app.shows("text:Gradient"), app.count("label:Use a colour instead")]).toEqual(["#ff0000", false, 0]);
+  await app.press("label:Color #34d399");
+  expect(styleField(app, "glass", "fill")).toBe("#34d399");
+  await selectSupersetLayer(app, "tag", "Tag");
+  expect([app.shows("text:Gradient"), app.shows("text:0° · #ff0000 0% · #0000ff 100%")]).toEqual([true, true]);
+  await app.press("label:Use a colour instead");
+  expect(styleField(app, "tag", "fill")).toBe("#ff0000");
 });
 
 test("each sidebar tab scrolls on its own, so a switch starts at the top", async () => {
@@ -476,9 +674,9 @@ test("the transition length field spans MAX_TRANSITION", async () => {
   await app.press("label:Long transition in");
   await app.press("label:Motion tab");
   expect([text(app, "id:in-duration-value"), has(app, "1", "in:fade 180 easeOut")]).toEqual(["180", true]);
-  await dragSlider(app, "id:inspector-in-duration", "In length", 0.5);
+  await dragSlider(app, "id:inspector-in-duration", "In duration", 0.5);
   expect([text(app, "id:in-duration-value"), has(app, "1", "in:fade 240 easeOut")]).toEqual(["240", true]);
-  await dragSlider(app, "id:inspector-in-duration", "In length", -1);
+  await dragSlider(app, "id:inspector-in-duration", "In duration", -1);
   expect([text(app, "id:in-duration-value"), has(app, "1", "in:fade 1 easeOut")]).toEqual(["1", true]);
 });
 
@@ -496,12 +694,12 @@ test("Export MP4 saves the sidecar first, refuses to spawn after a failed save a
   const failed = text(app, "id:project-mp4");
   expect(failed.startsWith("Export failed: ") && failed.length > "Export failed: ".length + 3, failed).toBe(true);
   expect(app.spanStyle(`text:${failed}`).color).toBe("#fb7185ff");
-  await app.press("label:Reset mp4 status");
+  const failedStatus = text(app, "id:harness-mp4");
   await app.press("label:Fail saves");
   await app.press("id:project-export");
   await app.waitUntil(() => text(app, "id:project-export-error") !== "", { timeout: 5000 });
   expect([text(app, "id:project-export-error"), app.spanStyle("text:Export needs the sidecar: disk full").color]).toEqual(["Export needs the sidecar: disk full", "#fb7185ff"]);
-  expect([app.count("id:project-mp4"), text(app, "id:harness-mp4"), text(app, "id:harness-save-status")]).toEqual([0, "idle|", "error"]);
+  expect([app.count("id:project-mp4"), text(app, "id:harness-mp4"), text(app, "id:harness-save-status")]).toEqual([1, failedStatus, "error"]);
 });
 
 test("a long export failure shows at least its first 160 characters", async () => {
@@ -527,7 +725,7 @@ test("one drag of an inspector slider is one undo step", async () => {
   await app.press("label:Motion tab");
   await app.press("label:Transition in slideUp");
   const before = Number(text(app, "id:harness-undo"));
-  await dragSlider(app, "id:inspector-in-duration", "In length", 0.5);
+  await dragSlider(app, "id:inspector-in-duration", "In duration", 0.5);
   expect(Number(text(app, "id:in-duration-value"))).toBeGreaterThanOrEqual(40);
   expect(Number(text(app, "id:harness-undo"))).toBe(before + 1);
   await app.press("label:Undo");
@@ -788,8 +986,8 @@ test("the Style, Layers and locked Motion tabs screenshot at 1280 by 800", async
   await ui4Shot(app, "style");
   await app.scroll("label:Color #f5b541", 600);
   await ui4Shot(app, "style-transform");
-  const rotate = app.layout("label:Rotate °");
-  expect(rotate, "the Rotate field is on screen").not.toBeNull();
+  const rotate = app.layout("label:Rotation");
+  expect(rotate, "the Rotation field is on screen").not.toBeNull();
   expect(rotate!.clipped).toBe(false);
   await app.press("label:Style tab");
   await app.press("label:Add shape layer");

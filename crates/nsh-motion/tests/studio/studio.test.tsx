@@ -292,13 +292,13 @@ test("the inspector edits the selected layer's text, size, position and timing l
   await app.type("id:inspector-text", "Hello studio");
   expect(app.count("text:Hello studio")).toBe(3);
   expect(text(app, "id:font-size-value")).toBe("16");
-  await dragSlider(app, "id:inspector-font-size", "Font size", 0.5);
+  await dragSlider(app, "id:inspector-font-size", "Size", 0.5);
   expect(Number(text(app, "id:font-size-value"))).toBeGreaterThan(30);
   expect(text(app, "id:x-value")).toBe("32");
   await dragSlider(app, "id:inspector-x", "X", 0.2);
   expect(Number(text(app, "id:x-value"))).toBeGreaterThanOrEqual(200);
   expect(Number(text(app, "id:x-value"))).toBeLessThan(320 - 60);
-  await dragSlider(app, "id:inspector-start", "Start f", 0.5);
+  await dragSlider(app, "id:inspector-start", "Start", 0.5);
   const start = Number(text(app, "id:start-value"));
   expect(start).toBeGreaterThanOrEqual(28);
   expect(start).toBeLessThanOrEqual(31);
@@ -306,8 +306,8 @@ test("the inspector edits the selected layer's text, size, position and timing l
   expect(app.count("text:Hello studio")).toBe(2);
   await app.press("label:Jump to end");
   expect(app.count("text:Hello studio")).toBe(3);
-  await dragSlider(app, "id:inspector-opacity", "Opacity %", -1);
-  expect(text(app, "id:opacity-value")).toBe("0");
+  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
+  expect(text(app, "id:opacity-value")).toBe("0%");
   await app.press("label:Layer visible");
   expect(app.count("text:Hello studio")).toBe(2);
 });
@@ -421,11 +421,11 @@ test("a layer's edits repaint its overlay on the stage", async () => {
   await app.press("label:arrow shape");
   expect(app.accessibility("label:arrow shape")?.selected).toBe(true);
   expect(app.count("id:shape-layer-1")).toBe(0);
-  await dragSlider(app, "id:inspector-opacity", "Opacity %", -1);
-  expect(text(app, "id:opacity-value")).toBe("0");
+  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
+  expect(text(app, "id:opacity-value")).toBe("0%");
   expect(app.count("id:overlay-layer-1"), "a layer at opacity 0 paints nothing, as the render does").toBe(0);
-  await dragSlider(app, "id:inspector-opacity", "Opacity %", 0.5);
-  expect(Number(text(app, "id:opacity-value"))).toBeGreaterThan(40);
+  await dragSlider(app, "id:inspector-opacity", "Opacity", 0.5);
+  expect(Number(text(app, "id:opacity-value").replace("%", ""))).toBeGreaterThan(40);
   expect(app.count("id:overlay-layer-1")).toBe(1);
 });
 
@@ -455,15 +455,133 @@ test("the top bar reports unsaved edits over an earlier save", async () => {
   await app.press("label:Remove the sidecar");
 });
 
-test("saveStatusText orders saving, save errors, load errors, dirty, saved, loaded and idle", () => {
-  const store = (patch: Partial<Record<"saveStatus" | "saveError" | "loadStatus" | "loadError" | "dirty" | "sidecarPath", () => unknown>>): StudioStore =>
-    ({ saveStatus: () => "idle", saveError: () => null, loadStatus: () => "idle", loadError: () => null, dirty: () => false, sidecarPath: () => "/tmp/reel.studio.json", ...patch }) as unknown as StudioStore;
+test("while the sidecar's first read is pending, Save and Export MP4 are off in the top bar and on the Project tab, the status says it is loading, and nothing is written until the read settles", async () => {
+  const app = await open("./pending.tsx", { width: 1175, height: 800, platform: "macos" });
+  expect([text(app, "id:pending-load"), text(app, "id:pending-writes"), text(app, "id:save-status"), app.shows("text:No sidecar yet")]).toEqual(["idle", "0", "Loading scene.studio.json…", false]);
+  expect([app.enabled("id:top-save"), app.enabled("label:Copy the overlay as TSX")]).toEqual([false, true]);
+  await app.keyboard.press("mod+s");
+  expect([text(app, "id:pending-writes"), text(app, "id:save-status")]).toEqual(["0", "Not saved: the sidecar is still loading"]);
+  await app.press("label:Project tab");
+  expect([app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy"), app.shows("text:Loading…"), app.shows("text:No sidecar yet"), app.shows("text:Not loaded")]).toEqual([false, false, true, true, false, false]);
+  await app.press("id:project-copy");
+  expect(app.texts().filter((t) => t.startsWith("Copied ")).length).toBe(1);
+  await app.press("label:Settle the sidecar read");
+  await app.waitUntil(() => text(app, "id:pending-load") === "loaded", { timeout: 5000 });
+  expect([text(app, "id:pending-layers"), text(app, "id:pending-markers"), text(app, "id:pending-writes"), text(app, "id:save-status"), app.shows("text:Loading…"), app.shows("text:No sidecar yet")]).toEqual(["original", "Keep me", "0", "Loaded scene.studio.json", false, false]);
+  expect([app.enabled("id:top-save"), app.enabled("id:project-save"), app.enabled("id:project-export")]).toEqual([true, true, true]);
+  await app.press("label:Add a text layer");
+  expect([text(app, "id:pending-layers"), text(app, "id:save-status")]).toEqual(["original,layer-1", "Unsaved changes"]);
+  await app.press("label:Project tab");
+  await app.press("id:project-save");
+  await app.waitUntil(() => text(app, "id:pending-writes") === "1", { timeout: 5000 });
+  expect([text(app, "id:pending-written"), text(app, "id:save-status"), app.shows("text:Saved")]).toEqual(["original,layer-1", "Saved scene.studio.json", true]);
+});
+
+const EXCEPT = "Saved scene.studio.json, except the changes made while it was saving";
+const PLAIN = "Saved scene.studio.json";
+
+async function saving(): Promise<App> {
+  const app = await open("./saving.tsx", { width: 1175, height: 800, platform: "macos" });
+  await app.waitUntil(() => text(app, "id:saving-load") === "loaded", { timeout: 5000 });
+  await app.press("label:Project tab");
+  return app;
+}
+
+async function addLayer(app: App, label: string): Promise<void> {
+  await app.press(label);
+  await app.press("label:Project tab");
+}
+
+async function heldSave(app: App): Promise<void> {
+  await app.press("id:top-save");
+  await app.waitUntil(() => text(app, "id:saving-held") === "1", { timeout: 5000 });
+}
+
+async function released(app: App, landed: string): Promise<void> {
+  await app.press("label:Release the held write");
+  await app.waitUntil(() => text(app, "id:saving-landed") === landed && text(app, "id:saving-held") === "0", { timeout: 5000 });
+}
+
+const verdict = (app: App): string[] => [text(app, "id:save-status"), text(app, "id:project-status")];
+const controls = (app: App): boolean[] => [app.enabled("id:top-save"), app.enabled("id:project-save"), app.enabled("id:project-export")];
+const UNSAVED = ["Unsaved changes", "Unsaved changes"];
+
+test("an undo during a Save is judged against the file: both status lines say the window differs from it until a Save writes the window, and an undo back to the file, a redo and a later edit move them together", async () => {
+  const app = await saving();
+  expect([verdict(app), text(app, "id:saving-layers")]).toEqual([["Loaded scene.studio.json", "Saved"], "original"]);
+  await addLayer(app, "label:Add a text layer");
+  expect(verdict(app)).toEqual(UNSAVED);
+  await heldSave(app);
+  expect(verdict(app)).toEqual(["Saving…", "Unsaved changes"]);
+  await app.keyboard.press("mod+z");
+  expect(text(app, "id:saving-layers")).toBe("original");
+  await released(app, "1");
+  expect([text(app, "id:saving-written"), text(app, "id:saving-layers"), text(app, "id:saving-dirty"), verdict(app)], "the file holds the undone layer").toEqual(["original,layer-1", "original", "true", [EXCEPT, "Unsaved changes"]]);
+  await heldSave(app);
+  await released(app, "2");
+  expect([text(app, "id:saving-written"), verdict(app)], "the next Save writes the window").toEqual(["original", [PLAIN, "Saved"]]);
+  await addLayer(app, "label:Add a text layer");
+  await heldSave(app);
+  await addLayer(app, "label:Add a shape layer");
+  await released(app, "3");
+  expect([text(app, "id:saving-written"), text(app, "id:saving-layers"), verdict(app)], "an edit during the Save").toEqual(["original,layer-2", "original,layer-2,layer-3", [EXCEPT, "Unsaved changes"]]);
+  await app.keyboard.press("mod+z");
+  expect(verdict(app), "an undo back to the file's content").toEqual([PLAIN, "Saved"]);
+  await app.keyboard.press("mod+shift+z");
+  expect(verdict(app), "a redo").toEqual(UNSAVED);
+  await app.keyboard.press("mod+z");
+  expect(verdict(app)).toEqual([PLAIN, "Saved"]);
+  await addLayer(app, "label:Add a shape layer");
+  expect([verdict(app), text(app, "id:saving-written")], "a later edit").toEqual([UNSAVED, "original,layer-2"]);
+});
+
+test("while a Save is in flight Save, Cmd+S and Export MP4 are off and one write is pending; once it lands they are back on, and Export waits for the write in flight, then writes and renders once", async () => {
+  const app = await saving();
+  await addLayer(app, "label:Add a text layer");
+  await heldSave(app);
+  expect([text(app, "id:save-status"), controls(app), app.enabled("id:project-copy")]).toEqual(["Saving…", [false, false, false], true]);
+  await app.keyboard.press("mod+s");
+  await addLayer(app, "label:Add a shape layer");
+  await app.keyboard.press("mod+s");
+  await app.wait(100);
+  expect([text(app, "id:saving-held"), text(app, "id:saving-landed"), text(app, "id:saving-mp4")]).toEqual(["1", "0", "idle"]);
+  await released(app, "1");
+  expect([text(app, "id:saving-written"), verdict(app), controls(app)]).toEqual(["original,layer-1", [EXCEPT, "Unsaved changes"], [true, true, true]]);
+  await app.press("id:project-export");
+  await app.waitUntil(() => text(app, "id:saving-held") === "1", { timeout: 5000 });
+  expect([controls(app), text(app, "id:saving-mp4"), text(app, "id:saving-renders")], "Export's own Save is in flight").toEqual([[false, false, false], "idle", "0"]);
+  await app.keyboard.press("mod+s");
+  await app.wait(100);
+  expect([text(app, "id:saving-held"), text(app, "id:saving-renders")]).toEqual(["1", "0"]);
+  await released(app, "2");
+  expect([text(app, "id:saving-written"), verdict(app), text(app, "id:saving-renders")]).toEqual(["original,layer-1,layer-2", [PLAIN, "Saved"], "1"]);
+  await app.waitUntil(() => text(app, "id:saving-renders") === "1" && text(app, "id:saving-mp4") !== "rendering", { timeout: 5000 });
+  expect([text(app, "id:saving-mp4"), text(app, "id:saving-landed"), controls(app)]).toEqual(["error", "2", [true, true, true]]);
+  await heldSave(app);
+  const refused = await app.press("id:project-export").then(
+    () => "pressed",
+    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  );
+  expect([refused.includes("`id:project-export` is disabled"), text(app, "id:saving-held"), text(app, "id:saving-renders"), text(app, "id:saving-landed")], "Export pressed during a Save").toEqual([true, "1", "1", "2"]);
+  await released(app, "3");
+  expect([text(app, "id:saving-renders"), text(app, "id:saving-landed"), text(app, "id:saving-mp4")]).toEqual(["1", "3", "error"]);
+});
+
+test("saveStatusText orders saving, save errors, load errors, loading, saved but overtaken, dirty, saved, loaded and missing", () => {
+  const store = (patch: Partial<Record<"saveStatus" | "saveError" | "editedWhileSaving" | "loadStatus" | "loadError" | "dirty" | "sidecarPath", () => unknown>>): StudioStore =>
+    ({ saveStatus: () => "idle", saveError: () => null, editedWhileSaving: () => false, loadStatus: () => "missing", loadError: () => null, dirty: () => false, sidecarPath: () => "/tmp/reel.studio.json", ...patch }) as unknown as StudioStore;
   expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true }))).toEqual({ text: "Unsaved changes", color: INK.amber });
+  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true, editedWhileSaving: () => true }))).toEqual({ text: "Saved reel.studio.json, except the changes made while it was saving", color: INK.amber });
+  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => false, editedWhileSaving: () => true }))).toEqual({ text: "Saved reel.studio.json", color: INK.emerald });
   expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded" }))).toEqual({ text: "Saved reel.studio.json", color: INK.emerald });
-  expect(saveStatusText(store({ saveStatus: () => "saving", dirty: () => true }))).toEqual({ text: "Saving…", color: INK.muted });
+  expect(saveStatusText(store({ saveStatus: () => "saving", loadStatus: () => "loaded", dirty: () => true, editedWhileSaving: () => true }))).toEqual({ text: "Saving…", color: INK.muted });
   expect(saveStatusText(store({ saveStatus: () => "error", saveError: () => "disk full", dirty: () => true }))).toEqual({ text: "Not saved: disk full", color: INK.rose });
-  expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", dirty: () => true }))).toEqual({ text: "Not loaded: bad json", color: INK.rose });
+  expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", dirty: () => true }))).toEqual({ text: "Not loaded: bad json. The file was left unchanged; Save and Export are off until it loads.", color: INK.rose });
+  expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", saveStatus: () => "error", saveError: () => "the sidecar could not be loaded, so it was left unchanged (bad json)", dirty: () => true }))).toEqual({ text: "Not saved: the sidecar could not be loaded, so it was left unchanged (bad json)", color: INK.rose });
+  expect(saveStatusText(store({ loadStatus: () => "missing" }))).toEqual({ text: "No sidecar yet", color: INK.faint });
   expect(saveStatusText(store({ loadStatus: () => "loaded" }))).toEqual({ text: "Loaded reel.studio.json", color: INK.muted });
+  expect(saveStatusText(store({ loadStatus: () => "idle", dirty: () => true }))).toEqual({ text: "Loading reel.studio.json…", color: INK.muted });
+  expect(saveStatusText(store({ loadStatus: () => "idle", saveStatus: () => "error", saveError: () => "the sidecar is still loading" }))).toEqual({ text: "Not saved: the sidecar is still loading", color: INK.rose });
   expect(saveStatusText(store({}))).toEqual({ text: "No sidecar yet", color: INK.faint });
 });
 

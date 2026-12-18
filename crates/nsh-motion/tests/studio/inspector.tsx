@@ -4,11 +4,12 @@ import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "../../../.
 
 import "../../../../tsx/preview.ts";
 import { setPreviewView } from "../../../../tsx/host";
-import { copyStudioTsx, createStudioStore, resetMp4Status, saveStudioSidecar, type StudioStore } from "../../../../tsx/native-studio-store";
+import { copyStudioTsx, createStudioStore, saveStudioSidecar, type StudioStore } from "../../../../tsx/native-studio-store";
 import { previewState } from "../../../../tsx/preview.ts";
 import { CompositionStage } from "../../../../tsx/player.tsx";
 import { evalLayerAtFrame } from "../../../../tsx/native-studio-state";
 import { StudioSidebar } from "../../../../tsx/native-studio-inspector";
+import superset from "../fixtures/studio/superset-sidecar.json";
 
 function Scene() {
   const frame = useCurrentFrame();
@@ -64,6 +65,15 @@ function styleLine(store: StudioStore, id: string): string {
     `strokeW:${b?.strokeWidth ?? "-"}`,
     `radius:${b == null ? "-" : b.radius === null ? "null" : b.radius}`,
     `pad:${layer.padding ?? "-"}`,
+    `blend:${layer.blend}`,
+    `blur:${layer.blur}`,
+    `backdrop:${layer.backdropBlur}`,
+    `src:${layer.src ?? "-"}`,
+    `fit:${layer.fit}`,
+    `style:${t?.fontStyle ?? "-"}`,
+    `transform:${t?.textTransform ?? "-"}`,
+    `decoration:${t?.textDecoration ?? "-"}`,
+    `maxW:${t?.maxWidth ?? "-"}`,
   ].join("|");
 }
 
@@ -87,12 +97,15 @@ function Controls(props: { store: StudioStore; fixtures?: boolean }) {
           (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = EXPORT_PATHS;
         })}
         {button("Fail saves", () => failSaves.set(!failSaves()))}
-        {button("Reset mp4 status", () => resetMp4Status(store))}
         {button("Leave a gesture open", () => {
           const weight = store.layers().find((item) => item.id === "layer-1")?.text?.fontWeight;
           store.dispatch({ type: "BEGIN_GESTURE" });
           store.dispatch({ type: "UPDATE_LAYER", id: "layer-1", patch: { text: { fontWeight: weight === 300 ? 600 : 300 } } });
         })}
+        {button("Break the sidecar", () => brokenStore.set(brokenStore() === null ? makeBrokenStore() : null))}
+        {button("Hold a broken sidecar read", () => heldStore.set(makeBrokenStore(() => new Promise<string>((resolve) => { settleRead = () => resolve(BROKEN_SIDECAR); }))))}
+        {button("Settle the held sidecar read", () => settleRead?.())}
+        {button("Load the superset sidecar", () => store.dispatch({ type: "LOAD_SIDECAR", json: JSON.stringify(superset) }))}
       </View>
     );
   }
@@ -137,7 +150,19 @@ const saveLog = signal("");
 const failSaves = signal(false);
 const copyStatus = signal("");
 const failedStore = signal<StudioStore | null>(null);
+const brokenStore = signal<StudioStore | null>(null);
+const heldStore = signal<StudioStore | null>(null);
+let settleRead: (() => void) | null = null;
 const EXPORT_PATHS = { entry: "/tmp/nsp-inspector/scene.tsx", sidecar: "/tmp/nsp-inspector/scene.studio.json" };
+const BROKEN_SIDECAR = JSON.stringify({ format: 1, compositions: { main: { layers: [{ id: "l_1", kind: "sticker" }] } } });
+
+function makeBrokenStore(read: (path: string) => Promise<string> = async () => BROKEN_SIDECAR): StudioStore {
+  const paths = (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths;
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = EXPORT_PATHS;
+  const store = createStudioStore(previewState, { read, write: async () => {} });
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = paths;
+  return store;
+}
 const LONG_FAILURE = `nsh-motion: ERR_MOTION_INVALID: ${EXPORT_PATHS.entry} registers no composition named main; the sidecar ${EXPORT_PATHS.sidecar} names it, so point the entry at the composition's module or rename the composition the sidecar animates`;
 
 function Readout(props: { store: StudioStore }) {
@@ -172,6 +197,10 @@ function Readout(props: { store: StudioStore }) {
       {readout("harness-mp4", () => `${store.mp4Status()}|${store.mp4Message() ?? ""}`)}
       {readout("harness-save-status", () => store.saveStatus())}
       {readout("harness-copy", () => copyStatus())}
+      {readout("harness-broken-load", () => brokenStore()?.loadStatus() ?? "")}
+      {readout("harness-broken-load-error", () => brokenStore()?.loadError() ?? "")}
+      {readout("harness-held-load", () => heldStore()?.loadStatus() ?? "")}
+      {readout("harness-held-load-error", () => heldStore()?.loadError() ?? "")}
       {readout("harness-layer-1", () => layerLine(store, "layer-1"))}
       {readout("harness-layer-2", () => layerLine(store, "layer-2"))}
       {readout("harness-layer-3", () => layerLine(store, "layer-3"))}
@@ -179,6 +208,10 @@ function Readout(props: { store: StudioStore }) {
       {readout("harness-style-1", () => styleLine(store, "layer-1"))}
       {readout("harness-style-2", () => styleLine(store, "layer-2"))}
       {readout("harness-style-3", () => styleLine(store, "layer-3"))}
+      {readout("harness-style-image-1", () => styleLine(store, "image-1"))}
+      {readout("harness-style-glass", () => styleLine(store, "glass"))}
+      {readout("harness-style-note", () => styleLine(store, "note"))}
+      {readout("harness-style-tag", () => styleLine(store, "tag"))}
     </View>
   );
 }
@@ -203,8 +236,10 @@ function Harness() {
         <Controls store={store} fixtures />
       </View>
       <Readout store={store} />
-      <If when={failedStore() === null}>{() => <StudioSidebar store={store} />}</If>
+      <If when={failedStore() === null && brokenStore() === null && heldStore() === null}>{() => <StudioSidebar store={store} />}</If>
       <If when={failedStore()}>{(failed) => <StudioSidebar store={failed()} />}</If>
+      <If when={brokenStore()}>{(broken) => <StudioSidebar store={broken()} />}</If>
+      <If when={heldStore()}>{(held) => <StudioSidebar store={held()} />}</If>
     </View>
   );
 }

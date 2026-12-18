@@ -1,6 +1,7 @@
 import { expect, open, test, type App } from "nsh/test";
-import { applyResize, arrowPath, badgeItemAlign, edgeClip, gizmoPoints, hitTestLayer, inverseRotate, lineBarStyle, resizeRotated, rotationFor, rotatePoint, shapeKey, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
-import { defaultLayer, evalLayerAtFrame, type StudioLayer, type StudioTransition } from "../../../../tsx/native-studio-state.ts";
+import { appearanceStyle, applyResize, arrowPath, badgeItemAlign, boxEffects, edgeClip, gizmoPoints, hitTestLayer, imageBoxStyle, imageItemStyle, inverseRotate, lineBarStyle, resizeRotated, rotationFor, rotatePoint, shapeKey, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
+import { defaultLayer, evalLayerAtFrame, parseStudioSidecar, type StudioLayer, type StudioTransition } from "../../../../tsx/native-studio-state.ts";
+import superset from "../fixtures/studio/superset-sidecar.json";
 import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 
 const COMP = { width: 320, height: 180 };
@@ -324,6 +325,41 @@ test("the stage draws every shape kind, the grid and the multi-selection box at 
       near(triangle[1] + triangle[3], 152 - 60),
     ]),
   ).toBe(true);
+});
+
+test("the stage paints an image, a gradient with blend, blur and backdrop blur, and a styled text as the painter and the export do", async () => {
+  const app = await stage();
+  await app.press("label:Load the superset sidecar");
+  const [logo, glass, note, tag] = parseStudioSidecar(superset, () => 30).main.layers;
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-order"), text(app, "id:harness-markers")]).toEqual(["4", "image-1,glass,note,tag", "5"]);
+  expect([imageBoxStyle(logo), imageItemStyle(logo)]).toEqual([
+    { width: "100%", height: "100%", overflow: "hidden", borderRadius: 6, borderWidth: 2, borderColor: "#ffffff40", boxShadow: "0px 4px 8px #00000080" },
+    { width: "100%", height: "100%", objectFit: "cover", borderRadius: 4 },
+  ]);
+  const plainImage = { ...logo, fit: "contain" as const, box: { ...logo.box!, stroke: null, strokeWidth: 0 } };
+  expect([imageBoxStyle(plainImage), imageItemStyle(plainImage)]).toEqual([
+    { width: "100%", height: "100%", overflow: "hidden", borderRadius: 6, boxShadow: "0px 4px 8px #00000080" },
+    { width: "100%", height: "100%", objectFit: "contain", borderRadius: 6 },
+  ]);
+  expect([appearanceStyle(glass, 0), appearanceStyle({ ...glass, blend: "normal" }, 1.5), appearanceStyle(note, 0)]).toEqual([
+    { filter: "blur(2px)", mixBlendMode: "multiply" },
+    { filter: "blur(3.5px)" },
+    {},
+  ]);
+  expect([boxEffects(glass), boxEffects(tag), boxEffects(logo), boxEffects(note)]).toEqual([{ backdropFilter: "blur(4px)" }, { backdropFilter: "blur(3px)" }, {}, {}]);
+  expect(app.count("id:overlay-image-image-1")).toBe(1);
+  expect([app.texts().includes("STYLED NOTE"), app.texts().includes("styled note")], "the text's transform reaches the layout").toEqual([true, false]);
+  const box = app.viewStyle("id:overlay-image-image-1")!;
+  expect([box.cornerRadii, box.borderWidths, box.borderColors?.map((color) => color.toLowerCase())]).toEqual([[6, 6, 6, 6], [2, 2, 2, 2], ["#ffffff40", "#ffffff40", "#ffffff40", "#ffffff40"]]);
+  expect([app.viewStyle("id:shape-glass")?.backgroundColor, app.viewStyle("id:overlay-badge-tag")?.cornerRadii]).toEqual([undefined, [12, 12, 12, 12]]);
+  const span = app.spanStyle("text:STYLED NOTE")!;
+  expect([span.italic, span.underline, span.lineThrough]).toEqual([true, true, false]);
+  expect([app.layout("id:overlay-note")!.width, app.layout("id:overlay-text-note")!.width], "a max width narrows the text to it, as the painter lays it out").toEqual([200, 100]);
+  await app.press("label:100% zoom");
+  const image = app.layout("id:overlay-image-image-1")!;
+  const row = app.layout("id:overlay-image-1")!;
+  expect([image.x, image.y, image.width, image.height]).toEqual([row.x, row.y, row.width, row.height]);
+  await shot(app, "superset");
 });
 
 test("the hand tool pans the stage at 100% zoom and Fit recentres", async () => {
@@ -799,7 +835,7 @@ test("the snap margin is 6 stage points: 12 composition pixels at 50% and 6 at 1
   expect(near(layer(app, "2")[0], 41.2)).toBe(true);
 });
 
-test("a long title wraps onto several lines from the top of its box, as the render draws it", async () => {
+test("a long title wraps onto several lines centred on its box, as the painter centres the text block", async () => {
   const app = await stage();
   await app.press("label:Add long title");
   await app.press("label:100% zoom");
@@ -808,10 +844,11 @@ test("a long title wraps onto several lines from the top of its box, as the rend
   expect(text, "the overlay's text is a view of its own").not.toBeNull();
   expect(text!.height).toBeGreaterThan(box.height);
   expect(text!.height).toBeGreaterThanOrEqual(3 * 16 * 1.2 - 0.01);
-  expect([text!.x, text!.y, text!.width]).toEqual([box.x, box.y, box.width]);
+  expect([text!.x, text!.width, near(text!.y + text!.height / 2, box.y + box.height / 2)], "the block's middle sits on the box's middle, so it overflows above and below alike").toEqual([box.x, box.width, true]);
   await app.press("label:Add text layer");
+  const row = app.layout("id:overlay-layer-2")!;
   const short = app.layout("id:overlay-text-layer-2")!;
-  expect([near(short.height, 16 * 1.2, 1), short.y]).toEqual([true, app.layout("id:overlay-layer-2")!.y]);
+  expect([near(short.height, 16 * 1.2, 1), near(short.y + short.height / 2, row.y + row.height / 2), short.y - row.y], "a one-line title sits about (box − line) / 2 = 1.2 below the top, snapped to the pixel grid").toEqual([true, true, 1]);
   await fix3Shot(app, "stage-wrap");
 });
 

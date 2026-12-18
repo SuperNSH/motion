@@ -25,8 +25,8 @@ test("the studio reads the wrapper's paths after the entry module has run, loads
   await app.press("label:Project tab");
   expect(texts().some((t) => t.endsWith("/store-paths-scene.studio.json")), "the Project tab names the sidecar").toBe(true);
   expect(texts().some((t) => t.startsWith("No entry:"))).toBe(false);
-  expect(app.enabled("label:Export an MP4 with the overlay")).toBe(true);
   if (real) {
+    expect(app.enabled("label:Export an MP4 with the overlay")).toBe(true);
     await app.press("id:project-export");
     await app.waitUntil(
       () => texts().some((t) => (t.includes("out/main.mp4") && !t.startsWith("Rendering ")) || t.includes("nsh-motion: ")),
@@ -34,5 +34,8 @@ test("the studio reads the wrapper's paths after the entry module has run, loads
     );
     const line = texts().find((t) => (t.includes("out/main.mp4") && !t.startsWith("Rendering ")) || t.includes("nsh-motion: ")) ?? "";
     expect(line, "the export runs nsh-motion by the granted name, creates out/ and reports the file").toBe("Exported out/main.mp4");
+  } else {
+    expect([app.enabled("id:top-save"), app.enabled("id:project-save"), app.enabled("label:Export an MP4 with the overlay"), app.enabled("id:project-copy")], "a sidecar that failed to load is not saved over").toEqual([false, false, false, true]);
+    expect(texts().some((t) => t.startsWith("Not loaded: filesystem read") && t.endsWith(". The file was left unchanged; Save and Export are off until it loads.")), "the status says what is off and why").toBe(true);
   }
 }, 300_000);

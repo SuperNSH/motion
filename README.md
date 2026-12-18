@@ -270,10 +270,12 @@ the install line.
 - Play, pause, scrub, previous and next frame, jump to start and end, in and out points, loop, rates of 0.25, 0.5,
   1 and 2, and a composition picker when the entry has more than one.
 - Keys: Space plays or pauses; Left and Right step a frame (Shift: ten), or nudge the selected layers by a pixel
-  (Shift: ten) when there is a selection; Home and End; `i` and `o` set the in and out points; `l` toggles loop; the
-  studio adds `v` `t` `r` `b` `h` `c` for the tools, `m` for a marker, `Cmd/Ctrl+Z` and `Cmd/Ctrl+Shift+Z` for undo and
-  redo, `Cmd/Ctrl+D`, `C`, `V`, `A`, `S`, `Cmd/Ctrl+Shift+K` to split at the playhead, `[` `]` to reorder, `1`–`4` for
-  the sidebar tabs, `f` Fit, `g` grid, `s` safe areas, and `?` (`Shift+/`) for the shortcuts overlay.
+  (Shift: ten) when there is a selection; Up and Down nudge the selected layers by a pixel (Shift: ten); Home and End;
+  `i` and `o` set the in and out points; `l` toggles loop; the studio adds `v` `t` `r` `b` `h` `c` for the tools, `m` for
+  a marker, `Cmd/Ctrl+Z` for undo and `Cmd/Ctrl+Shift+Z` or `Cmd/Ctrl+Y` for redo, `Cmd/Ctrl+D`, `C`, `V`, `A`, `S`,
+  `Cmd/Ctrl+Shift+K` to split at the playhead, `Backspace` or `Delete` to delete the selection, `Escape` to deselect and
+  pick the Select tool, `[` `]` to reorder, `1`–`4` for the sidebar tabs, `f` Fit, `Cmd/Ctrl+0` and `Cmd/Ctrl+1` to
+  zoom to 100% and 50%, `g` grid, `s` safe areas, and `?` (`Shift+/`) for the shortcuts overlay.
 - Saving a file reloads the window and keeps the playhead. The preview lives inside your app: `.nsh-motion/` holds
   its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
   time (or is created) plus the capabilities the studio and the preview run under: `fs` read and write `.` in the
@@ -290,7 +292,8 @@ the install line.
   Badge, `H` Hand, `C` Razor) and the Add strip (Title, Subtitle, Lower third, Pill, Shape, Arrow: one click drops a
   styled layer at the playhead, one undo step removes it), beside the sidecar status. The stage shows the composition
   live with the overlay layers drawn over it in composition pixels, their keyframes, easings and in/out transitions
-  evaluated at the playhead; layers are selected by click (Shift extends), moved and resized with the 8-handle gizmo,
+  evaluated at the playhead, images by their project path and fit, gradient fills, blend modes, blur and backdrop blur
+  included; layers are selected by click (Shift extends), moved and resized with the 8-handle gizmo,
   rotated from its stem, snapped by their drawn edges (scaled or rotated) to the stage centre, edges and the other
   layers (Alt bypasses), placed by a click with the Text, Shape or Badge tool, and panned with the Hand tool;
   Ctrl-wheel zooms around the pointer. The dock holds the transport in two rows (Start, steps, Play, End, Loop, rates,
@@ -298,17 +301,39 @@ the install line.
   audio, and the tabular timecode, which never leaves the window at any width from 960 up), a ruler with the amber
   in/out range and clickable markers (`+ Marker` and `M` toggle one at the playhead, Alt-click deletes one), and a
   track per composition, `<Sequence name>` and overlay layer with eye and lock toggles, clips colour-coded by kind
-  (text amber, shapes violet, badges green, sequences teal): a clip drags to move, its edges trim, the Razor tool or
+  (text amber, shapes violet, badges green, images mint, sequences teal): a clip drags to move, its edges trim, the Razor tool or
   Split splits at the playhead, transition strips (amber in, cyan out) and per-property keyframe diamonds show on the
-  clip. The sidebar has Style (text and presets, fonts, weight, tracking, leading, shape, fill, or the stroke a line
-  or arrow draws with, radius, padding, shadow, transform, timing), Motion (keyframes per property with easings, in
-  and out transitions, every control disabled for a locked layer), Layers (topmost first: reorder, lock, hide, align)
-  and Project (composition, frame metadata, sidecar path and status, Save, Copy TSX, Export MP4, a TSX preview,
-  preview toggles). Layers are saved to `<entry>.studio.json` beside the entry, the file `render --studio` reads;
+  clip. The sidebar has Style (text and presets, fonts, weight, style, transform, decoration and max width, shape,
+  fill, or the stroke a line or arrow draws with, radius, padding, shadow, transform, timing, an image's file, fit,
+  radius and stroke, then blend, blur and backdrop blur), Motion (keyframes per property with easings, in and out
+  transitions, every control disabled for a locked layer), Layers (topmost first: reorder, lock, hide, align) and
+  Project (composition, frame metadata, sidecar path and status, Save, Copy TSX, Export MP4, a TSX preview, preview
+  toggles). A gradient fill is the one field the window shows but does not edit: it reads as a gradient with its
+  angle and stops, and "Use a colour instead" or any swatch replaces it. Layers and markers are saved to
+  `<entry>.studio.json` beside the entry, the file `render --studio` reads, under the same limits as the browser
+  Studio's (1024 layers, 512 keyframes per property, keyframes inside the clip, 2 MiB per composition, the size of the
+  edit the browser Studio accepts); a sidecar the browser Studio wrote opens as it is (images, gradients, blend, blur,
+  backdrop blur, text style, markers) and Save keeps every field. While a sidecar is still loading or fails to load,
+  Save and Export MP4 are off and the status line says so, so the file that could not be read is never written over;
+  Copy TSX still works. Save and Export MP4 are off while a Save is writing too, and `Cmd/Ctrl+S` does nothing
+  then, so one Save is in flight at a time; Export waits for the one in flight, then saves and renders. A
+  composition past 2 MiB, counted in UTF-8 bytes, fails to load the same way, and Save refuses an edit that would
+  push a composition past it: nothing is written, and the status line names the composition.
+  An edit made while a Save is writing is not marked saved, and neither is an undo, a delete or a marker removed
+  meanwhile: the window is judged against the file the Save wrote, so the status line reads `Saved <sidecar file>,
+  except the changes made while it was saving` while the two differ and no edit has followed, `Unsaved changes`
+  after the next edit, `Saved` once an undo brings the window back to the file's content, and the next Save writes
+  the window.
   Export MP4 runs `nsh-motion render --studio --renderer gpu` into `out/<composition>.mp4` beside the entry. The
   stage, that painter and the copied TSX draw a layer the same way (a badge grown to its text, one clip formula per
-  transition edge on both edges of a clip, a line's or arrow's caps flush with the box under a clip transition) and
-  differ only in anti-aliasing. Every edit is one undo step: a drag, a preset, a split, or a typing session in any
+  transition edge on both edges of a clip, a line's or arrow's caps flush with the box under a clip transition, an
+  image clipped to its box and border, a gradient's angle and stops, a layer's blur added to its blur transition) and
+  differ only in anti-aliasing, except a badge's slide: the painter measures the grown plate and slides over it, the
+  stage and the copied TSX grow the plate by layout and slide over the stored box.
+  Copy TSX writes what the Rust `to_tsx` writes for the same sidecar, byte for byte
+  (`crates/nsh-motion/tests/fixtures/studio/export-parity.tsx` is both exporters' output for `export-parity.studio.json`),
+  except a badge, whose plate it grows by layout (`minWidth`/`minHeight`) where the Rust export writes the measured size.
+  Every edit is one undo step: a drag, a preset, a split, or a typing session in any
   text field (Enter or the next edit ends it). The window is at most 1280×800 points, the stage taking the room a
   300-point sidebar, an 84-point top bar and a 286-point dock (two transport rows, six track rows) leave it; a
   1920×1080 entry opens at 1015×800. The sidecar takes the `easeIn` easing and the `slideDown` and `slideRight`

@@ -9,6 +9,7 @@ import { previewState } from "../../../../tsx/preview.ts";
 import { CompositionStage } from "../../../../tsx/player.tsx";
 import { StudioTimeline } from "../../../../tsx/native-studio-timeline";
 import { useStudioShortcuts } from "../../../../tsx/native-studio-shortcuts";
+import superset from "../fixtures/studio/superset-sidecar.json";
 
 function Scene() {
   const frame = useCurrentFrame();
@@ -79,6 +80,7 @@ function Readout(props: { store: StudioStore }) {
           {button("Add text layer", () => store.dispatch({ type: "ADD_LAYER", kind: "text" }))}
           {button("Add shape layer", () => store.dispatch({ type: "ADD_LAYER", kind: "shape" }))}
           {button("Add badge layer", () => store.dispatch({ type: "ADD_LAYER", kind: "badge" }))}
+          {button("Load the superset sidecar", () => store.dispatch({ type: "LOAD_SIDECAR", json: JSON.stringify(superset) }))}
           {button("Add sidecar stack", () => {
             addNamed("Title", "text", undefined, 0, 60);
             addNamed("Bar", "shape", "rect", 10, 40);

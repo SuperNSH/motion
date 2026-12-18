@@ -186,9 +186,18 @@ fn a_rust_app_builds_its_runner_and_the_command_runs_in_it() {
     assert!(manifest.contains("nsh-motion = { path = \""), "{manifest}");
     assert!(manifest.contains("features = [\"declarations\"] }"), "{manifest}");
     let parsed: toml::Table = toml::from_str(&manifest).expect("the manifest parses");
-    assert!(!parsed["dependencies"].as_table().unwrap().contains_key("nsh-core"), "{manifest}");
-    let patched = parsed["patch"]["crates-io"]["nsh-core"].as_table().expect("nsh-core is patched");
-    assert_eq!(patched["git"].as_str(), Some("https://github.com/longbridge/nsh"), "{manifest}");
+    let dependencies = parsed["dependencies"].as_table().expect("the dependencies");
+    assert!(!dependencies.contains_key("nsh-core"), "{manifest}");
+    assert!(!parsed.contains_key("patch"), "a checkout that pins NSH from crates.io patches nothing: {manifest}");
+    // why: the NSH pins reach the runner only through nsh-motion, so the test follows that path to the checkout's manifest.
+    let motion =
+        std::fs::canonicalize(runner.join(dependencies["nsh-motion"]["path"].as_str().expect("the path"))).unwrap();
+    assert_eq!(motion, std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap());
+    let workspace: toml::Table =
+        toml::from_str(&std::fs::read_to_string(motion.join("../..").join("Cargo.toml")).unwrap()).unwrap();
+    let core = &workspace["workspace"]["dependencies"]["nsh-core"];
+    assert!(core["version"].as_str().is_some_and(|version| version.starts_with('=')), "an exact pin: {workspace}");
+    assert!(core.get("git").is_none(), "{workspace}");
     let main = std::fs::read_to_string(runner.join("src").join("main.rs")).unwrap();
     assert!(main.contains(".with_ui_set(app_native_crate::__nsh_native_module())"), "{main}");
 

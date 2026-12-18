@@ -1,5 +1,6 @@
 import { Text, View, effect, keymap, signal } from "nsh";
 
+import { NUDGE, NUDGE_BIG } from "./native-studio-state";
 import { saveStudioSidecar, type StudioStore } from "./native-studio-store";
 import { splitAtPlayhead } from "./native-studio-timeline";
 import { INK, Kbd, LABEL, StudioButton } from "./native-studio-ui";
@@ -34,14 +35,14 @@ const SHORTCUTS: Record<string, Run> = {
   h: (store) => store.dispatch({ type: "SELECT_TOOL", tool: "hand" }),
   c: (store) => store.dispatch({ type: "SELECT_TOOL", tool: "razor" }),
   space: (store) => store.dispatch({ type: "TOGGLE_PLAY" }),
-  left: (store) => step(store, -1),
-  right: (store) => step(store, 1),
-  "shift+left": (store) => step(store, -10),
-  "shift+right": (store) => step(store, 10),
-  up: (store) => nudge(store, -1),
-  down: (store) => nudge(store, 1),
-  "shift+up": (store) => nudge(store, -10),
-  "shift+down": (store) => nudge(store, 10),
+  left: (store) => step(store, -NUDGE),
+  right: (store) => step(store, NUDGE),
+  "shift+left": (store) => step(store, -NUDGE_BIG),
+  "shift+right": (store) => step(store, NUDGE_BIG),
+  up: (store) => nudge(store, -NUDGE),
+  down: (store) => nudge(store, NUDGE),
+  "shift+up": (store) => nudge(store, -NUDGE_BIG),
+  "shift+down": (store) => nudge(store, NUDGE_BIG),
   home: (store) => store.dispatch({ type: "SEEK", frame: 0 }),
   end: (store) => store.dispatch({ type: "SEEK", frame: (store.comp()?.duration ?? 1) - 1 }),
   i: (store) => store.dispatch({ type: "SET_IN" }),
@@ -66,7 +67,8 @@ const SHORTCUTS: Record<string, Run> = {
     store.dispatch({ type: "SELECT_TOOL", tool: "select" });
   },
   "mod+s": (store) => {
-    void saveStudioSidecar(store);
+    // why: the Save buttons are off while a Save is in flight; the key must not queue a second write behind it.
+    if (store.saveStatus() !== "saving") void saveStudioSidecar(store);
   },
   "shift+/": () => shortcutsOpen.set(!shortcutsOpen()),
   "[": (store) => reorder(store, "down"),
@@ -99,7 +101,7 @@ export const SHORTCUT_HELP: ShortcutGroup[] = [
     entries: [
       { keys: ["space"], text: "Play or pause" },
       { keys: ["left", "right"], text: "Step a frame, or nudge the selection" },
-      { keys: ["shift+left", "shift+right"], text: "Step 10 frames, or nudge 10 px" },
+      { keys: ["shift+left", "shift+right"], text: `Step ${NUDGE_BIG} frames, or nudge ${NUDGE_BIG} px` },
       { keys: ["home", "end"], text: "Start or end" },
       { keys: ["i", "o"], text: "In or out point" },
       { keys: ["m"], text: "Marker at the playhead (toggles)" },
@@ -118,8 +120,8 @@ export const SHORTCUT_HELP: ShortcutGroup[] = [
       { keys: ["mod+v"], text: "Paste" },
       { keys: ["backspace", "delete"], text: "Delete" },
       { keys: ["mod+a"], text: "Select every layer" },
-      { keys: ["up", "down"], text: "Nudge 1 px" },
-      { keys: ["shift+up", "shift+down"], text: "Nudge 10 px" },
+      { keys: ["up", "down"], text: `Nudge ${NUDGE} px` },
+      { keys: ["shift+up", "shift+down"], text: `Nudge ${NUDGE_BIG} px` },
       { keys: ["["], text: "Send backward" },
       { keys: ["]"], text: "Bring forward" },
       { keys: ["mod+s"], text: "Save the sidecar" },
@@ -151,7 +153,7 @@ function runShortcut(store: StudioStore, keystroke: string): void {
 }
 
 export function useStudioShortcuts(store: StudioStore): void {
-  for (const keystroke of Object.keys(SHORTCUTS)) {
+  for (const keystroke of boundShortcuts()) {
     if (keystroke !== "escape") keymap.bind(keystroke, () => runShortcut(store, keystroke), { when: "notEditing" });
   }
   effect(() => (shortcutsOpen() ? undefined : keymap.bind("escape", () => runShortcut(store, "escape"), { when: "notEditing" })));

@@ -1,5 +1,6 @@
 import { Text, View, effect, registerFont, signal, untracked, type GestureResponderEvent, type JSX, type MouseEvent, type PinchEvent, type PressEvent, type TextStyle, type ViewStyle, type WheelEvent } from "nsh";
 
+import { Img } from "./index";
 import { fitStage } from "./playback";
 import { CompositionStage } from "./player";
 import { Ellipse, Path, type PathPaint } from "./shapes";
@@ -7,16 +8,20 @@ import type { StudioStore } from "./native-studio-store";
 import {
   ARROW_ANGLE,
   ARROW_HEAD,
+  CSS_BLUR_RADIUS_PER_SIGMA,
   SNAP_MARGIN,
   STAR_INNER,
   evalLayerAtFrame,
+  gradientCss,
   transitionProgress,
   layerBounds,
   rotatedBounds,
   selectionBounds,
+  solidFill,
   type LayerBounds,
   type PlacedLayer,
   type StudioBoxStyle,
+  type StudioFill,
   type StudioLayer,
   type StudioTextStyle,
   type StudioTool,
@@ -419,7 +424,7 @@ function radiusOf(layer: StudioLayer): number {
 
 function lineStyle(box: StudioBoxStyle): { color: string; width: number } {
   const stroked = box.stroke !== null && box.strokeWidth > 0;
-  return { color: box.stroke ?? box.fill ?? INK.white, width: stroked ? box.strokeWidth : LINE_WIDTH };
+  return { color: box.stroke ?? solidFill(box.fill) ?? INK.white, width: stroked ? box.strokeWidth : LINE_WIDTH };
 }
 
 export function lineBarStyle(layer: StudioLayer): ViewStyle {
@@ -437,12 +442,12 @@ export function lineBarStyle(layer: StudioLayer): ViewStyle {
 }
 
 function paintOf(box: StudioBoxStyle): PathPaint {
-  return { fill: box.fill ?? "none", stroke: box.stroke ?? "none", strokeWidth: box.stroke !== null && box.strokeWidth > 0 ? box.strokeWidth : 0 };
+  return { fill: solidFill(box.fill) ?? "none", stroke: box.stroke ?? "none", strokeWidth: box.stroke !== null && box.strokeWidth > 0 ? box.strokeWidth : 0 };
 }
 
 export function shapeKey(layer: StudioLayer): string {
   const box = layer.box as StudioBoxStyle;
-  const color = (value: string | null): string => (value === null ? "none" : value.replace("#", ""));
+  const color = (value: StudioFill | null): string => (value === null ? "none" : typeof value === "string" ? value.replace("#", "") : gradientCss(value));
   return [layer.id, layer.shape, color(box.fill), color(box.stroke), Math.round(box.strokeWidth * 100), Math.round(layer.width * 100), Math.round(layer.height * 100)].join("-");
 }
 
@@ -453,6 +458,9 @@ function textStyle(text: StudioTextStyle, shadow: string | undefined, align: Stu
     fontSize: text.fontSize,
     fontFamily: text.fontFamily,
     fontWeight: text.fontWeight,
+    fontStyle: text.fontStyle,
+    textTransform: text.textTransform,
+    textDecorationLine: text.textDecoration === "none" ? undefined : text.textDecoration,
     letterSpacing: text.letterSpacing,
     lineHeight: text.fontSize * text.lineHeight,
     textAlign: align,
@@ -460,8 +468,37 @@ function textStyle(text: StudioTextStyle, shadow: string | undefined, align: Stu
   };
 }
 
-function fillOf(box: StudioBoxStyle): string {
-  return box.fill ?? "transparent";
+function blurPx(sigma: number): string {
+  return String(Number((sigma * CSS_BLUR_RADIUS_PER_SIGMA).toFixed(2)));
+}
+
+export function appearanceStyle(layer: StudioLayer, blur: number): ViewStyle {
+  return {
+    ...(layer.blur + blur > 0 ? { filter: `blur(${blurPx(layer.blur + blur)}px)` } : {}),
+    ...(layer.blend !== "normal" ? { mixBlendMode: layer.blend } : {}),
+  };
+}
+
+export function boxEffects(layer: StudioLayer): ViewStyle {
+  return layer.backdropBlur > 0 ? { backdropFilter: `blur(${blurPx(layer.backdropBlur)}px)` } : {};
+}
+
+export function imageBoxStyle(layer: StudioLayer): ViewStyle {
+  return { width: "100%", height: "100%", overflow: "hidden", borderRadius: radiusOf(layer), ...outlineOf(boxOf(layer)), boxShadow: shadowCss(layer.shadow) };
+}
+
+export function imageItemStyle(layer: StudioLayer): ViewStyle {
+  const stroke = outlineOf(boxOf(layer)).borderWidth ?? 0;
+  return { width: "100%", height: "100%", objectFit: layer.fit, borderRadius: Math.max(radiusOf(layer) - stroke, 0) };
+}
+
+function boxOf(layer: StudioLayer): StudioBoxStyle {
+  return layer.box as StudioBoxStyle;
+}
+
+function fillStyle(box: StudioBoxStyle): ViewStyle {
+  if (box.fill === null) return {};
+  return typeof box.fill === "string" ? { backgroundColor: box.fill } : { backgroundImage: gradientCss(box.fill) };
 }
 
 export function badgeItemAlign(align: StudioTextStyle["align"]): ViewStyle["alignItems"] {
@@ -479,13 +516,27 @@ export function OverlayBody(props: { layer: StudioLayer }) {
   const box = () => layer().box as StudioBoxStyle;
   const shape = () => layer().shape ?? "rect";
   const line = () => lineStyle(box());
+  const textWidth = (): "100%" | number => {
+    const max = text().maxWidth;
+    return max === null ? "100%" : Math.min(layer().width, max);
+  };
   return (
     <>
       <If when={layer().kind === "text"}>
         {() => (
-          <Text testID={`overlay-text-${layer().id}`} style={{ width: "100%", textAlignVertical: "top", ...textStyle(text(), layer().shadow === null ? undefined : shadowCss(layer().shadow), text().align) }}>
+          <Text
+            testID={`overlay-text-${layer().id}`}
+            style={{ width: textWidth(), textAlignVertical: "top", ...textStyle(text(), layer().shadow === null ? undefined : shadowCss(layer().shadow), text().align) }}
+          >
             {text().text}
           </Text>
+        )}
+      </If>
+      <If when={layer().kind === "image"}>
+        {() => (
+          <View testID={`overlay-image-${layer().id}`} style={imageBoxStyle(layer())}>
+            <Img src={`asset:/${layer().src ?? ""}`} style={imageItemStyle(layer())} />
+          </View>
         )}
       </If>
       <If when={layer().kind === "badge"}>
@@ -495,11 +546,13 @@ export function OverlayBody(props: { layer: StudioLayer }) {
             style={{
               minWidth: layer().width,
               minHeight: layer().height,
-              backgroundColor: fillOf(box()),
+              ...fillStyle(box()),
               ...outlineOf(box()),
               borderRadius: radiusOf(layer()),
               padding: layer().padding ?? 0,
+              maxWidth: text().maxWidth ?? undefined,
               boxShadow: shadowCss(layer().shadow),
+              ...boxEffects(layer()),
               alignItems: badgeItemAlign(text().align),
               justifyContent: "center",
             }}
@@ -511,7 +564,7 @@ export function OverlayBody(props: { layer: StudioLayer }) {
         )}
       </If>
       <If when={layer().kind === "shape" && shape() === "rect"}>
-        {() => <View testID={`shape-${layer().id}`} style={{ width: "100%", height: "100%", backgroundColor: fillOf(box()), ...outlineOf(box()), borderRadius: radiusOf(layer()), boxShadow: shadowCss(layer().shadow) }} />}
+        {() => <View testID={`shape-${layer().id}`} style={{ width: "100%", height: "100%", ...fillStyle(box()), ...outlineOf(box()), borderRadius: radiusOf(layer()), boxShadow: shadowCss(layer().shadow), ...boxEffects(layer()) }} />}
       </If>
       <If when={layer().kind === "shape" && shape() === "ellipse"}>
         {() => (
@@ -582,8 +635,8 @@ function OverlayRow(props: { layer: () => StudioLayer; frame: () => number; size
             opacity: p().opacity,
             transform: p().rotation === 0 && p().scale === 1 ? undefined : `rotate(${p().rotation}deg) scale(${p().scale})`,
             transformOrigin: "center",
-            filter: p().blur > 0 ? `blur(${fixed(p().blur)}px)` : undefined,
-            justifyContent: "flex-start",
+            ...appearanceStyle(layer(), p().blur),
+            justifyContent: "center",
             pointerEvents: "none",
           }}
         >

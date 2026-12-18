@@ -31,7 +31,7 @@
             "x": [
               { "frame": 0, "value": 40, "easing": "easeOut" },
               { "frame": 20, "value": 120, "easing": "easeIn" },
-              { "frame": 40, "value": 200 }
+              { "frame": 39, "value": 200 }
             ],
             "opacity": [
               { "frame": 0, "value": 0 },
@@ -85,7 +85,7 @@
           "strokeWidth": 0,
           "radius": 6,
           "shape": "rect",
-          "keyframes": { "rotation": [{ "frame": 0, "value": 0 }, { "frame": 30, "value": 45, "easing": "easeInOut" }] },
+          "keyframes": { "rotation": [{ "frame": 0, "value": 0 }, { "frame": 29, "value": 45, "easing": "easeInOut" }] },
           "transitionIn": { "kind": "slideDown", "duration": 10, "easing": "easeOut" },
           "transitionOut": { "kind": "slideRight", "duration": 10 }
         },

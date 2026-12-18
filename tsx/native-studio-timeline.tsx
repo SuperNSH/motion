@@ -182,12 +182,13 @@ export function splitAtPlayhead(store: StudioStore): void {
 }
 
 function clipColor(kind: StudioLayer["kind"]): string {
-  return kind === "text" ? INK.amber : kind === "shape" ? INK.violet : INK.emerald;
+  return kind === "text" ? INK.amber : kind === "shape" ? INK.violet : kind === "image" ? INK.image : INK.emerald;
 }
 
 function clipLabel(layer: StudioLayer): string {
   if (layer.kind === "text") return layer.text?.text ?? "";
   if (layer.kind === "badge") return `badge: ${layer.text?.text ?? ""}`;
+  if (layer.kind === "image") return `image: ${layer.src ?? ""}`;
   return layer.shape ?? "rect";
 }
 

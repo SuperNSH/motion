@@ -417,6 +417,14 @@ test("a selected clip keeps its kind colour under a white ring and trim grips, a
   expect([app.count("id:clip-layer-1-ring"), app.count("id:clip-layer-1-grip-start"), app.count("id:clip-layer-1-grip-end")]).toEqual([0, 0, 0]);
 });
 
+test("an image clip takes the browser Studio's image tint and names its file", async () => {
+  const app = await timeline();
+  await app.press("label:Load the superset sidecar");
+  expect([app.viewStyle("id:clip-image-1")?.backgroundColor?.toLowerCase(), app.viewStyle("id:clip-glass")?.backgroundColor?.toLowerCase(), app.viewStyle("id:clip-tag")?.backgroundColor?.toLowerCase()]).toEqual(["#4fcfb0ff", "#a78bfaff", "#34d399ff"]);
+  expect([app.count("text:image: assets/logo.png"), app.layout("text:image: assets/logo.png") !== null, text(app, "id:harness-names")]).toEqual([1, true, "Logo,Glass,Note,Tag"]);
+  await shot(app, "ui9-image-clip");
+});
+
 test("Split at playhead splits the selected clip under the playhead as one undo step, and does nothing on a clip's edge", async () => {
   const app = await timeline();
   await app.press("label:Seek 30");

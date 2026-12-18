@@ -84,7 +84,7 @@ UpsertMarker(ms, m) ==
   IN IF Len(ms) = 0 \/ Top(ms).frame < m.frame THEN Append(F[Len(ms)], m) ELSE F[Len(ms)]
 SortedUnique(list) == \A i \in 1..Len(list) - 1 : list[i].frame < list[i + 1].frame
 ClipTo(list, lo, hi) ==
-  LET Within(K) == K.frame >= lo /\ K.frame <= hi
+  LET Within(K) == K.frame >= lo /\ K.frame < hi
       Shifted(K) == [K EXCEPT !.frame = K.frame - lo]
   IN Map(Filter(list, Within), Shifted)
 ClipKf(kf, lo, hi) == [p \in Props |-> ClipTo(kf[p], lo, hi)]
@@ -110,7 +110,7 @@ IsLayer(l) ==
   /\ l.transitionIn \in TransitionRecs /\ l.transitionOut \in TransitionRecs
 
 LayerKeyframesOk(l) ==
-  \A p \in Props : SortedUnique(l.keyframes[p]) /\ \A i \in 1..Len(l.keyframes[p]) : l.keyframes[p][i].frame <= l.duration
+  \A p \in Props : SortedUnique(l.keyframes[p]) /\ \A i \in 1..Len(l.keyframes[p]) : l.keyframes[p][i].frame < l.duration
 
 IsDoc(d) == \A l \in LayerSet(d.layers) : IsLayer(l) /\ d.markers \in Seq(Markers)
 MarkersOk(ms) == \A i \in 1..Len(ms) : ms[i].frame \in Frames /\ ms[i].label \in Labels
@@ -126,15 +126,15 @@ AllSnapshots == {undo[i] : i \in 1..Len(undo)} \union {redo[i] : i \in 1..Len(re
 
 Serialize(doc) ==
   LET WriteKeyframes(L) == [L EXCEPT !.keyframes = {[prop |-> p, list |-> L.keyframes[p]] : p \in {q \in Props : L.keyframes[q] # <<>>}}]
-  IN [layers |-> Map(doc.layers, WriteKeyframes)]
+  IN [layers |-> Map(doc.layers, WriteKeyframes), markers |-> doc.markers]
 Parse(sidecar) ==
   LET ReadKeyframes(L) == [L EXCEPT !.keyframes = [p \in Props |->
           LET hits == {pair.list : pair \in {q \in L.keyframes : q.prop = p}}
           IN IF hits = {} THEN <<>> ELSE CHOOSE list \in hits : TRUE]]
-  IN [layers |-> Map(sidecar.layers, ReadKeyframes), markers |-> <<>>]
+  IN [layers |-> Map(sidecar.layers, ReadKeyframes), markers |-> sidecar.markers]
 SerializeAll(d) == [cid \in Comps |-> Serialize(d[cid])]
 ParseAll(s) == [cid \in Comps |-> Parse(s[cid])]
-SidecarRoundTrip == \A cid \in Comps : Parse(Serialize(docs[cid])).layers = docs[cid].layers
+SidecarRoundTrip == \A cid \in Comps : Parse(Serialize(docs[cid])) = docs[cid]
 AllLayers == UNION {LayerSet(docs[cid].layers) : cid \in Comps}
 MaxRankInUse ==
   LET ranks == {Rank(l.id) : l \in AllLayers} \union {0}
@@ -441,7 +441,7 @@ WithKeyframes(l, p, list) == [l EXCEPT !.keyframes = [l.keyframes EXCEPT ![p] = 
 SetKeyframe(id, p, f, v, e) ==
   /\ id \in Ids /\ p \in Props /\ v \in Values /\ e \in Easings
   /\ LET l == FindLayer(docs[active].layers, id)
-         at == Min(Max(f, 0), l.duration)
+         at == Min(Max(f, 0), l.duration - 1)
          list == Upsert(l.keyframes[p], [frame |-> at, value |-> v, easing |-> e])
          Edited(L) == IF L.id = id THEN WithKeyframes(L, p, list) ELSE L
      IN l # MissingLayer /\ ~l.locked /\ f \in KeyframeFrames /\ list # l.keyframes[p]

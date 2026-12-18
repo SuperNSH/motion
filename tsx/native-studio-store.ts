@@ -4,8 +4,11 @@ import type { PlayerState } from "./player";
 import {
   exportStudioTsx,
   initialStudioState,
+  parseStudioSidecarText,
   reduceStudio,
-  serializeStudioSidecarText,
+  serializeStudioSidecar,
+  sidecarText,
+  sidecarTooLarge,
   type StudioAction,
   type StudioComp,
   type StudioLayer,
@@ -18,6 +21,10 @@ import {
 export type LoadStatus = "idle" | "loaded" | "missing" | "error";
 export type SaveStatus = "idle" | "saving" | "saved" | "error";
 export type Mp4Status = "idle" | "rendering" | "done" | "error";
+
+export function saveBlocked(status: LoadStatus, save: SaveStatus): boolean {
+  return status === "idle" || status === "error" || save === "saving";
+}
 
 export type StudioStore = {
   state: Signal<StudioState>;
@@ -43,6 +50,7 @@ export type StudioStore = {
   loadError: () => string | null;
   saveStatus: () => SaveStatus;
   saveError: () => string | null;
+  editedWhileSaving: () => boolean;
   mp4Status: () => Mp4Status;
   mp4Message: () => string | null;
 };
@@ -61,6 +69,8 @@ type Internals = {
   loadError: Signal<string | null>;
   saveStatus: Signal<SaveStatus>;
   saveError: Signal<string | null>;
+  editedWhileSaving: Signal<boolean>;
+  inFlight: Promise<void> | null;
   mp4Status: Signal<Mp4Status>;
   mp4Message: Signal<string | null>;
 };
@@ -123,17 +133,21 @@ function project(player: PlayerState, state: StudioState): void {
 
 export function createStudioStore(player: PlayerState, options: StudioStoreOptions = {}): StudioStore {
   const state = signal<StudioState>(initialStudioState());
-  const loadStatus = signal<LoadStatus>("idle");
+  const loadStatus = signal<LoadStatus>(options.load === false ? "missing" : "idle");
   const loadError = signal<string | null>(null);
   const saveStatus = signal<SaveStatus>("idle");
   const saveError = signal<string | null>(null);
+  const editedWhileSaving = signal(false);
   const mp4Status = signal<Mp4Status>("idle");
   const mp4Message = signal<string | null>(null);
 
   const dispatch = (action: StudioAction): void => {
     const current = untracked(state);
     const next = reduceStudio(current, action);
-    if (next !== current) state.set(next);
+    if (next === current) return;
+    state.set(next);
+    // why: the except wording is for changes that overtook a Save; an edit after it settled is plain unsaved work.
+    if (next.documents !== current.documents && untracked(saveStatus) !== "saving") editedWhileSaving.set(false);
   };
 
   effect(() => {
@@ -223,6 +237,7 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
     loadError,
     saveStatus,
     saveError,
+    editedWhileSaving,
     mp4Status,
     mp4Message,
   };
@@ -233,6 +248,8 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
     loadError,
     saveStatus,
     saveError,
+    editedWhileSaving,
+    inFlight: null,
     mp4Status,
     mp4Message,
   });
@@ -244,6 +261,7 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
       queueMicrotask(() => {
         const late = store.sidecarPath();
         if (late !== null) void loadFrom(store, late);
+        else loadStatus.set("missing");
       });
     }
   }
@@ -254,39 +272,85 @@ function documentOf(state: StudioState): { layers: StudioLayer[]; markers: Studi
   return state.documents[state.activeCompId ?? ""] ?? { layers: [], markers: [] };
 }
 
+const UNSAVED_SIDECAR = "the sidecar could not be loaded, so it was left unchanged";
+const STILL_LOADING = "the sidecar is still loading";
+
 async function loadFrom(store: StudioStore, path: string): Promise<void> {
   const io = internals.get(store);
   if (io === undefined) return;
+  // why: the parse yields between macrotasks, so an edit can begin while it runs; loading over one would wipe it, so it is checked before and after.
+  const preempted = (): boolean => {
+    if (pristine(untracked(store.state))) return false;
+    io.loadError.set(`edits began before ${path} loaded, so it was not read; reopen to merge it`);
+    io.loadStatus.set("error");
+    return true;
+  };
   try {
     const text = await io.read(path);
-    if (!pristine(untracked(store.state))) {
-      io.loadError.set(`edits began before ${path} loaded; save and reopen to merge it`);
-      io.loadStatus.set("error");
-      return;
-    }
-    store.dispatch({ type: "LOAD_SIDECAR", json: text });
+    if (preempted()) return;
+    const fpsOf = (id: string): number => untracked(store.state).comps.find((item) => item.id === id)?.fps ?? 30;
+    const sidecar = await parseStudioSidecarText(text, fpsOf);
+    if (preempted()) return;
+    store.dispatch({ type: "LOAD_SIDECAR", documents: sidecar.documents, format: sidecar.format });
     io.loadError.set(null);
     io.loadStatus.set("loaded");
   } catch (error) {
     io.loadError.set(messageOf(error));
     io.loadStatus.set((error as { code?: unknown }).code === "ENOENT" ? "missing" : "error");
+  } finally {
+    // why: a settled read retires the still-loading refusal, or the status line would keep saying it once the file is in.
+    if (untracked(io.saveError) === STILL_LOADING) {
+      io.saveStatus.set("idle");
+      io.saveError.set(null);
+    }
   }
 }
 
-export async function saveStudioSidecar(store: StudioStore): Promise<void> {
+export function saveStudioSidecar(store: StudioStore): Promise<void> {
   const io = internals.get(store);
+  if (io === undefined) return Promise.resolve();
+  // why: two writes in flight can land in either order and leave the older body on disk, so a Save called during one waits for it, then writes the window as it stands then.
+  if (io.inFlight !== null) return io.inFlight.then(() => saveStudioSidecar(store));
+  const running = writeSidecar(store, io);
+  io.inFlight = running;
+  const settled = (): void => {
+    if (io.inFlight === running) io.inFlight = null;
+  };
+  void running.then(settled, settled);
+  return running;
+}
+
+async function writeSidecar(store: StudioStore, io: Internals): Promise<void> {
   const path = store.sidecarPath();
-  if (io === undefined) return;
   if (path === null) {
     io.saveError.set("the studio has no sidecar path");
     io.saveStatus.set("error");
     return;
   }
+  const load = untracked(io.loadStatus);
+  // why: a sidecar that failed to load may hold layers this window cannot show, and one still loading has not shown them yet, so writing over either would erase them.
+  const refused = load === "error" ? `${UNSAVED_SIDECAR} (${untracked(io.loadError) ?? "unknown error"})` : load === "idle" ? STILL_LOADING : null;
+  if (refused !== null) {
+    io.saveError.set(refused);
+    io.saveStatus.set("error");
+    return;
+  }
   io.saveStatus.set("saving");
   io.saveError.set(null);
+  io.editedWhileSaving.set(false);
   try {
-    await io.write(path, serializeStudioSidecarText(untracked(store.state)));
-    store.dispatch({ type: "MARK_SAVED" });
+    const snapshot = untracked(store.state);
+    const sidecar = serializeStudioSidecar(snapshot);
+    const tooLarge = await sidecarTooLarge(sidecar);
+    if (tooLarge !== null) {
+      io.saveError.set(tooLarge);
+      io.saveStatus.set("error");
+      return;
+    }
+    await io.write(path, sidecarText(sidecar));
+    // why: the size count and the write span macrotasks, so an edit can land in between; the file is the snapshot, so that is what the window is judged against.
+    store.dispatch({ type: "MARK_SAVED", documents: snapshot.documents });
+    io.editedWhileSaving.set(untracked(store.state).dirty);
     io.saveStatus.set("saved");
   } catch (error) {
     io.saveError.set(messageOf(error));
@@ -355,13 +419,6 @@ export function exportStudioMp4(store: StudioStore, outputPath: string): Promise
       }
     })();
   });
-}
-
-export function resetMp4Status(store: StudioStore): void {
-  const io = internals.get(store);
-  if (io === undefined) return;
-  io.mp4Status.set("idle");
-  io.mp4Message.set(null);
 }
 
 export function outputSuggestions(store: StudioStore): string[] {

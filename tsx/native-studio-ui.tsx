@@ -17,6 +17,8 @@ export const INK = {
   emeraldSoft: "#34d39926",
   violet: "#a78bfa",
   teal: "#2dd4bf",
+  // why: the browser Studio's timeline tints an image layer this colour (30-timeline.js kindColor).
+  image: "#4fcfb0",
   cyan: "#22d3ee",
   rose: "#fb7185",
   white: "#ffffff",

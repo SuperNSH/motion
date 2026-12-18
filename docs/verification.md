@@ -330,6 +330,23 @@ the frame pipe is raw RGBA and veryfast x264 is cheap at 1080p. VideoToolbox als
 larger file at its default bitrate: out.mp4 3,554,007 bytes vs out4.mp4 521,912 bytes for the same
 source frames.
 
+## Step 10 - `nsh check`, the type-check gate
+
+Measured 2026-12-18 on `feat/native-studio-final` with nsh 0.10.0. `nsh check` type-checks one app (its
+modules and whatever they import) with TypeScript 7's `tsc`; it says nothing about this repository on its own.
+A scratch app inside the repo root (`nsh init`'s shape, the root `nsh.json`'s `resolve.alias`, an `App.tsx`
+importing `nsh-motion`, `tests/fixtures/studio/export-parity.tsx` and every `tsx/native-studio-*` module)
+reported 118 errors: 0 in `tsx/native-studio-*`, the app and `export-parity.tsx` (the Copy TSX output writes
+`lineHeight` as a number of points, the form nsh's `TextStyle` type declares), and 118 in the library's own `tsx/`
+(15 files: `layer.tsx` 61, `effects.tsx` 12, `text.tsx` 7, `path.ts` 6, `blocks.tsx` 5, `captions.tsx` 5, `morph.tsx` 5,
+`animate.tsx` 3, `glossy.tsx` 3, `index.tsx` 3, `three.tsx` 3, `video.tsx` 2, `camera.tsx` 1, `noise.ts` 1,
+`player.tsx` 1), which no gate covers: nsh-motion's compiler bundles that `tsx/` without type-checking, `just
+check` is fmt and clippy, and `nsh test` bundles.
+An app that aliases `nsh-motion` to this tree's `tsx/` needs a `tsconfig.json` `compilerOptions.paths` entry
+for it (`"nsh-motion": ["../tsx/index.tsx"]`, beside the `nsh` paths of `.nsh/tsconfig.json`, which it replaces):
+on 0.10.0 `nsh check` does not feed `nsh.json`'s `resolve.alias` to `tsc`, which then fails with `TS2307 Cannot
+find module 'nsh-motion'`.
+
 ## Defects and observations
 
 1. MEDIUM (documentation/API trap): docs/api.md:37 says `<Sequence>` "Gives its children a rebased
