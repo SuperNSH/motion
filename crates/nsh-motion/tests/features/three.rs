@@ -241,14 +241,32 @@ fn a_scene_with_fog_bloom_and_a_shadow_catcher_renders_the_same_frames_at_any_wo
     assert_eq!(one, hashes(4));
 }
 
-fn still_with_renderer(name: &str, renderer: Renderer) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
+fn still_with_renderer(
+    name: &str,
+    composition: Option<&str>,
+    props: Option<serde_json::Value>,
+    frame: u32,
+    renderer: Renderer,
+) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
     let dir = tempfile::tempdir().expect("a temp dir");
     let out = dir.path().join("three.png");
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(name);
     let mut job = StillJob::new(entry, &out);
+    job.composition = composition.map(str::to_owned);
+    job.props = props;
+    job.frame = frame;
     job.renderer = renderer;
     render_still(&job)?;
     Ok(decode_still(&out))
+}
+
+fn edge_energy(width: usize, pixels: &[u8]) -> f64 {
+    pixels
+        .as_chunks::<4>()
+        .0
+        .chunks(width)
+        .map(|row| row.windows(2).map(|pair| (f64::from(pair[1][0]) - f64::from(pair[0][0])).powi(2)).sum::<f64>())
+        .sum()
 }
 
 fn psnr(a: &[u8], b: &[u8]) -> f64 {
@@ -272,7 +290,7 @@ fn video_hashes(fixture: &str, composition: &str, workers: usize) -> String {
 
 #[test]
 fn nested_four_level_svg_and_sub_scene_matches_cpu_and_gpu_and_stays_deterministic() {
-    let (_w, cpu) = still_with_renderer("nested.tsx", Renderer::Cpu).expect("CPU renders nested");
+    let (_w, cpu) = still_with_renderer("nested.tsx", None, None, 0, Renderer::Cpu).expect("CPU renders nested");
     let amber_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 180 && p[1] > 100 && p[2] < 80).count();
     let green_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[1] > 160 && p[0] < 90 && p[2] < 120).count();
     let white_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200).count();
@@ -280,7 +298,7 @@ fn nested_four_level_svg_and_sub_scene_matches_cpu_and_gpu_and_stays_determinist
     assert!(green_hits > 30, "level-2 UI SVG badge rendered: {green_hits}");
     assert!(white_hits > 10, "level-2 UI SVG text rendered: {white_hits}");
 
-    if let Ok((_, gpu)) = still_with_renderer("nested.tsx", Renderer::Gpu) {
+    if let Ok((_, gpu)) = still_with_renderer("nested.tsx", None, None, 0, Renderer::Gpu) {
         let db = psnr(&cpu, &gpu);
         assert!(db >= 34.0, "4-level nested GPU matches CPU: {db:.2} dB");
     } else if cfg!(target_os = "macos") {
@@ -294,7 +312,8 @@ fn nested_four_level_svg_and_sub_scene_matches_cpu_and_gpu_and_stays_determinist
 
 #[test]
 fn an_hdri_environment_lights_the_scene_on_cpu_and_gpu_and_stays_deterministic() {
-    let (width, cpu) = still_with_renderer("hdri.tsx", nsh_motion::Renderer::Cpu).expect("CPU renders the HDRI scene");
+    let (width, cpu) =
+        still_with_renderer("hdri.tsx", None, None, 0, nsh_motion::Renderer::Cpu).expect("CPU renders the HDRI scene");
     assert_ne!(
         pixel_at(width, &cpu, 4, 4),
         [255, 0, 255, 255],
@@ -311,7 +330,7 @@ fn an_hdri_environment_lights_the_scene_on_cpu_and_gpu_and_stays_deterministic()
     assert!(chrome.clone().max().unwrap_or_default() > 240, "the polished sphere mirrors the map's sun");
     assert!(chrome.min().unwrap_or_default() < 90, "and its dark floor");
 
-    if let Ok((_, gpu)) = still_with_renderer("hdri.tsx", nsh_motion::Renderer::Gpu) {
+    if let Ok((_, gpu)) = still_with_renderer("hdri.tsx", None, None, 0, nsh_motion::Renderer::Gpu) {
         let db = psnr(&cpu, &gpu);
         eprintln!("hdri GPU vs CPU: {db:.2} dB");
         assert!(db >= 34.0, "HDRI scene GPU matches CPU: {db:.2} dB");
@@ -343,9 +362,131 @@ fn a_missing_or_broken_environment_map_fails_the_render_naming_it() {
     assert!(message.contains("Scene3D") && message.contains("ends before"), "{message}");
 }
 
+fn banded_hdri_src() -> serde_json::Value {
+    use base64::Engine as _;
+    let (width, height) = (64u32, 32u32);
+    let mut bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 32 +X 64\n".to_vec();
+    for _ in 0..height {
+        for column in 0..width {
+            let value = if column % 16 < 8 { 255 } else { 0 };
+            bytes.extend_from_slice(&[value, value, value, 128]);
+        }
+    }
+    serde_json::json!({ "src": format!("data:image/vnd.radiance;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)) })
+}
+
+fn backdrop_frame(composition: &str, frame: u32) -> (usize, Vec<u8>, Vec<u8>) {
+    let (width, pixels) =
+        still_in("backdrop.tsx", Some(composition), Some(banded_hdri_src()), frame).expect("renders the backdrop");
+    let outside: Vec<u8> = (0..180)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .filter(|(x, y)| (*x as i64 - 120).pow(2) + (*y as i64 - 90).pow(2) > 52 * 52)
+        .flat_map(|(x, y)| pixel_at(width, &pixels, x, y))
+        .collect();
+    (width, outside, pixels)
+}
+
+#[test]
+fn background_rotation_and_blurriness_animate_every_frame_through_getters() {
+    let (width, first, whole) = backdrop_frame("backdrop", 0);
+    assert_ne!(pixel_at(width, &whole, 4, 4), [255, 0, 255, 255], "the backdrop covers the View");
+    let centre = pixel_at(width, &whole, 120, 90);
+    assert_ne!(centre, [0, 0, 0, 255], "the mirror sphere covers the centre");
+    for frame in 1..4 {
+        let (_, backdrop, pixels) = backdrop_frame("backdrop-spin", frame);
+        assert_ne!(backdrop, first, "frame {frame}: the backgroundRotation getter turns the backdrop");
+        assert_eq!(
+            pixel_at(width, &pixels, 120, 90),
+            centre,
+            "frame {frame}: the mirror's reflection still follows envRotation"
+        );
+    }
+    let energies: Vec<f64> =
+        (0..4).map(|frame| edge_energy(width, &backdrop_frame("backdrop-blur", frame).1)).collect();
+    assert!(
+        energies.windows(2).all(|pair| pair[0] > pair[1]),
+        "backgroundBlurriness 0, 0.25, 0.5, 0.75 lowers the backdrop's edge energy every frame: {energies:?}"
+    );
+    for frame in 0..4 {
+        assert_eq!(
+            pixel_at(width, &backdrop_frame("backdrop-blur", frame).2, 120, 90),
+            centre,
+            "blur frame {frame}: reflections are left alone"
+        );
+    }
+}
+
+#[test]
+fn invalid_background_rotation_or_blurriness_fail_naming_scene3d() {
+    let error = |props: serde_json::Value| still_of("backdrop.tsx", Some(props), 0).expect_err("fails").to_string();
+    let message = error(json!({ "rotation": "soon" }));
+    assert!(
+        message.contains("Scene3D") && message.contains("backgroundRotation") && message.contains("NaN"),
+        "{message}"
+    );
+    let message = error(json!({ "blurriness": "1.5" }));
+    assert!(
+        message.contains("Scene3D")
+            && message.contains("backgroundBlurriness")
+            && message.contains("0 to 1")
+            && message.contains("1.5"),
+        "{message}"
+    );
+    let message = error(json!({ "blurriness": "soon" }));
+    assert!(
+        message.contains("Scene3D") && message.contains("backgroundBlurriness") && message.contains("NaN"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_turned_blurred_backdrop_matches_the_gpu_and_stays_deterministic() {
+    let src = banded_hdri_src();
+    let (_, turned) = still_with_renderer("backdrop.tsx", Some("backdrop-spin"), Some(src.clone()), 2, Renderer::Cpu)
+        .expect("CPU renders the turned backdrop");
+    let (_, blurred) = still_with_renderer("backdrop.tsx", Some("backdrop-blur"), Some(src.clone()), 3, Renderer::Cpu)
+        .expect("CPU renders the blurred backdrop");
+    let parity = |composition: &str, frame: u32, cpu: &[u8]| match still_with_renderer(
+        "backdrop.tsx",
+        Some(composition),
+        Some(src.clone()),
+        frame,
+        Renderer::Gpu,
+    ) {
+        Ok((_, gpu)) => {
+            let db = psnr(cpu, &gpu);
+            eprintln!("{composition} frame {frame} GPU vs CPU: {db:.2} dB");
+            assert!(db >= 34.0, "{composition} frame {frame} GPU matches CPU: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    };
+    parity("backdrop-spin", 2, &turned);
+    parity("backdrop-blur", 3, &blurred);
+    for composition in ["backdrop-spin", "backdrop-blur"] {
+        let hashes = |workers: usize| {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let hashes = dir.path().join("hashes.txt");
+            let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join("backdrop.tsx");
+            let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+            job.composition = Some(composition.to_owned());
+            job.props = Some(src.clone());
+            job.concurrency = Some(workers);
+            job.frame_hashes = Some(hashes.clone());
+            job.hardware = nsh_media::Hardware::Software;
+            nsh_motion::render(&job, |_| {}).expect("renders");
+            std::fs::read_to_string(&hashes).expect("the hash file")
+        };
+        let one = hashes(1);
+        assert_eq!(one.lines().count(), 4);
+        assert_eq!(one, hashes(4), "{composition} 1T == 4T");
+        assert_ne!(one.lines().next(), one.lines().last(), "{composition} changes frame to frame");
+    }
+}
+
 #[test]
 fn cinema_3d_features_render_with_cpu_gpu_parity_and_determinism() {
-    let (width, cpu) = still_with_renderer("cinema.tsx", Renderer::Cpu).expect("CPU renders cinema");
+    let (width, cpu) = still_with_renderer("cinema.tsx", None, None, 0, Renderer::Cpu).expect("CPU renders cinema");
     let expected_px = (180.0 / (2.0 * (4.8_f64.hypot(1.4)) * (22.5_f64.to_radians()).tan())).round() as usize;
     let marker_rows = (4..180)
         .filter(|&y| {
@@ -358,7 +499,7 @@ fn cinema_3d_features_render_with_cpu_gpu_parity_and_determinism() {
         "pixelSize marker height {marker_rows} matches analytical {expected_px}"
     );
 
-    if let Ok((_, gpu)) = still_with_renderer("cinema.tsx", Renderer::Gpu) {
+    if let Ok((_, gpu)) = still_with_renderer("cinema.tsx", None, None, 0, Renderer::Gpu) {
         let db = psnr(&cpu, &gpu);
         assert!(db >= 34.0, "cinema 3D GPU matches CPU: {db:.2} dB");
     } else if cfg!(target_os = "macos") {
