@@ -413,9 +413,18 @@ pub(crate) fn wrap_linear(coord: f32, size: u32, mode: TextureWrap) -> (usize, u
     }
 }
 
-fn sample_texture(texture: &Texture, uv: Vec2) -> Vec4 {
+fn transform_uv(texture: &Texture, uv: Vec2) -> (f32, f32) {
     let u = if uv.x.is_finite() { uv.x * texture.repeat.x } else { 0.0 };
     let v = if uv.y.is_finite() { uv.y * texture.repeat.y } else { 0.0 };
+    if texture.rotation == 0.0 && texture.offset == Vec2::ZERO {
+        return (u, v);
+    }
+    let (s, c) = texture.rotation.sin_cos();
+    (u * c - v * s + texture.offset.x, u * s + v * c + texture.offset.y)
+}
+
+fn sample_texture(texture: &Texture, uv: Vec2) -> Vec4 {
+    let (u, v) = transform_uv(texture, uv);
     let width = texture.width as usize;
     match texture.filter {
         TextureFilter::Nearest => {
@@ -458,5 +467,42 @@ mod tests {
         let mirrored = base.with_sampler(TextureWrap::MirroredRepeat, TextureWrap::ClampToEdge, TextureFilter::Nearest);
         let reflected = sample_texture(&mirrored, Vec2::new(1.25, 0.5));
         assert!(reflected.z > 0.99 && reflected.x < 0.01, "mirrored tile past 1.0 stays blue first: {reflected:?}");
+    }
+
+    #[test]
+    fn sampler_applies_repeat_rotation_and_offset_and_preserves_default_identity() {
+        let quad = Texture::from_srgb_rgba8(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255])
+            .expect("texture")
+            .with_sampler(TextureWrap::Repeat, TextureWrap::Repeat, TextureFilter::Nearest);
+
+        let shifted = quad.clone().with_offset(Vec2::new(0.5, 0.0));
+        let shifted_sample = sample_texture(&shifted, Vec2::new(0.25, 0.25));
+        assert!(shifted_sample.y > 0.99 && shifted_sample.x < 0.01, "offset shifts to green: {shifted_sample:?}");
+
+        let rotated = quad.clone().with_rotation(std::f32::consts::FRAC_PI_2);
+        let rot_sample = sample_texture(&rotated, Vec2::new(0.25, 0.25));
+        assert!(
+            rot_sample.y > 0.99 && rot_sample.x < 0.01,
+            "90deg CCW UV rotation hits (-0.25, 0.25) = green: {rot_sample:?}"
+        );
+        let rot_sample_tr = sample_texture(&rotated, Vec2::new(0.75, 0.75));
+        assert!(
+            rot_sample_tr.z > 0.99 && rot_sample_tr.x < 0.01,
+            "90deg CCW UV rotation hits (-0.75, 0.75) = blue: {rot_sample_tr:?}"
+        );
+
+        let combined = quad
+            .clone()
+            .with_repeat(Vec2::new(2.0, 2.0))
+            .with_rotation(std::f32::consts::FRAC_PI_2)
+            .with_offset(Vec2::new(0.75, 0.5));
+        let comb_sample = sample_texture(&combined, Vec2::new(0.125, 0.0));
+        assert!(
+            comb_sample.x > 0.99 && comb_sample.y > 0.99 && comb_sample.z < 0.01,
+            "scale->rotate->translate hits (0.75, 0.75) = yellow: {comb_sample:?}"
+        );
+        let default_sample = sample_texture(&quad, Vec2::new(0.37, 0.61));
+        let zero_xform = quad.with_offset(Vec2::ZERO).with_rotation(0.0);
+        assert_eq!(sample_texture(&zero_xform, Vec2::new(0.37, 0.61)), default_sample);
     }
 }

@@ -28,7 +28,7 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 15;
 const INSTANCE_FLOATS: usize = 29;
-const DRAW_BYTES: u64 = 240;
+const DRAW_BYTES: u64 = 320;
 const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 5 + 80 * MAX_LIGHTS;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
@@ -783,6 +783,7 @@ impl GpuRenderer {
                 match object {
                     Object::Mesh { mesh, matrix, material } => {
                         check_transform(matrix)?;
+                        material.check()?;
                         if mesh.indices.is_empty() {
                             continue;
                         }
@@ -853,6 +854,7 @@ impl GpuRenderer {
                     }
                     Object::InstancedMesh { mesh, matrix, material, instances } => {
                         check_transform(matrix)?;
+                        material.check()?;
                         if mesh.indices.is_empty() || instances.is_empty() {
                             continue;
                         }
@@ -948,6 +950,7 @@ impl GpuRenderer {
                 match object {
                     Object::Mesh { mesh, matrix, material } => {
                         check_transform(matrix)?;
+                        material.check()?;
                         if mesh.indices.is_empty() {
                             continue;
                         }
@@ -1000,6 +1003,7 @@ impl GpuRenderer {
                     }
                     Object::InstancedMesh { mesh, matrix, material, instances } => {
                         check_transform(matrix)?;
+                        material.check()?;
                         if mesh.indices.is_empty() || instances.is_empty() {
                             continue;
                         }
@@ -1254,12 +1258,8 @@ impl GpuRenderer {
         });
         let default_group = (!prepared.draws.is_empty()).then(|| {
             let key = sampler_key(None);
-            let sampler = self
-                .cache_read()
-                .samplers
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| self.cache_write().sampler_by_key(&self.device, key));
+            let cached = self.cache_read().samplers.get(&key).cloned();
+            let sampler = cached.unwrap_or_else(|| self.cache_write().sampler_by_key(&self.device, key));
             lane.default_group(self, key, &sampler)
         });
         let mut draw_groups = std::mem::take(&mut lane.frame_draw_groups);
@@ -3106,6 +3106,16 @@ impl<'a> SliceBytes<'a> {
     }
 }
 
+fn uv_xform(texture: Option<&Arc<Texture>>) -> [f32; 4] {
+    match texture {
+        Some(t) if t.rotation != 0.0 || t.offset != Vec2::ZERO => {
+            let (s, c) = t.rotation.sin_cos();
+            [t.offset.x, t.offset.y, c, s]
+        }
+        _ => [0.0, 0.0, 1.0, 0.0],
+    }
+}
+
 fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: bool, alignment: u64) {
     let start = bytes.len();
     let stride = alignment as usize;
@@ -3129,6 +3139,11 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
     let rough_repeat = material.roughness_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
     draw.f32s(&[albedo_repeat.x, albedo_repeat.y, emissive_repeat.x, emissive_repeat.y]);
     draw.f32s(&[normal_repeat.x, normal_repeat.y, rough_repeat.x, rough_repeat.y]);
+    draw.f32s(&uv_xform(material.texture.as_ref()));
+    draw.f32s(&uv_xform(material.emissive_map.as_ref()));
+    draw.f32s(&uv_xform(material.normal_map.as_ref()));
+    draw.f32s(&uv_xform(material.roughness_map.as_ref()));
+    draw.f32s(&uv_xform(material.ao_map.as_ref()));
     let bits = u32::from(material.texture.is_some())
         | (u32::from(mirrored) << 1)
         | (u32::from(!material.receive_shadow) << 2)

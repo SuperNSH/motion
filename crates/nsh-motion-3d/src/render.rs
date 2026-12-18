@@ -202,12 +202,14 @@ fn ingest_mesh(
 fn ingest(object: &Object, eye: Vec3, materials: &mut Vec<Material>, triangles: &mut Vec<WTri>) -> Result<()> {
     match object {
         Object::Mesh { mesh, matrix, material } => {
+            material.check()?;
             let material_index = materials.len() as u32;
             materials.push(material.clone());
             ingest_mesh(mesh, matrix, material, material_index, Vec4::ONE, triangles)?;
         }
         Object::InstancedMesh { mesh, matrix, material, instances } => {
             check_transform(matrix)?;
+            material.check()?;
             if instances.is_empty() {
                 return Ok(());
             }

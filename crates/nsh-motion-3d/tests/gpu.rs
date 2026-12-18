@@ -650,3 +650,158 @@ fn instanced_shadow_catcher_expands_shadow_bounds_on_gpu() -> Result<()> {
     assert!(shadow_hits > 10, "instanced catcher draws cast shadow at shallow angle: {shadow_hits}");
     Ok(())
 }
+
+#[test]
+fn texture_uv_offset_and_rotation_match_cpu_gpu_determinism_and_identity() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let make_scene = |mat: Material| -> Result<Scene> {
+        let mut scene = Scene::default();
+        scene.environment = Environment::None;
+        scene.antialias = 1;
+        scene.tone_mapping = ToneMapping::Linear;
+        scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+        scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.ortho_height = Some(2.0);
+        scene.lights = vec![
+            light(LightKind::Directional, Vec3::new(1.5, 2.0, 3.0), 2.0, Vec3::ONE),
+            light(LightKind::Ambient, Vec3::ZERO, 0.3, Vec3::ONE),
+        ];
+        scene.objects = vec![mesh("plane", &[2.0, 2.0], Mat4::IDENTITY, mat)?];
+        Ok(scene)
+    };
+
+    let quad = Texture::from_srgb_rgba8(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255])?
+        .with_sampler(
+            nsh_motion_3d::TextureWrap::Repeat,
+            nsh_motion_3d::TextureWrap::Repeat,
+            nsh_motion_3d::TextureFilter::Nearest,
+        );
+
+    let mut base_mat = Material::default();
+    base_mat.unlit = true;
+    base_mat.texture = Some(Arc::new(quad.clone().with_repeat(glam::Vec2::new(2.0, 3.0))));
+    let base_scene = make_scene(base_mat.clone())?;
+    let base_cpu = render(&base_scene, 120, 120, 1)?;
+    let base_gpu = gpu_image(&device, &queue, &base_scene, 120, 120);
+
+    let mut explicit_id_mat = Material::default();
+    explicit_id_mat.unlit = true;
+    explicit_id_mat.texture = Some(Arc::new(
+        quad.clone().with_repeat(glam::Vec2::new(2.0, 3.0)).with_offset(glam::Vec2::ZERO).with_rotation(0.0),
+    ));
+    let id_scene = make_scene(explicit_id_mat)?;
+    assert_eq!(render(&id_scene, 120, 120, 1)?.rgba, base_cpu.rgba, "CPU default identity bit-identical");
+    assert_eq!(
+        gpu_image(&device, &queue, &id_scene, 120, 120).rgba,
+        base_gpu.rgba,
+        "GPU default identity bit-identical"
+    );
+
+    let mut offset_mat = Material::default();
+    offset_mat.unlit = true;
+    offset_mat.texture = Some(Arc::new(quad.clone().with_offset(glam::Vec2::new(0.5, 0.0))));
+    let offset_scene = make_scene(offset_mat)?;
+    let offset_cpu = render(&offset_scene, 120, 120, 1)?;
+    let offset_gpu = gpu_image(&device, &queue, &offset_scene, 120, 120);
+    let px = |img: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 120 + x) * 4;
+        [img[i], img[i + 1], img[i + 2], img[i + 3]]
+    };
+    assert!(
+        px(&offset_cpu.rgba, 30, 90)[1] > 200 && px(&offset_cpu.rgba, 30, 90)[0] < 30,
+        "CPU offset bottom-left green: {:?}",
+        px(&offset_cpu.rgba, 30, 90)
+    );
+    assert!(
+        px(&offset_cpu.rgba, 90, 90)[0] > 200 && px(&offset_cpu.rgba, 90, 90)[1] < 30,
+        "CPU offset bottom-right red: {:?}",
+        px(&offset_cpu.rgba, 90, 90)
+    );
+    assert!(
+        px(&offset_gpu.rgba, 30, 90)[1] > 200 && px(&offset_gpu.rgba, 30, 90)[0] < 30,
+        "GPU offset bottom-left green: {:?}",
+        px(&offset_gpu.rgba, 30, 90)
+    );
+    assert!(
+        px(&offset_gpu.rgba, 90, 90)[0] > 200 && px(&offset_gpu.rgba, 90, 90)[1] < 30,
+        "GPU offset bottom-right red: {:?}",
+        px(&offset_gpu.rgba, 90, 90)
+    );
+
+    let mut rot_mat = Material::default();
+    rot_mat.unlit = true;
+    rot_mat.texture = Some(Arc::new(quad.clone().with_rotation(std::f32::consts::FRAC_PI_2)));
+    let rot_scene = make_scene(rot_mat)?;
+    let rot_cpu = render(&rot_scene, 120, 120, 1)?;
+    let rot_gpu = gpu_image(&device, &queue, &rot_scene, 120, 120);
+    for (label, img) in [("CPU", &rot_cpu.rgba), ("GPU", &rot_gpu.rgba)] {
+        assert!(
+            px(img, 30, 90)[1] > 200 && px(img, 30, 90)[0] < 30,
+            "{label} rot bottom-left green: {:?}",
+            px(img, 30, 90)
+        );
+        assert!(
+            px(img, 90, 90)[0] > 200 && px(img, 90, 90)[1] > 200,
+            "{label} rot bottom-right yellow: {:?}",
+            px(img, 90, 90)
+        );
+        assert!(px(img, 30, 30)[0] > 200 && px(img, 30, 30)[1] < 30, "{label} rot top-left red: {:?}", px(img, 30, 30));
+        assert!(
+            px(img, 90, 30)[2] > 200 && px(img, 90, 30)[0] < 30,
+            "{label} rot top-right blue: {:?}",
+            px(img, 90, 30)
+        );
+    }
+
+    let xform = |t: Texture| -> Arc<Texture> {
+        Arc::new(t.with_repeat(glam::Vec2::new(2.0, 2.5)).with_offset(glam::Vec2::new(0.15, -0.35)).with_rotation(0.55))
+    };
+    let mut pbr_mat = Material::default();
+    pbr_mat.metalness = 1.0;
+    pbr_mat.roughness = 1.0;
+    pbr_mat.emissive = Vec3::splat(0.3);
+    pbr_mat.texture = Some(xform(quad));
+    pbr_mat.emissive_map = Some(xform(Texture::from_srgb_rgba8(
+        2,
+        2,
+        &[0, 0, 0, 255, 180, 90, 20, 255, 20, 140, 220, 255, 0, 0, 0, 255],
+    )?));
+    pbr_mat.normal_map = Some(xform(Texture::from_linear_rgba8(
+        2,
+        2,
+        &[180, 128, 220, 255, 80, 128, 220, 255, 128, 180, 220, 255, 128, 80, 220, 255],
+    )?));
+    pbr_mat.roughness_map = Some(xform(Texture::from_linear_rgba8(
+        2,
+        2,
+        &[0, 60, 230, 255, 0, 220, 20, 255, 0, 140, 180, 255, 0, 90, 80, 255],
+    )?));
+    pbr_mat.metalness_from_roughness = true;
+    pbr_mat.ao_map = Some(xform(Texture::from_linear_rgba8(
+        2,
+        2,
+        &[255, 255, 255, 255, 90, 90, 90, 255, 140, 140, 140, 255, 220, 220, 220, 255],
+    )?));
+    let pbr_scene = make_scene(pbr_mat)?;
+    let cpu1 = render(&pbr_scene, 160, 120, 1)?;
+    let cpu4 = render(&pbr_scene, 160, 120, 4)?;
+    assert_eq!(cpu1.rgba, cpu4.rgba, "CPU 1T == 4T");
+    let gpu1 = gpu_image(&device, &queue, &pbr_scene, 160, 120);
+    let gpu2 = gpu_image(&device, &queue, &pbr_scene, 160, 120);
+    assert_eq!(gpu1.rgba, gpu2.rgba, "GPU deterministic across runs");
+    let (db, similar) = (psnr(&cpu1.rgba, &gpu1.rgba), ssim(&cpu1.rgba, &gpu1.rgba, 160, 120));
+    eprintln!("uv transform all-5-maps parity: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 40.0 && similar >= 0.995, "UV transform parity: {db:.2} dB, SSIM {similar:.5}");
+
+    let mut bad_mat = Material::default();
+    bad_mat.unlit = true;
+    bad_mat.texture =
+        Some(Arc::new(Texture::from_srgb_rgba8(1, 1, &[255, 0, 0, 255])?.with_offset(glam::Vec2::new(f32::NAN, 0.0))));
+    let bad_scene = make_scene(bad_mat)?;
+    assert!(render(&bad_scene, 32, 32, 1).is_err(), "CPU rejects non-finite UV offset");
+    assert!(render_gpu(&device, &queue, &bad_scene, 32, 32).is_err(), "GPU rejects non-finite UV offset");
+    Ok(())
+}

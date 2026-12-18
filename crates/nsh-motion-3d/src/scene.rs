@@ -172,6 +172,8 @@ pub struct Texture {
     pub wrap_v: TextureWrap,
     pub filter: TextureFilter,
     pub repeat: Vec2,
+    pub offset: Vec2,
+    pub rotation: f32,
     pub linear: bool,
     pub(crate) raw_rgba8: Option<Vec<u8>>,
 }
@@ -212,6 +214,8 @@ impl Texture {
             wrap_v: TextureWrap::Repeat,
             filter: TextureFilter::Linear,
             repeat: Vec2::ONE,
+            offset: Vec2::ZERO,
+            rotation: 0.0,
             linear: false,
             raw_rgba8: Some(rgba.to_vec()),
         })
@@ -246,6 +250,8 @@ impl Texture {
             wrap_v: TextureWrap::Repeat,
             filter: TextureFilter::Linear,
             repeat: Vec2::ONE,
+            offset: Vec2::ZERO,
+            rotation: 0.0,
             linear: true,
             raw_rgba8: Some(rgba.to_vec()),
         })
@@ -289,6 +295,8 @@ impl Texture {
                 wrap_v: self.wrap_v,
                 filter: self.filter,
                 repeat: self.repeat,
+                offset: self.offset,
+                rotation: self.rotation,
                 linear: true,
                 raw_rgba8: None,
             }
@@ -297,6 +305,8 @@ impl Texture {
         out.wrap_v = self.wrap_v;
         out.filter = self.filter;
         out.repeat = self.repeat;
+        out.offset = self.offset;
+        out.rotation = self.rotation;
         out
     }
 
@@ -314,6 +324,29 @@ impl Texture {
             self.wrap_v = TextureWrap::Repeat;
         }
         self
+    }
+
+    pub fn with_offset(mut self, offset: Vec2) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    pub fn with_rotation(mut self, rotation: f32) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    pub(crate) fn check(&self, what: &str) -> Result<()> {
+        if !self.repeat.is_finite() {
+            return Err(Error::new(format!("{what} repeat must be finite, got {:?}", self.repeat)));
+        }
+        if !self.offset.is_finite() {
+            return Err(Error::new(format!("{what} offset must be finite, got {:?}", self.offset)));
+        }
+        if !self.rotation.is_finite() {
+            return Err(Error::new(format!("{what} rotation must be finite, got {}", self.rotation)));
+        }
+        Ok(())
     }
 }
 
@@ -417,6 +450,21 @@ impl Material {
             || self.normal_map.is_some()
             || self.roughness_map.is_some()
             || self.ao_map.is_some()
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        for (slot, texture) in [
+            ("material map", self.texture.as_deref()),
+            ("material emissiveMap", self.emissive_map.as_deref()),
+            ("material normalMap", self.normal_map.as_deref()),
+            ("material roughnessMap", self.roughness_map.as_deref()),
+            ("material aoMap", self.ao_map.as_deref()),
+        ] {
+            if let Some(tex) = texture {
+                tex.check(slot)?;
+            }
+        }
+        Ok(())
     }
 }
 
