@@ -19,6 +19,8 @@ export type Geometry =
   | "plane"
   | "cylinder"
   | "cone"
+  | "frustum"
+  | "circle"
   | "capsule"
   | "icosahedron"
   | "tetrahedron"
@@ -333,6 +335,25 @@ export type Line3DProps = {
   scale?: Scale3D;
 };
 
+export type GridHelper3DProps = {
+  size?: number;
+  divisions?: number;
+  colorCenter?: string;
+  colorGrid?: string;
+  lineWidth?: number;
+  position?: Vec3Input;
+  rotation?: Vec3Input;
+  scale?: Scale3D;
+};
+
+export type AxesHelper3DProps = {
+  size?: number;
+  lineWidth?: number;
+  position?: Vec3Input;
+  rotation?: Vec3Input;
+  scale?: Scale3D;
+};
+
 export type Points3DProps = {
   positions: Value<Vec3[]>;
   colors?: Value<ColorInput3D[]>;
@@ -389,6 +410,8 @@ const GEOMETRIES: readonly Geometry[] = [
   "plane",
   "cylinder",
   "cone",
+  "frustum",
+  "circle",
   "capsule",
   "icosahedron",
   "tetrahedron",
@@ -1442,6 +1465,52 @@ export function Line3D(props: Line3DProps): null {
   return null;
 }
 
+export function GridHelper3D(props: GridHelper3DProps): JSX.Element {
+  const component = "GridHelper3D";
+  requireParent(component, Scene3DContext());
+  const size = positive(component, "size", props.size ?? 10);
+  const divisions = props.divisions ?? 10;
+  if (!Number.isInteger(divisions) || divisions < 1 || divisions > 200) {
+    throw new Error(`${component}: divisions must be a whole number from 1 to 200, got ${divisions}`);
+  }
+  const lineWidth = positive(component, "lineWidth", props.lineWidth ?? 0.02);
+  const colorCenter = props.colorCenter ?? "#64748b";
+  const colorGrid = props.colorGrid ?? "#334155";
+  parseColor(colorCenter, component);
+  parseColor(colorGrid, component);
+  const half = size * 0.5;
+  const step = size / divisions;
+  const centerIndex = divisions % 2 === 0 ? divisions / 2 : -1;
+  const lines: JSX.Element[] = [];
+  for (let i = 0; i <= divisions; i++) {
+    const coord = -half + i * step;
+    const color = i === centerIndex ? colorCenter : colorGrid;
+    lines.push(
+      <Line3D points={[[-half, 0, coord], [half, 0, coord]]} width={lineWidth} color={color} />,
+      <Line3D points={[[coord, 0, -half], [coord, 0, half]]} width={lineWidth} color={color} />,
+    );
+  }
+  return (
+    <Group3D position={props.position} rotation={props.rotation} scale={props.scale}>
+      {lines}
+    </Group3D>
+  );
+}
+
+export function AxesHelper3D(props: AxesHelper3DProps): JSX.Element {
+  const component = "AxesHelper3D";
+  requireParent(component, Scene3DContext());
+  const size = positive(component, "size", props.size ?? 1);
+  const lineWidth = positive(component, "lineWidth", props.lineWidth ?? 0.03);
+  return (
+    <Group3D position={props.position} rotation={props.rotation} scale={props.scale}>
+      <Line3D points={[[0, 0, 0], [size, 0, 0]]} width={lineWidth} color="#ef4444" />
+      <Line3D points={[[0, 0, 0], [0, size, 0]]} width={lineWidth} color="#22c55e" />
+      <Line3D points={[[0, 0, 0], [0, 0, size]]} width={lineWidth} color="#3b82f6" />
+    </Group3D>
+  );
+}
+
 export function Points3D(props: Points3DProps): null {
   const component = "Points3D";
   const parent = requireParent(component, Scene3DContext());
@@ -1871,6 +1940,142 @@ function knotStep(a: Vec3, b: Vec3, tension: number): number {
 
 function lerpVec3(a: Vec3, b: Vec3, t: number): Vec3 {
   return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+}
+
+export function cubicBezier3(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, segments = 24): Vec3[] {
+  const component = "cubicBezier3";
+  const a = vec3(component, "p0", p0);
+  const b = vec3(component, "p1", p1);
+  const c = vec3(component, "p2", p2);
+  const d = vec3(component, "p3", p3);
+  if (!Number.isInteger(segments) || segments < 1 || segments > 1024) {
+    throw new Error(`${component}: segments must be a whole number from 1 to 1024, got ${segments}`);
+  }
+  const out: Vec3[] = [];
+  for (let i = 0; i <= segments; i++) {
+    if (i === 0) {
+      out.push([a[0], a[1], a[2]]);
+      continue;
+    }
+    if (i === segments) {
+      out.push([d[0], d[1], d[2]]);
+      continue;
+    }
+    const t = i / segments;
+    const u = 1 - t;
+    const u2 = u * u;
+    const t2 = t * t;
+    const w0 = u2 * u;
+    const w1 = 3 * u2 * t;
+    const w2 = 3 * u * t2;
+    const w3 = t2 * t;
+    out.push([
+      w0 * a[0] + w1 * b[0] + w2 * c[0] + w3 * d[0],
+      w0 * a[1] + w1 * b[1] + w2 * c[1] + w3 * d[1],
+      w0 * a[2] + w1 * b[2] + w2 * c[2] + w3 * d[2],
+    ]);
+  }
+  return out;
+}
+
+export function lookAtAngles(from: Vec3, to: Vec3): Vec3 {
+  const component = "lookAtAngles";
+  const origin = vec3(component, "from", from);
+  const target = vec3(component, "to", to);
+  const dx = target[0] - origin[0];
+  const dy = target[1] - origin[1];
+  const dz = target[2] - origin[2];
+  const len = Math.hypot(dx, dy, dz);
+  if (!(len > 1e-12)) {
+    throw new Error(`${component}: from and to must differ`);
+  }
+  const nx = dx / len;
+  const ny = Math.max(-1, Math.min(1, dy / len));
+  const nz = dz / len;
+  const rxRad = Math.asin(ny);
+  const horiz = Math.hypot(nx, nz);
+  const ryRad = horiz > 1e-6 ? Math.atan2(-nx, -nz) : 0;
+  const deg = (rad: number): number => {
+    const value = (rad * 180) / Math.PI;
+    return Object.is(value, -0) ? 0 : value;
+  };
+  return [deg(rxRad), deg(ryRad), 0];
+}
+
+function instanceColors(component: string, total: number, colors: ColorInput3D[] | undefined): ColorInput3D[] | undefined {
+  if (colors === undefined) return undefined;
+  if (!Array.isArray(colors) || colors.length === 0) {
+    throw new Error(`${component}: colors must be a non-empty array`);
+  }
+  for (const item of colors) colorInputJson(component, item);
+  return Array.from({ length: total }, (_, i) => colors[i % colors.length]);
+}
+
+export function ringInstances(
+  count: number,
+  radius: number,
+  options: { y?: number; faceCenter?: boolean; scale?: number | Vec3; colors?: ColorInput3D[] } = {},
+): Instances3D {
+  const component = "ringInstances";
+  if (!Number.isInteger(count) || count < 1) {
+    throw new Error(`${component}: count must be a positive integer, got ${count}`);
+  }
+  const r = positive(component, "radius", radius);
+  const y = finite(component, "y", options.y ?? 0);
+  const faceCenter = options.faceCenter ?? false;
+  if (typeof faceCenter !== "boolean") {
+    throw new Error(`${component}: faceCenter must be true or false, got ${String(faceCenter)}`);
+  }
+  const scale = scale3(component, options.scale);
+  const center: Vec3 = [0, y, 0];
+  const matrices: number[][] = [];
+  for (let i = 0; i < count; i++) {
+    const angle = (i / count) * Math.PI * 2;
+    const position: Vec3 = [r * Math.cos(angle), y, r * Math.sin(angle)];
+    const rotation: Vec3 = faceCenter ? lookAtAngles(position, center) : [0, 0, 0];
+    matrices.push(transform(position, rotation, scale));
+  }
+  const colors = instanceColors(component, count, options.colors);
+  return colors === undefined ? { matrices } : { matrices, colors };
+}
+
+export function gridInstances(
+  rows: number,
+  cols: number,
+  spacing: number | [number, number] = 1,
+  options: { y?: number; scale?: number | Vec3; colors?: ColorInput3D[] } = {},
+): Instances3D {
+  const component = "gridInstances";
+  if (!Number.isInteger(rows) || rows < 1) {
+    throw new Error(`${component}: rows must be a positive integer, got ${rows}`);
+  }
+  if (!Number.isInteger(cols) || cols < 1) {
+    throw new Error(`${component}: cols must be a positive integer, got ${cols}`);
+  }
+  let sx: number;
+  let sz: number;
+  if (typeof spacing === "number") {
+    sx = positive(component, "spacing", spacing);
+    sz = sx;
+  } else {
+    const pair = vec2(component, "spacing", spacing);
+    sx = positive(component, "spacing", pair[0]);
+    sz = positive(component, "spacing", pair[1]);
+  }
+  const y = finite(component, "y", options.y ?? 0);
+  const scale = scale3(component, options.scale);
+  const halfCols = (cols - 1) * 0.5;
+  const halfRows = (rows - 1) * 0.5;
+  const matrices: number[][] = [];
+  for (let row = 0; row < rows; row++) {
+    const z = (row - halfRows) * sz;
+    for (let col = 0; col < cols; col++) {
+      const x = (col - halfCols) * sx;
+      matrices.push(transform([x, y, z], [0, 0, 0], scale));
+    }
+  }
+  const colors = instanceColors(component, rows * cols, options.colors);
+  return colors === undefined ? { matrices } : { matrices, colors };
 }
 
 export const materials: Record<"chrome" | "gold" | "plastic" | "matte" | "glass", Material3D> = {

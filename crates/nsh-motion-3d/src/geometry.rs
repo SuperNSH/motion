@@ -54,6 +54,18 @@ impl Args<'_> {
             Err(Error::new(format!("geometry \"{}\" needs a segment count from 1 to 512, not {value}", self.geometry)))
         }
     }
+
+    fn segments(&self, index: usize, default: u32) -> Result<u32> {
+        let value = self.values.get(index).copied().unwrap_or(default as f32);
+        if value.is_finite() && value.fract() == 0.0 && (3.0..=512.0).contains(&value) {
+            Ok(value as u32)
+        } else {
+            Err(Error::new(format!(
+                "geometry \"{}\" needs a whole segment count from 3 to 512, not {value}",
+                self.geometry
+            )))
+        }
+    }
 }
 
 pub fn primitive(kind: &str, args: &[f32]) -> Result<Mesh> {
@@ -75,6 +87,13 @@ pub fn primitive(kind: &str, args: &[f32]) -> Result<Mesh> {
         "sphere" => sphere(args.positive(0, 1.0)?),
         "cylinder" => cylinder(args.positive(0, 0.5)?, args.positive(1, 1.0)?),
         "cone" => cone(args.positive(0, 0.5)?, args.positive(1, 1.0)?),
+        "frustum" => frustum(
+            args.non_negative(0, 0.5)?,
+            args.non_negative(1, 0.25)?,
+            args.positive(2, 1.0)?,
+            args.segments(3, 32)?,
+        )?,
+        "circle" => circle(args.positive(0, 1.0)?, args.segments(1, 32)?)?,
         "capsule" => capsule(args.positive(0, 0.4)?, args.positive(1, 1.0)?),
         "torus" => torus(args.positive(0, 1.0)?, args.positive(1, 0.35)?),
         "icosahedron" => icosahedron(args.positive(0, 1.0)?, args.detail(1)?),
@@ -635,6 +654,81 @@ fn cone(radius: f32, height: f32) -> Mesh {
     ])
 }
 
+fn frustum(bottom_radius: f32, top_radius: f32, height: f32, segments: u32) -> Result<Mesh> {
+    if !(bottom_radius > 0.0 || top_radius > 0.0) {
+        return Err(Error::new("geometry \"frustum\" needs at least one positive radius"));
+    }
+    let half = height / 2.0;
+    let slope = Vec2::new(height, bottom_radius - top_radius).normalize();
+    let columns = segments + 1;
+    let mut mesh = Mesh::default();
+    for (row, (radius, y)) in [(bottom_radius, -half), (top_radius, half)].into_iter().enumerate() {
+        let v = row as f32;
+        for col in 0..columns {
+            let u = col as f32 / segments as f32;
+            let (sin, cos) = (u * TAU).sin_cos();
+            mesh.positions.push(Vec3::new(radius * cos, y, radius * sin));
+            mesh.normals.push(Vec3::new(slope.x * cos, slope.y, slope.x * sin).normalize_or_zero());
+            mesh.uvs.push(Vec2::new(u, v));
+        }
+    }
+    for col in 0..segments {
+        let bot = col;
+        let top = columns + col;
+        if bottom_radius > 0.0 && top_radius > 0.0 {
+            push_quad(&mut mesh, bot, top, top + 1, bot + 1);
+        } else if top_radius == 0.0 {
+            mesh.indices.extend_from_slice(&[bot, top, bot + 1]);
+        } else {
+            mesh.indices.extend_from_slice(&[bot, top, top + 1]);
+        }
+    }
+    for (radius, y, normal_y, flip) in [(bottom_radius, -half, -1.0, false), (top_radius, half, 1.0, true)] {
+        if radius <= 0.0 {
+            continue;
+        }
+        let center = mesh.positions.len() as u32;
+        let normal = Vec3::new(0.0, normal_y, 0.0);
+        mesh.positions.push(Vec3::new(0.0, y, 0.0));
+        mesh.normals.push(normal);
+        mesh.uvs.push(Vec2::new(0.5, 0.5));
+        for col in 0..columns {
+            let angle = col as f32 / segments as f32 * TAU;
+            let (sin, cos) = angle.sin_cos();
+            mesh.positions.push(Vec3::new(radius * cos, y, radius * sin));
+            mesh.normals.push(normal);
+            let uv_y = if flip { 0.5 - 0.5 * sin } else { 0.5 + 0.5 * sin };
+            mesh.uvs.push(Vec2::new(0.5 + 0.5 * cos, uv_y));
+        }
+        for col in 0..segments {
+            if flip {
+                mesh.indices.extend_from_slice(&[center, center + 2 + col, center + 1 + col]);
+            } else {
+                mesh.indices.extend_from_slice(&[center, center + 1 + col, center + 2 + col]);
+            }
+        }
+    }
+    Ok(finish(mesh))
+}
+
+fn circle(radius: f32, segments: u32) -> Result<Mesh> {
+    let mut mesh = Mesh::default();
+    mesh.positions.push(Vec3::ZERO);
+    mesh.normals.push(Vec3::Z);
+    mesh.uvs.push(Vec2::new(0.5, 0.5));
+    for col in 0..=segments {
+        let angle = col as f32 / segments as f32 * TAU;
+        let (sin, cos) = angle.sin_cos();
+        mesh.positions.push(Vec3::new(radius * cos, radius * sin, 0.0));
+        mesh.normals.push(Vec3::Z);
+        mesh.uvs.push(Vec2::new(0.5 + 0.5 * cos, 0.5 - 0.5 * sin));
+    }
+    for col in 0..segments {
+        mesh.indices.extend_from_slice(&[0, 1 + col, 2 + col]);
+    }
+    Ok(finish(mesh))
+}
+
 fn capsule(radius: f32, length: f32) -> Mesh {
     let half = length / 2.0;
     let arc = |start: f32, end: f32, center: f32| -> Vec<(f32, f32, Vec2)> {
@@ -898,7 +992,7 @@ fn seam_free(mut uvs: [Vec2; 3]) -> [Vec2; 3] {
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
+    use glam::{Vec3, Vec3Swizzles};
 
     use super::{RING, TUBE_RINGS, TUBE_SIDES, primitive};
 
@@ -929,11 +1023,12 @@ mod tests {
 
     #[test]
     fn every_closed_shape_winds_its_front_faces_outward() {
-        let shapes: [(&str, &[f32]); 10] = [
+        let shapes: [(&str, &[f32]); 11] = [
             ("box", &[1.0, 1.0, 1.0]),
             ("sphere", &[1.0]),
             ("cylinder", &[0.5, 1.0]),
             ("cone", &[0.5, 1.0]),
+            ("frustum", &[0.5, 0.25, 1.0, 16.0]),
             ("capsule", &[0.4, 1.0]),
             ("icosahedron", &[1.0, 1.0]),
             ("tetrahedron", &[1.0, 1.0]),
@@ -1054,6 +1149,93 @@ mod tests {
             assert!(primitive(name, &[f32::NAN, 0.0]).is_err(), "{name} rejects NaN radius");
             assert!(primitive(name, &[1.0, 5.0]).is_err(), "{name} rejects detail > 4");
             assert!(primitive(name, &[1.0, 1.5]).is_err(), "{name} rejects fractional detail");
+        }
+    }
+
+    fn assert_outward_closed_mesh(mesh: &crate::scene::Mesh, label: &str) {
+        mesh.check().expect("valid mesh");
+        let mut signed_volume = 0.0f32;
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| mesh.positions[i as usize]);
+            let face = (b - a).cross(c - a);
+            assert!(face.length_squared() > 1e-12, "{label} has degenerate triangle");
+            signed_volume += a.dot(face) / 6.0;
+            let outward: Vec3 = [tri[0], tri[1], tri[2]].iter().map(|&i| mesh.normals[i as usize]).sum();
+            assert!(face.dot(outward) > 0.0, "{label} has inward-wound triangle");
+        }
+        assert!(signed_volume > 0.0, "{label} signed volume {signed_volume} must be positive");
+        for (n, uv) in mesh.normals.iter().zip(&mesh.uvs) {
+            assert!((n.length() - 1.0).abs() < 1e-4, "{label} normal not unit: {n:?}");
+            assert!(uv.is_finite(), "{label} uv not finite: {uv:?}");
+        }
+    }
+
+    #[test]
+    fn frustum_builds_capped_and_pointed_meshes_with_outward_winding() {
+        let normal = primitive("frustum", &[0.8, 0.4, 1.5, 16.0]).expect("frustum");
+        assert_outward_closed_mesh(&normal, "frustum");
+        assert_eq!(normal.triangle_count(), 16 * 4);
+        let min_y = normal.positions.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+        let max_y = normal.positions.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+        assert!((min_y + 0.75).abs() < 1e-5, "min_y {min_y}");
+        assert!((max_y - 0.75).abs() < 1e-5, "max_y {max_y}");
+        assert!(normal.normals.iter().any(|n| (*n - Vec3::Y).length() < 1e-5), "top cap present");
+        assert!(normal.normals.iter().any(|n| (*n + Vec3::Y).length() < 1e-5), "bottom cap present");
+
+        let defaults = primitive("frustum", &[]).expect("default frustum");
+        assert_outward_closed_mesh(&defaults, "default frustum");
+        assert_eq!(defaults.triangle_count(), 32 * 4);
+
+        let pointed = primitive("frustum", &[0.6, 0.0, 1.2, 16.0]).expect("pointed frustum");
+        assert_outward_closed_mesh(&pointed, "pointed frustum");
+        assert_eq!(pointed.triangle_count(), 16 * 2);
+        assert!(!pointed.normals.iter().any(|n| (*n - Vec3::Y).length() < 1e-5), "top cap omitted");
+        assert!(pointed.normals.iter().any(|n| (*n + Vec3::Y).length() < 1e-5), "bottom cap present");
+
+        let inverted = primitive("frustum", &[0.0, 0.6, 1.2, 16.0]).expect("inverted frustum");
+        assert_outward_closed_mesh(&inverted, "inverted frustum");
+        assert_eq!(inverted.triangle_count(), 16 * 2);
+        assert!(inverted.normals.iter().any(|n| (*n - Vec3::Y).length() < 1e-5), "top cap present");
+        assert!(!inverted.normals.iter().any(|n| (*n + Vec3::Y).length() < 1e-5), "bottom cap omitted");
+
+        for bad in [
+            &[0.0, 0.0, 1.0][..],
+            &[-0.5, 0.2, 1.0][..],
+            &[0.5, -0.2, 1.0][..],
+            &[f32::NAN, 0.2, 1.0][..],
+            &[0.5, 0.2, 0.0][..],
+            &[0.5, 0.2, -1.0][..],
+            &[0.5, 0.2, 1.0, 2.0][..],
+            &[0.5, 0.2, 1.0, 513.0][..],
+            &[0.5, 0.2, 1.0, 4.5][..],
+        ] {
+            assert!(primitive("frustum", bad).is_err(), "frustum rejects {bad:?}");
+        }
+    }
+
+    #[test]
+    fn circle_builds_xy_disc_facing_pos_z() {
+        let disc = primitive("circle", &[0.75, 24.0]).expect("circle");
+        disc.check().expect("valid mesh");
+        assert_eq!(disc.positions.len(), 26);
+        assert_eq!(disc.triangle_count(), 24);
+        assert!(disc.positions.iter().all(|p| p.z.abs() < 1e-6), "circle lies in XY plane");
+        let max_r = disc.positions.iter().map(|p| p.xy().length()).fold(0.0f32, f32::max);
+        assert!((max_r - 0.75).abs() < 1e-5, "max radius {max_r}");
+        assert!(disc.normals.iter().all(|n| (*n - Vec3::Z).length() < 1e-5), "circle faces +Z");
+        for tri in disc.indices.as_chunks::<3>().0 {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| disc.positions[i as usize]);
+            let face = (b - a).cross(c - a);
+            assert!(face.z > 0.0, "circle triangle faces +Z: {face:?}");
+        }
+
+        let defaults = primitive("circle", &[]).expect("default circle");
+        defaults.check().expect("valid mesh");
+        assert_eq!(defaults.positions.len(), 34);
+        assert_eq!(defaults.triangle_count(), 32);
+
+        for bad in [&[0.0][..], &[-1.0][..], &[f32::NAN][..], &[1.0, 2.0][..], &[1.0, 513.0][..], &[1.0, 5.5][..]] {
+            assert!(primitive("circle", bad).is_err(), "circle rejects {bad:?}");
         }
     }
 }
