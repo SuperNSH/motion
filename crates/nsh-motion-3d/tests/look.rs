@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::{
-    Assets, Bloom, Environment, Fog, Image, Light, LightKind, Material, ModelPart, Object, Result, Scene, Ssao,
+    Assets, Bloom, Dof, Environment, Fog, Image, Light, LightKind, Material, ModelPart, Object, Result, Scene, Ssao,
     Texture, ToneMapping, linear_to_srgb, parse_scene, primitive, render, srgb_color, srgb_to_linear,
 };
 
@@ -399,5 +399,202 @@ fn ssao_rejects_invalid_radius_intensity_and_bias_naming_ssao() -> Result<()> {
     assert_eq!(ok_bool.ssao, Some(Ssao::default()));
     let off_bool = parse_scene(&format!(r#"{{{CAMERA},"ssao":false,"objects":[]}}"#), &mut NoAssets)?;
     assert_eq!(off_bool.ssao, None);
+    Ok(())
+}
+
+fn make_dof(focus_distance: f32, aperture: f32, max_blur: f32) -> Dof {
+    let mut d = Dof::default();
+    d.focus_distance = focus_distance;
+    d.aperture = aperture;
+    d.max_blur = max_blur;
+    d
+}
+
+fn unlit_color(color: Vec4) -> Material {
+    let mut m = Material::default();
+    m.color = color;
+    m.unlit = true;
+    m
+}
+
+fn dof_test_scene(ortho_height: Option<f32>, dof: Option<Dof>) -> Result<Scene> {
+    let mut scene = dark_scene(vec![
+        Object::Mesh {
+            mesh: Arc::new(primitive("box", &[0.9, 0.9, 0.2])?),
+            matrix: Mat4::from_translation(Vec3::new(-0.8, 0.0, 3.0)),
+            material: unlit_color(Vec4::new(1.0, 0.25, 0.2, 1.0)),
+        },
+        Object::Mesh {
+            mesh: Arc::new(primitive("box", &[3.6, 3.6, 0.2])?),
+            matrix: Mat4::from_translation(Vec3::new(3.2, 0.0, -6.0)),
+            material: unlit_color(Vec4::new(0.2, 0.7, 1.0, 1.0)),
+        },
+    ]);
+    scene.camera.position = Vec3::new(0.0, 0.0, 6.0);
+    scene.camera.target = Vec3::ZERO;
+    scene.camera.near = 0.5;
+    scene.camera.far = 30.0;
+    scene.camera.ortho_height = ortho_height;
+    scene.background = Some(Vec4::new(0.04, 0.05, 0.08, 1.0));
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.antialias = 1;
+    scene.dof = dof;
+    Ok(scene)
+}
+
+fn edge_energy(image: &Image, x0: u32, x1: u32, y0: u32, y1: u32) -> f64 {
+    let luma = |x: u32, y: u32| {
+        let p = pixel(image, x, y);
+        0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2])
+    };
+    let mut sum = 0.0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let dx = luma(x + 1, y) - luma(x, y);
+            let dy = luma(x, y + 1) - luma(x, y);
+            sum += dx * dx + dy * dy;
+        }
+    }
+    sum / f64::from((x1 - x0) * (y1 - y0))
+}
+
+#[test]
+fn dof_keeps_focal_plane_crisp_and_blurs_out_of_focus_plane_and_racks_focus() -> Result<()> {
+    let near_dof = make_dof(2.9, 0.9, 0.05);
+    let far_dof = make_dof(11.9, 0.9, 0.05);
+    let near_img = render(&dof_test_scene(None, Some(near_dof))?, 240, 180, 1)?;
+    let far_img = render(&dof_test_scene(None, Some(far_dof))?, 240, 180, 1)?;
+
+    let near_crisp = edge_energy(&near_img, 15, 115, 45, 135);
+    let far_blurred = edge_energy(&near_img, 125, 225, 45, 135);
+    assert!(
+        near_crisp > far_blurred * 2.0,
+        "focus on near keeps near crisp ({near_crisp:.1}) while far blurs ({far_blurred:.1})"
+    );
+
+    let near_blurred = edge_energy(&far_img, 15, 115, 45, 135);
+    let far_crisp = edge_energy(&far_img, 125, 225, 45, 135);
+    assert!(
+        far_crisp > near_blurred * 2.0,
+        "racking focus to far keeps far crisp ({far_crisp:.1}) while near blurs ({near_blurred:.1})"
+    );
+    Ok(())
+}
+
+#[test]
+fn dof_sharp_foreground_silhouette_does_not_bleed_into_blurred_background() -> Result<()> {
+    let mut scene = dark_scene(vec![
+        Object::Mesh {
+            mesh: Arc::new(primitive("box", &[0.8, 0.8, 0.2])?),
+            matrix: Mat4::from_translation(Vec3::new(0.0, 0.0, 3.0)),
+            material: unlit_color(Vec4::new(1.0, 0.0, 0.0, 1.0)),
+        },
+        Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[18.0, 14.0])?),
+            matrix: Mat4::from_translation(Vec3::new(0.0, 0.0, -6.0)),
+            material: unlit_color(Vec4::new(0.0, 0.35, 1.0, 1.0)),
+        },
+    ]);
+    scene.camera.position = Vec3::new(0.0, 0.0, 6.0);
+    scene.camera.target = Vec3::ZERO;
+    scene.camera.near = 0.5;
+    scene.camera.far = 30.0;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.antialias = 1;
+    scene.dof = Some(make_dof(2.9, 1.2, 0.08));
+
+    let img = render(&scene, 200, 150, 1)?;
+    let center_fg = pixel(&img, 100, 75);
+    assert!(center_fg[0] > 240 && center_fg[2] < 10, "in-focus foreground stays pure red: {center_fg:?}");
+
+    let fg_right_edge = (100..200).find(|&x| pixel(&img, x, 75)[2] > 100).expect("far blue wall visible");
+    let outside = pixel(&img, fg_right_edge + 3, 75);
+    assert!(
+        outside[0] < 15 && outside[2] > 150,
+        "sharp foreground at x<{} does not bleed red into blurred background at x={}: {outside:?}",
+        fg_right_edge,
+        fg_right_edge + 3
+    );
+    Ok(())
+}
+
+#[test]
+fn dof_none_and_zero_aperture_or_max_blur_match_baseline_bit_identically() -> Result<()> {
+    let base = render(&dof_test_scene(None, None)?, 160, 120, 1)?;
+    let zero_aperture = render(&dof_test_scene(None, Some(make_dof(2.9, 0.0, 0.05)))?, 160, 120, 1)?;
+    let zero_blur = render(&dof_test_scene(None, Some(make_dof(2.9, 0.9, 0.0)))?, 160, 120, 1)?;
+    assert_eq!(base.rgba, zero_aperture.rgba, "aperture 0 matches baseline bit-identically");
+    assert_eq!(base.rgba, zero_blur.rgba, "max_blur 0 matches baseline bit-identically");
+    Ok(())
+}
+
+#[test]
+fn dof_supports_orthographic_camera_and_is_deterministic_across_threads() -> Result<()> {
+    let mut ortho_near = dof_test_scene(Some(4.0), Some(make_dof(2.9, 0.9, 0.05)))?;
+    ortho_near.objects = vec![
+        Object::Mesh {
+            mesh: Arc::new(primitive("box", &[1.0, 1.0, 0.2])?),
+            matrix: Mat4::from_translation(Vec3::new(-1.2, 0.0, 3.0)),
+            material: unlit_color(Vec4::new(1.0, 0.25, 0.2, 1.0)),
+        },
+        Object::Mesh {
+            mesh: Arc::new(primitive("box", &[1.0, 1.0, 0.2])?),
+            matrix: Mat4::from_translation(Vec3::new(1.2, 0.0, -6.0)),
+            material: unlit_color(Vec4::new(0.2, 0.7, 1.0, 1.0)),
+        },
+    ];
+    let img_1 = render(&ortho_near, 240, 180, 1)?;
+    let img_4 = render(&ortho_near, 240, 180, 4)?;
+    assert_eq!(img_1.rgba, img_4.rgba, "CPU DoF 1T == 4T");
+
+    let near_e = edge_energy(&img_1, 15, 115, 45, 135);
+    let far_e = edge_energy(&img_1, 125, 225, 45, 135);
+    assert!(near_e > far_e * 2.0, "ortho focus on near keeps near crisp ({near_e:.1}) vs far ({far_e:.1})");
+
+    let mut ortho_far = ortho_near;
+    ortho_far.dof = Some(make_dof(11.9, 0.9, 0.05));
+    let img_far = render(&ortho_far, 240, 180, 2)?;
+    let near_blur_e = edge_energy(&img_far, 15, 115, 45, 135);
+    let far_crisp_e = edge_energy(&img_far, 125, 225, 45, 135);
+    assert!(
+        far_crisp_e > near_blur_e * 2.0,
+        "ortho rack focus to far keeps far crisp ({far_crisp_e:.1}) vs near ({near_blur_e:.1})"
+    );
+    Ok(())
+}
+
+#[test]
+fn dof_rejects_invalid_values_and_parses_json() -> Result<()> {
+    let json = format!(r#"{{{CAMERA},"dof":{{"focusDistance":4.2,"aperture":0.12,"maxBlur":0.04}},"objects":[]}}"#);
+    let scene = parse_scene(&json, &mut NoAssets)?;
+    let dof = scene.dof.expect("parsed dof");
+    assert!((dof.focus_distance - 4.2).abs() < 1e-6);
+    assert!((dof.aperture - 0.12).abs() < 1e-6);
+    assert!((dof.max_blur - 0.04).abs() < 1e-6);
+
+    for bad_json in [
+        r#""dof":{"focusDistance":0}"#,
+        r#""dof":{"focusDistance":-2}"#,
+        r#""dof":{"aperture":-0.01}"#,
+        r#""dof":{"maxBlur":0.11}"#,
+        r#""dof":{"maxBlur":-0.01}"#,
+        r#""dof":{"focusDistance":"nan"}"#,
+    ] {
+        let bad = format!(r#"{{{CAMERA},{bad_json},"objects":[]}}"#);
+        let msg = parse_scene(&bad, &mut NoAssets).expect_err("invalid dof JSON must fail").to_string();
+        assert!(msg.contains("Scene3D") && msg.contains("dof"), "{msg}");
+    }
+
+    for bad in [
+        make_dof(0.0, 0.05, 0.02),
+        make_dof(f32::NAN, 0.05, 0.02),
+        make_dof(5.0, -0.1, 0.02),
+        make_dof(5.0, 0.05, 0.15),
+        make_dof(5.0, 0.05, f32::INFINITY),
+    ] {
+        let scene = dof_test_scene(None, Some(bad))?;
+        let msg = render(&scene, 32, 32, 1).expect_err("invalid Dof struct must fail").to_string();
+        assert!(msg.contains("Scene3D") && msg.contains("dof"), "{msg}");
+    }
     Ok(())
 }

@@ -838,3 +838,82 @@ fn rect_area_light_animates_reactively_emits_front_only_and_matches_cpu_gpu_pari
     assert_eq!(one.lines().count(), 4);
     assert_eq!(one, video_hashes("rect_area.tsx", "rect-spin", 4), "rectArea CPU 1T == 4T");
 }
+
+fn region_edge_energy(width: usize, pixels: &[u8], x0: usize, x1: usize, y0: usize, y1: usize) -> f64 {
+    let luma = |x: usize, y: usize| {
+        let p = pixel_at(width, pixels, x, y);
+        0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2])
+    };
+    let mut sum = 0.0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let dx = luma(x + 1, y) - luma(x, y);
+            let dy = luma(x, y + 1) - luma(x, y);
+            sum += dx * dx + dy * dy;
+        }
+    }
+    sum / ((x1 - x0) * (y1 - y0)) as f64
+}
+
+#[test]
+fn reactive_dof_rack_focus_renders_with_cpu_gpu_parity_and_determinism() {
+    let still_dof = |composition: &str, props: Option<serde_json::Value>, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("dof.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/dof.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some(composition.to_owned());
+        job.props = props;
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (w, near_focus_cpu) = still_dof("dof-rack", None, 0, Renderer::Cpu).expect("CPU frame 0");
+    let (_, far_focus_cpu) = still_dof("dof-rack", None, 3, Renderer::Cpu).expect("CPU frame 3");
+    assert_ne!(near_focus_cpu, far_focus_cpu, "reactive rack focus changes image across frames");
+
+    let near_sharp_energy = region_edge_energy(w, &near_focus_cpu, 15, 115, 45, 135);
+    let far_blur_energy = region_edge_energy(w, &near_focus_cpu, 125, 225, 45, 135);
+    assert!(
+        near_sharp_energy > far_blur_energy * 2.0,
+        "frame 0 focus on near keeps near crisp ({near_sharp_energy:.1}) while far blurs ({far_blur_energy:.1})"
+    );
+
+    let near_blur_energy = region_edge_energy(w, &far_focus_cpu, 15, 115, 45, 135);
+    let far_sharp_energy = region_edge_energy(w, &far_focus_cpu, 125, 225, 45, 135);
+    assert!(
+        far_sharp_energy > near_blur_energy * 2.0,
+        "frame 3 rack focus to far keeps far crisp ({far_sharp_energy:.1}) while near blurs ({near_blur_energy:.1})"
+    );
+
+    let (_, baseline) = still_dof("dof-baseline", Some(json!({ "mode": "none" })), 0, Renderer::Cpu).expect("baseline");
+    for mode in ["null", "zero-aperture", "zero-blur"] {
+        let (_, variant) = still_dof("dof-baseline", Some(json!({ "mode": mode })), 0, Renderer::Cpu).expect("variant");
+        assert_eq!(baseline, variant, "dof {mode} matches baseline bit-identically");
+    }
+
+    match still_dof("dof-rack", None, 1, Renderer::Gpu) {
+        Ok((_, gpu)) => {
+            let (_, cpu) = still_dof("dof-rack", None, 1, Renderer::Cpu).expect("CPU frame 1");
+            let db = psnr(&cpu, &gpu);
+            assert!(db >= 40.0, "TSX dof rack focus GPU matches CPU: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    }
+
+    let one = video_hashes("dof.tsx", "dof-rack", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("dof.tsx", "dof-rack", 4), "reactive dof video is 1T == 4T");
+}
+
+#[test]
+fn invalid_dof_in_tsx_fails_naming_dof() {
+    for mode in ["bad-focus", "bad-aperture", "bad-blur", "nan"] {
+        let err = still_in("dof.tsx", Some("dof-baseline"), Some(json!({ "mode": mode })), 0)
+            .expect_err("invalid dof should fail");
+        let msg = err.to_string();
+        assert!(msg.contains("dof") && msg.contains("Scene3D"), "expected Scene3D/dof error for {mode}, got: {msg}");
+    }
+}

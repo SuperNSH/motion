@@ -710,6 +710,48 @@ impl Ssao {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Dof {
+    pub focus_distance: f32,
+    pub aperture: f32,
+    pub max_blur: f32,
+}
+
+impl Default for Dof {
+    fn default() -> Self {
+        Self { focus_distance: 5.0, aperture: 0.05, max_blur: 0.02 }
+    }
+}
+
+impl Dof {
+    pub(crate) fn check(&self) -> Result<()> {
+        if !(self.focus_distance.is_finite() && self.focus_distance > 0.0) {
+            return Err(Error::new(format!(
+                "Scene3D: dof focusDistance must be finite and above 0, not {}",
+                self.focus_distance
+            )));
+        }
+        if !(self.aperture.is_finite() && self.aperture >= 0.0) {
+            return Err(Error::new(format!(
+                "Scene3D: dof aperture must be finite and 0 or more, not {}",
+                self.aperture
+            )));
+        }
+        if !(self.max_blur.is_finite() && (0.0..=0.1).contains(&self.max_blur)) {
+            return Err(Error::new(format!(
+                "Scene3D: dof maxBlur must be finite and from 0 to 0.1, not {}",
+                self.max_blur
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.aperture > 0.0 && self.max_blur > 0.0
+    }
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Scene {
@@ -729,6 +771,7 @@ pub struct Scene {
     pub fog: Option<Fog>,
     pub bloom: Option<Bloom>,
     pub ssao: Option<Ssao>,
+    pub dof: Option<Dof>,
 }
 
 impl Default for Scene {
@@ -750,6 +793,7 @@ impl Default for Scene {
             fog: None,
             bloom: None,
             ssao: None,
+            dof: None,
         }
     }
 }

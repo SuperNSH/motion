@@ -10,7 +10,7 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Light, LightKind, Material, Object, Scene, Ssao, Texture, ToneMapping,
+    AlphaMode, Blending, Bloom, Camera, Dof, Light, LightKind, Material, Object, Scene, Ssao, Texture, ToneMapping,
     check_clip_plane, check_lights, check_points, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
@@ -56,7 +56,11 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     if let Some(ssao) = scene.ssao {
         ssao.check()?;
     }
+    if let Some(dof) = scene.dof {
+        dof.check()?;
+    }
     let active_ssao = scene.ssao.filter(|ssao| ssao.intensity > 0.0);
+    let active_dof = scene.dof.filter(Dof::is_active);
     check_lights(&scene.lights)?;
     let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
     let lighting = Lighting::new(
@@ -88,11 +92,15 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         samples: scene.antialias,
         fog: scene.fog,
     };
-    let (tiles, depth_tiles) = paint(&drawing, &bins, (width, height), tiles_x, threads, active_ssao.is_some());
+    let capture_depth = active_ssao.is_some() || active_dof.is_some();
+    let (tiles, depth_tiles) = paint(&drawing, &bins, (width, height), tiles_x, threads, capture_depth);
     let mut radiance = compose_tiles(&tiles, (width, height));
-    if let Some(ssao) = active_ssao {
-        let depth = compose_tiles(&depth_tiles, (width, height));
-        apply_ssao(&mut radiance, &depth, (width, height), projection, ssao, camera.ortho_height.is_some(), threads);
+    let depth = if capture_depth { Some(compose_tiles(&depth_tiles, (width, height))) } else { None };
+    if let (Some(ssao), Some(depth)) = (active_ssao, depth.as_deref()) {
+        apply_ssao(&mut radiance, depth, (width, height), projection, ssao, camera.ortho_height.is_some(), threads);
+    }
+    if let (Some(dof), Some(depth)) = (active_dof, depth.as_deref()) {
+        radiance = apply_dof(&radiance, depth, (width, height), &camera, dof, threads);
     }
     let look = Look {
         tone: scene.tone_mapping,
@@ -537,10 +545,111 @@ fn resolve_tile_depth(tile: Tile, depth: &[f32], samples: usize) -> Vec<f32> {
                     }
                 }
             }
-            pixels.push(closest);
+            pixels.push(closest.clamp(0.0, 1.0));
         }
     }
     pixels
+}
+
+const DOF_TAPS: usize = 32;
+const DOF_GOLDEN_ANGLE: f32 = 2.399_963_2;
+
+fn dof_kernel() -> &'static [(f32, f32, f32); DOF_TAPS] {
+    static KERNEL: OnceLock<[(f32, f32, f32); DOF_TAPS]> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let r = ((i as f32 + 0.5) / DOF_TAPS as f32).sqrt();
+            let (s, c) = (i as f32 * DOF_GOLDEN_ANGLE).sin_cos();
+            (r * c, r * s, r)
+        })
+    })
+}
+
+fn linearize_depth(d: f32, near: f32, far: f32, ortho: bool) -> f32 {
+    let d = d.clamp(0.0, 1.0);
+    if ortho { near + d * (far - near) } else { (near * far) / (far - d * (far - near)).max(1e-6) }
+}
+
+fn compute_coc(linear_depth: f32, dof: Dof, max_blur_px: f32) -> f32 {
+    ((linear_depth - dof.focus_distance).abs() * dof.aperture / linear_depth.max(1e-4)).clamp(0.0, 1.0) * max_blur_px
+}
+
+fn sample_dof_tap(radiance: &[[f32; 4]], depth: &[f32], width: usize, height: usize, px: f32, py: f32) -> (Vec4, f32) {
+    let x = px - 0.5;
+    let y = py - 0.5;
+    let x0f = x.floor();
+    let y0f = y.floor();
+    let fx = x - x0f;
+    let fy = y - y0f;
+    let max_x = width as i64 - 1;
+    let max_y = height as i64 - 1;
+    let x0 = (x0f as i64).clamp(0, max_x) as usize;
+    let x1 = (x0f as i64 + 1).clamp(0, max_x) as usize;
+    let y0 = (y0f as i64).clamp(0, max_y) as usize;
+    let y1 = (y0f as i64 + 1).clamp(0, max_y) as usize;
+    let load = |ix: usize, iy: usize| Vec4::from_array(radiance[iy * width + ix]);
+    let top = load(x0, y0).lerp(load(x1, y0), fx);
+    let bottom = load(x0, y1).lerp(load(x1, y1), fx);
+    let min_depth =
+        depth[y0 * width + x0].min(depth[y0 * width + x1]).min(depth[y1 * width + x0]).min(depth[y1 * width + x1]);
+    (top.lerp(bottom, fy), min_depth)
+}
+
+fn apply_dof(
+    radiance: &[[f32; 4]],
+    depth: &[f32],
+    size: (u32, u32),
+    camera: &Camera,
+    dof: Dof,
+    threads: usize,
+) -> Vec<[f32; 4]> {
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let ortho = camera.ortho_height.is_some();
+    let max_blur_px = dof.max_blur * height as f32;
+    let kernel = dof_kernel();
+    let mut out = vec![[0.0f32; 4]; radiance.len()];
+    let rows = height.div_ceil(threads.clamp(1, height));
+    std::thread::scope(|scope| {
+        for (band, chunk) in out.chunks_mut(rows * width).enumerate() {
+            scope.spawn(move || {
+                for (offset, cell) in chunk.iter_mut().enumerate() {
+                    let index = band * rows * width + offset;
+                    let (x, y) = (index % width, index / width);
+                    let center_col = Vec4::from_array(radiance[index]);
+                    let center_z = linearize_depth(depth[index], camera.near, camera.far, ortho);
+                    let center_coc = compute_coc(center_z, dof, max_blur_px);
+                    if center_coc <= 1e-4 {
+                        *cell = center_col.to_array();
+                        continue;
+                    }
+                    let cx = x as f32 + 0.5;
+                    let cy = y as f32 + 0.5;
+                    let mut acc = center_col.max(Vec4::ZERO);
+                    let mut total_w = 1.0f32;
+                    for &(ox, oy, r) in kernel {
+                        let sx = cx + ox * center_coc;
+                        let sy = cy + oy * center_coc;
+                        let (sample_col, sample_d) = sample_dof_tap(radiance, depth, width, height, sx, sy);
+                        let sample_col = sample_col.max(Vec4::ZERO);
+                        let sample_z = linearize_depth(sample_d, camera.near, camera.far, ortho);
+                        let sample_coc = compute_coc(sample_z, dof, max_blur_px);
+                        let w = if sample_z < center_z {
+                            let depth_blend = smoothstep(0.0, 0.05 * center_z.max(1e-4), center_z - sample_z);
+                            let dist = r * center_coc;
+                            let fg_w = smoothstep(0.0, 1.0, sample_coc / dist.max(1.0));
+                            1.0 + (fg_w - 1.0) * depth_blend
+                        } else {
+                            1.0
+                        };
+                        acc += sample_col * w;
+                        total_w += w;
+                    }
+                    *cell = (acc / total_w).to_array();
+                }
+            });
+        }
+    });
+    out
 }
 
 struct Look {
@@ -863,6 +972,7 @@ fn apply_ssao(
         }
     });
 }
+
 
 fn aces(color: Vec3) -> Vec3 {
     let input = Mat3::from_cols(

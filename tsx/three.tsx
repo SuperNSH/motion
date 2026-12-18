@@ -144,6 +144,7 @@ export type Scene3DDesc = {
   fog?: Fog3D | null;
   bloom?: Bloom3D | null;
   ssao?: Ssao3D | boolean | null;
+  dof?: Dof3D | null;
   lights?: LightDesc3D[];
   objects?: ObjectDesc3D[];
 };
@@ -169,6 +170,7 @@ export type Fog3D =
 export type Bloom3D = { threshold?: number; intensity?: number; radius?: number };
 
 export type Ssao3D = { radius?: number; intensity?: number; bias?: number };
+export type Dof3D = { focusDistance?: number; aperture?: number; maxBlur?: number };
 
 export type ShadowFlags3D = { castShadow?: boolean; receiveShadow?: boolean };
 
@@ -187,6 +189,7 @@ export type Scene3DProps = {
   fog?: Fog3D;
   bloom?: Bloom3D;
   ssao?: Value<Ssao3D | boolean | null>;
+  dof?: Value<Dof3D | null>;
   children?: unknown;
 };
 
@@ -813,6 +816,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     fog: desc.fog === null ? null : fogJson(component, desc.fog),
     bloom: desc.bloom === null ? null : bloomJson(component, desc.bloom),
     ssao: ssaoJson(component, desc.ssao),
+    dof: desc.dof === null ? null : dofJson(component, desc.dof),
     lights,
     objects,
   };
@@ -922,6 +926,15 @@ function ssaoJson(
   return { radius, intensity, bias };
 }
 
+function dofJson(component: string, dof: Dof3D | null | undefined): Record<string, unknown> | null {
+  if (dof === undefined || dof === null) return null;
+  return {
+    focusDistance: optionalFinite(component, "dof focusDistance", dof.focusDistance),
+    aperture: optionalFinite(component, "dof aperture", dof.aperture),
+    maxBlur: optionalFinite(component, "dof maxBlur", dof.maxBlur),
+  };
+}
+
 function collector(bump: () => void): { collector: Collector; emitters: Emit[] } {
   const emitters: Emit[] = [];
   return {
@@ -995,10 +1008,11 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
     const envRotation =
       props.envRotation === undefined ? "" : `"envRotation":${finite(component, "envRotation", read(props.envRotation))},`;
     const ssao = `"ssao":${JSON.stringify(ssaoJson(component, read(props.ssao)))},`;
+    const dof = props.dof === undefined ? "" : `"dof":${JSON.stringify(dofJson(component, read(props.dof)))},`;
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects);
-    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${ssao}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${ssao}${dof}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   const description = computed(describe);
   const source = signal("");
