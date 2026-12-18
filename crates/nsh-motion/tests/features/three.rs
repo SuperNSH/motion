@@ -474,3 +474,68 @@ fn an_animated_gltf_renders_with_cpu_gpu_parity_and_determinism() {
     assert_eq!(one.lines().count(), 4);
     assert_eq!(one, hashes(4), "the animated clip is 1T == 4T");
 }
+
+#[test]
+fn clip_plane_animates_reactively_with_cpu_gpu_parity_and_determinism() {
+    let still_clip = |composition: &str, props: Option<serde_json::Value>, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("clip.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/clip_plane.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some(composition.to_owned());
+        job.props = props;
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (width, early) = still_clip("clip-spin", None, 0, Renderer::Cpu).expect("CPU frame 0");
+    let (_, late) = still_clip("clip-spin", None, 3, Renderer::Cpu).expect("CPU frame 3");
+    assert_ne!(early, late, "reactive clipPlane changes the cutaway across frames");
+    let early_upper = pixel_at(width, &early, 120, 62);
+    let late_upper = pixel_at(width, &late, 120, 62);
+    assert!(early_upper[2] > early_upper[0], "frame 0 clips upper sphere at y > -0.4: {early_upper:?}");
+    assert!(late_upper[0] > late_upper[2], "frame 3 reveals upper sphere up to y <= 0.6: {late_upper:?}");
+
+    match still_clip("clip-spin", None, 1, Renderer::Gpu) {
+        Ok((_, gpu)) => {
+            let (_, cpu) = still_clip("clip-spin", None, 1, Renderer::Cpu).expect("CPU frame 1");
+            let db = psnr(&cpu, &gpu);
+            eprintln!("tsx clipPlane GPU vs CPU: {db:.2} dB");
+            assert!(db >= 35.0, "TSX clipPlane GPU matches CPU: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    }
+
+    let (_, omitted) =
+        still_clip("clip-baseline", Some(json!({ "useNull": false })), 0, Renderer::Cpu).expect("omitted");
+    let (_, nulled) = still_clip("clip-baseline", Some(json!({ "useNull": true })), 0, Renderer::Cpu).expect("null");
+    assert_eq!(omitted, nulled, "clipPlane: null matches omitted bit-identically");
+
+    let hashes = |workers: usize| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let hashes = dir.path().join("hashes.txt");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/clip_plane.tsx");
+        let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+        job.composition = Some("clip-spin".to_owned());
+        job.concurrency = Some(workers);
+        job.frame_hashes = Some(hashes.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        nsh_motion::render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(&hashes).expect("the hash file")
+    };
+    let one = hashes(1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, hashes(4), "reactive clipPlane video is 1T == 4T");
+}
+
+#[test]
+fn invalid_clip_plane_in_tsx_fails_naming_clip_plane() {
+    for bad in ["zero", "nan"] {
+        let err = still_in("clip_plane.tsx", Some("clip-baseline"), Some(json!({ "bad": bad })), 0)
+            .expect_err("invalid clipPlane should fail");
+        let msg = err.to_string();
+        assert!(msg.contains("clipPlane"), "expected clipPlane in TSX error for {bad}, got: {msg}");
+    }
+}

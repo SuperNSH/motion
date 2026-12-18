@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `nsh-motion-3d` & `nsh-motion`: `Material` adds `clip_plane: Option<Vec4>` (`Material3D.clipPlane?: [number, number, number, number] | null`) for world-space cross-section cutaways and reveals (`dot(n, worldPos) + d < 0` discarded across opaque, transparent, wireframe, shadow-catcher, and shadow-map passes on both CPU and GPU, with `None`/`null` bit-identical to baseline).
+
 - `nsh-motion`: `preview --exact` (the web studio) is marked legacy and deprecated and is no longer maintained; native `nsh-motion preview` is the only maintained studio. `preview --exact` prints a deprecation warning to stderr on startup and marks `--exact` legacy and deprecated in `--help`.
 - Dependencies: NSH crates are bumped from 0.10.0 to 0.10.1 from crates.io (`Cargo.toml` and `examples/rust-badge/native/Cargo.toml`); `nsh-webgpu` remains at `SuperNSH/webgpu` `0d21e254`, whose `nsh-core 0.10.0` requirement accepts 0.10.1, so one copy of `nsh-core` links with no `[patch.crates-io]` and no `wgpu@29`.
 

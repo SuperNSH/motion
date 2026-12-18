@@ -13,7 +13,7 @@ use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
     Blending, Bloom, Camera, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, Scene, Texture,
-    ToneMapping, check_transform, srgb_color,
+    ToneMapping, check_clip_plane, check_transform, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -602,6 +602,7 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
     if let Some(value) = fields.get("shadowCatcher").filter(|value| !value.is_null()) {
         material.shadow_catcher = Some(unit(Some(value), "material shadowCatcher")?);
     }
+    material.clip_plane = clip_plane(fields.get("clipPlane"))?;
     if let Some(value) = fields.get("clearcoat").filter(|value| !value.is_null()) {
         material.clearcoat = unit(Some(value), "material clearcoat")?;
     }
@@ -1063,6 +1064,26 @@ fn numbers(value: Option<&Value>, what: &str) -> Result<Vec<f32>> {
     let array =
         value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array of numbers")))?;
     array.iter().map(|item| number(Some(item), what)).collect()
+}
+
+fn clip_plane(value: Option<&Value>) -> Result<Option<Vec4>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let array = value.as_array().ok_or_else(|| Error::new("material clipPlane must be an array of four numbers"))?;
+    if array.len() != 4 {
+        for item in array {
+            number(Some(item), "material clipPlane")?;
+        }
+        return Err(Error::new(format!("material clipPlane needs four numbers, not {}", array.len())));
+    }
+    let raw = Vec4::new(
+        number(Some(&array[0]), "material clipPlane")?,
+        number(Some(&array[1]), "material clipPlane")?,
+        number(Some(&array[2]), "material clipPlane")?,
+        number(Some(&array[3]), "material clipPlane")?,
+    );
+    check_clip_plane(raw).map(Some)
 }
 
 fn vec3(value: Option<&Value>, what: &str) -> Result<Vec3> {

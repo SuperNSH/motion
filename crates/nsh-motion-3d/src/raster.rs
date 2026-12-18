@@ -277,6 +277,11 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
         uv += vertex.uv * weight;
         vertex_color += vertex.color * weight;
     }
+    if let Some(plane) = material.clip_plane
+        && plane.truncate().dot(world) + plane.w < 0.0
+    {
+        return None;
+    }
     let mut albedo = material.color.truncate() * vertex_color.truncate();
     let mut alpha = material.color.w * vertex_color.w;
     if let Some(texture) = &material.texture {

@@ -54,6 +54,7 @@ export type Material3D = {
   aoMap?: TextureSource3D;
   emissiveIntensity?: number;
   shadowCatcher?: number;
+  clipPlane?: [number, number, number, number] | null;
 };
 
 export type Instances3D = {
@@ -756,6 +757,21 @@ function optionalFinite(component: string, prop: string, value: number | null | 
   return value === undefined || value === null ? null : finite(component, prop, value);
 }
 
+function clipPlaneJson(component: string, value: unknown): [number, number, number, number] | null {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || value.length !== 4) {
+    throw new Error(`${component}: material clipPlane must be [nx, ny, nz, d], got ${JSON.stringify(value)}`);
+  }
+  const nx = finite(component, "material clipPlane", value[0]);
+  const ny = finite(component, "material clipPlane", value[1]);
+  const nz = finite(component, "material clipPlane", value[2]);
+  const d = finite(component, "material clipPlane", value[3]);
+  if (Math.hypot(nx, ny, nz) < 1e-6) {
+    throw new Error(`${component}: material clipPlane normal length must be at least 1e-6`);
+  }
+  return [nx, ny, nz, d];
+}
+
 function materialJson(component: string, material: Material3D | null | undefined): Record<string, unknown> | null {
   if (material === undefined || material === null) return null;
   const color = material.color === undefined || material.color === null ? null : colorInputJson(component, material.color as ColorInput3D);
@@ -781,6 +797,7 @@ function materialJson(component: string, material: Material3D | null | undefined
     aoMap: textureSourceJson(component, "material aoMap", material.aoMap),
     emissiveIntensity: optionalFinite(component, "material emissiveIntensity", material.emissiveIntensity),
     shadowCatcher: optionalFinite(component, "material shadowCatcher", material.shadowCatcher),
+    clipPlane: clipPlaneJson(component, material.clipPlane),
   };
 }
 

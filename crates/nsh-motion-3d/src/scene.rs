@@ -370,6 +370,7 @@ pub struct Material {
     pub shadow_catcher: Option<f32>,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
+    pub clip_plane: Option<Vec4>,
 }
 
 impl Default for Material {
@@ -396,6 +397,7 @@ impl Default for Material {
             shadow_catcher: None,
             cast_shadow: true,
             receive_shadow: true,
+            clip_plane: None,
         }
     }
 }
@@ -428,6 +430,17 @@ pub fn check_transform(matrix: &Mat4) -> Result<()> {
         return Err(Error::new("an object has a singular transform: its scale is zero on an axis"));
     }
     Ok(())
+}
+
+pub fn check_clip_plane(plane: Vec4) -> Result<Vec4> {
+    if !plane.is_finite() {
+        return Err(Error::new("material clipPlane must be finite numbers"));
+    }
+    let length = plane.truncate().length();
+    if length < 1e-6 {
+        return Err(Error::new("material clipPlane normal length must be at least 1e-6"));
+    }
+    Ok(plane / length)
 }
 
 pub fn srgb_to_linear(value: f32) -> f32 {

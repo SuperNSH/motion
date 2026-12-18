@@ -9,7 +9,8 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
-    Bloom, Camera, Light, LightKind, Material, Object, Scene, ToneMapping, check_transform, linear_to_srgb,
+    Bloom, Camera, Light, LightKind, Material, Object, Scene, ToneMapping, check_clip_plane, check_transform,
+    linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{DEFAULT_SIZE as DEFAULT_SHADOW_SIZE, ShadowMap};
@@ -202,20 +203,28 @@ fn ingest_mesh(
 fn ingest(object: &Object, eye: Vec3, materials: &mut Vec<Material>, triangles: &mut Vec<WTri>) -> Result<()> {
     match object {
         Object::Mesh { mesh, matrix, material } => {
+            let mut mat = material.clone();
+            if let Some(plane) = mat.clip_plane {
+                mat.clip_plane = Some(check_clip_plane(plane)?);
+            }
             let material_index = materials.len() as u32;
-            materials.push(material.clone());
-            ingest_mesh(mesh, matrix, material, material_index, Vec4::ONE, triangles)?;
+            materials.push(mat.clone());
+            ingest_mesh(mesh, matrix, &mat, material_index, Vec4::ONE, triangles)?;
         }
         Object::InstancedMesh { mesh, matrix, material, instances } => {
             check_transform(matrix)?;
             if instances.is_empty() {
                 return Ok(());
             }
+            let mut mat = material.clone();
+            if let Some(plane) = mat.clip_plane {
+                mat.clip_plane = Some(check_clip_plane(plane)?);
+            }
             let material_index = materials.len() as u32;
-            materials.push(material.clone());
+            materials.push(mat.clone());
             for inst in instances {
                 let combined = *matrix * inst.matrix;
-                ingest_mesh(mesh, &combined, material, material_index, inst.color, triangles)?;
+                ingest_mesh(mesh, &combined, &mat, material_index, inst.color, triangles)?;
             }
         }
         Object::Line { points, width, color, matrix } => {
@@ -290,8 +299,11 @@ pub(crate) fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 
 fn shadow_map(lights: &[Light], triangles: &[WTri], materials: &[Material], threads: usize) -> Option<ShadowMap> {
     let light = lights.iter().find(|light| light.kind == LightKind::Directional)?;
-    let casters: Vec<[Vec3; 3]> =
-        triangles.iter().filter(|tri| tri.casts_shadow).map(|tri| tri.vertices.map(|vertex| vertex.world)).collect();
+    let casters: Vec<([Vec3; 3], Option<Vec4>)> = triangles
+        .iter()
+        .filter(|tri| tri.casts_shadow)
+        .map(|tri| (tri.vertices.map(|vertex| vertex.world), materials[tri.material as usize].clip_plane))
+        .collect();
     if casters.is_empty() {
         return None;
     }
@@ -302,7 +314,7 @@ fn shadow_map(lights: &[Light], triangles: &[WTri], materials: &[Material], thre
             .iter()
             .filter(|tri| materials[tri.material as usize].shadow_catcher.is_some())
             .flat_map(|tri| tri.vertices.map(|vertex| vertex.world));
-        let bounds: Vec<Vec3> = casters.iter().flatten().copied().chain(catchers).collect();
+        let bounds: Vec<Vec3> = casters.iter().flat_map(|(verts, _)| verts.iter().copied()).chain(catchers).collect();
         let (low, high) = bounds.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| {
             (low.min(*point), high.max(*point))
         });

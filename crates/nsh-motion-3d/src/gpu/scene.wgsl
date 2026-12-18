@@ -35,6 +35,7 @@ struct Draw {
     uv_repeat_0: vec4f,
     uv_repeat_1: vec4f,
     flags: vec4u,
+    clip_plane: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -179,6 +180,41 @@ fn vs_shadow(vertex: VertexShadowIn) -> @builtin(position) vec4f {
 fn vs_shadow_instanced(vertex: VertexShadowIn, inst: InstanceIn) -> @builtin(position) vec4f {
     let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
     return frame.light_view_projection * model * vec4f(vertex.position, 1.0);
+}
+
+struct VertexShadowClipOut {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(perspective, centroid) world: vec3f,
+}
+
+@vertex
+fn vs_shadow_clip(vertex: VertexShadowIn) -> VertexShadowClipOut {
+    var out: VertexShadowClipOut;
+    let world = draw.model * vec4f(vertex.position, 1.0);
+    out.clip = frame.light_view_projection * world;
+    out.world = world.xyz;
+    return out;
+}
+
+@vertex
+fn vs_shadow_clip_instanced(vertex: VertexShadowIn, inst: InstanceIn) -> VertexShadowClipOut {
+    var out: VertexShadowClipOut;
+    let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
+    let world = model * vec4f(vertex.position, 1.0);
+    out.clip = frame.light_view_projection * world;
+    out.world = world.xyz;
+    return out;
+}
+
+fn clipped_by_plane(world: vec3f) -> bool {
+    return (draw.flags.w & 1024u) != 0u && dot(draw.clip_plane.xyz, world) + draw.clip_plane.w < 0.0;
+}
+
+@fragment
+fn fs_shadow_clip(input: VertexShadowClipOut) {
+    if clipped_by_plane(input.world) {
+        discard;
+    }
 }
 
 fn ggx(nh: f32, alpha2: f32) -> f32 {
@@ -766,12 +802,18 @@ fn shade_plain_no_coat(world: vec3f, normal: vec3f) -> vec4f {
 
 @fragment
 fn fs_plain_no_coat(input: VertexOutPlain) -> @location(0) vec4f {
+    if clipped_by_plane(input.world) {
+        discard;
+    }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     return shade_plain_no_coat(input.world, normal);
 }
 
 @fragment
 fn fs_plain_no_coat_double(input: VertexOutPlain, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    if clipped_by_plane(input.world) {
+        discard;
+    }
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
@@ -802,12 +844,18 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
 
 @fragment
 fn fs_plain(input: VertexOutPlain) -> @location(0) vec4f {
+    if clipped_by_plane(input.world) {
+        discard;
+    }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     return shade_plain(input.world, normal);
 }
 
 @fragment
 fn fs_plain_double(input: VertexOutPlain, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    if clipped_by_plane(input.world) {
+        discard;
+    }
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
@@ -818,12 +866,18 @@ fn fs_plain_double(input: VertexOutPlain, @builtin(front_facing) front_facing: b
 
 @fragment
 fn fs_opaque(input: VertexOut) -> @location(0) vec4f {
+    if clipped_by_plane(input.world) {
+        discard;
+    }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     return shade_opaque(input, normal);
 }
 
 @fragment
 fn fs_opaque_double(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    if clipped_by_plane(input.world) {
+        discard;
+    }
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
@@ -865,12 +919,18 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
 
 @fragment
 fn fs_transparent(input: VertexOut) -> @location(0) vec4f {
+    if clipped_by_plane(input.world) {
+        discard;
+    }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     return shade_transparent(input, normal);
 }
 
 @fragment
 fn fs_transparent_double(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    if clipped_by_plane(input.world) {
+        discard;
+    }
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
@@ -881,6 +941,9 @@ fn fs_transparent_double(input: VertexOut, @builtin(front_facing) front_facing: 
 
 @fragment
 fn fs_shadow_catcher(input: VertexOutShadow, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    if clipped_by_plane(input.world) {
+        discard;
+    }
     let double_sided = draw.flags.z != 0u;
     let mirrored = (draw.flags.w & 2u) != 0u;
     let back = front_facing == mirrored;
@@ -931,6 +994,9 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
         if all(edges >= vec3f(1.0)) {
             discard;
         }
+    }
+    if clipped_by_plane(input.world) {
+        discard;
     }
     if back && !double_sided {
         discard;
