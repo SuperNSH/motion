@@ -136,7 +136,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
             atan2(rotated.z, rotated.x) * (1.0 / (2.0 * PI)) + 0.5,
             acos(clamp(rotated.y, -1.0, 1.0)) * (1.0 / PI),
         );
-        let radiance = textureSampleLevel(env_map, env_sampler, sky_uv, 0.0).xyz * tone.env.z * tone.grade.x;
+        let radiance = textureSampleLevel(env_map, env_sampler, sky_uv, tone.env.w).xyz * tone.env.z * tone.grade.x;
         rgb += tone_map(radiance) * (1.0 - alpha);
         alpha = 1.0;
     }

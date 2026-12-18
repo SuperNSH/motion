@@ -51,6 +51,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
     }
+    scene.check_sky()?;
     let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
     let lighting = Lighting::new(
         &scene.lights,
@@ -90,10 +91,16 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         sky: scene
             .background_environment
             .then(|| {
-                scene
-                    .env_map
-                    .clone()
-                    .map(|map| SkyBackdrop::new(map, &camera, (width, height), scene.env_rotation, scene.env_intensity))
+                scene.env_map.clone().map(|map| {
+                    SkyBackdrop::new(
+                        map,
+                        &camera,
+                        (width, height),
+                        scene.sky_rotation(),
+                        scene.env_intensity,
+                        scene.sky_level(),
+                    )
+                })
             })
             .flatten(),
     };
@@ -110,6 +117,7 @@ struct SkyBackdrop {
     env_cos: f32,
     env_sin: f32,
     intensity: f32,
+    level: f32,
 }
 
 pub(crate) fn camera_basis(camera: &Camera) -> (Vec3, Vec3, Vec3) {
@@ -119,7 +127,7 @@ pub(crate) fn camera_basis(camera: &Camera) -> (Vec3, Vec3, Vec3) {
 }
 
 impl SkyBackdrop {
-    fn new(map: Arc<EnvMap>, camera: &Camera, size: (u32, u32), rotation: f32, intensity: f32) -> Self {
+    fn new(map: Arc<EnvMap>, camera: &Camera, size: (u32, u32), rotation: f32, intensity: f32, level: f32) -> Self {
         let (forward, right, up) = camera_basis(camera);
         let half_tangent = (camera.fov_y_degrees.to_radians() * 0.5).tan();
         Self {
@@ -132,6 +140,7 @@ impl SkyBackdrop {
             env_cos: rotation.cos(),
             env_sin: rotation.sin(),
             intensity: intensity.max(0.0),
+            level,
         }
     }
 
@@ -148,7 +157,7 @@ impl SkyBackdrop {
             direction.y,
             direction.x * self.env_sin + direction.z * self.env_cos,
         );
-        self.map.sample(rotated, 0.0) * self.intensity
+        self.map.sample(rotated, self.level) * self.intensity
     }
 }
 
