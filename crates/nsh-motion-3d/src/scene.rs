@@ -752,6 +752,67 @@ impl Dof {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct PostFx {
+    pub vignette: f32,
+    pub chromatic_aberration: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub grain: f32,
+    pub grain_seed: u32,
+}
+
+impl Default for PostFx {
+    fn default() -> Self {
+        Self { vignette: 0.0, chromatic_aberration: 0.0, saturation: 1.0, contrast: 1.0, grain: 0.0, grain_seed: 0 }
+    }
+}
+
+impl PostFx {
+    pub(crate) fn check(&self) -> Result<()> {
+        if !(self.vignette.is_finite() && (0.0..=1.0).contains(&self.vignette)) {
+            return Err(Error::new(format!(
+                "Scene3D: post vignette must be finite and from 0 to 1, not {}",
+                self.vignette
+            )));
+        }
+        if !(self.chromatic_aberration.is_finite() && (0.0..=0.05).contains(&self.chromatic_aberration)) {
+            return Err(Error::new(format!(
+                "Scene3D: post chromaticAberration must be finite and from 0 to 0.05, not {}",
+                self.chromatic_aberration
+            )));
+        }
+        if !(self.saturation.is_finite() && (0.0..=3.0).contains(&self.saturation)) {
+            return Err(Error::new(format!(
+                "Scene3D: post saturation must be finite and from 0 to 3, not {}",
+                self.saturation
+            )));
+        }
+        if !(self.contrast.is_finite() && (0.0..=3.0).contains(&self.contrast)) {
+            return Err(Error::new(format!(
+                "Scene3D: post contrast must be finite and from 0 to 3, not {}",
+                self.contrast
+            )));
+        }
+        if !(self.grain.is_finite() && (0.0..=0.5).contains(&self.grain)) {
+            return Err(Error::new(format!(
+                "Scene3D: post grain must be finite and from 0 to 0.5, not {}",
+                self.grain
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.vignette > 0.0
+            || self.chromatic_aberration > 0.0
+            || self.saturation != 1.0
+            || self.contrast != 1.0
+            || self.grain > 0.0
+    }
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Scene {
@@ -772,6 +833,7 @@ pub struct Scene {
     pub bloom: Option<Bloom>,
     pub ssao: Option<Ssao>,
     pub dof: Option<Dof>,
+    pub post: Option<PostFx>,
 }
 
 impl Default for Scene {
@@ -794,6 +856,7 @@ impl Default for Scene {
             bloom: None,
             ssao: None,
             dof: None,
+            post: None,
         }
     }
 }

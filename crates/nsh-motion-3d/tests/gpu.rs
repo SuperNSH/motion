@@ -5,9 +5,9 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::gpu::{GpuRenderer, render_gpu};
 use nsh_motion_3d::{
-    AlphaMode, Blending, Bloom, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object,
-    Result, Scene, Dof, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, primitive,
-    render, srgb_color, text_mesh,
+    AlphaMode, Blending, Bloom, Dof, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object,
+    PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh,
+    primitive, render, srgb_color, text_mesh,
 };
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -1402,5 +1402,103 @@ fn dof_matches_cpu_across_antialias_ortho_bloom_and_reuses_lane_cleanly() -> Res
     let invalid = make_dof_scene(1, None, Some(make_dof_const(-1.0, 0.05, 0.02)), None)?;
     let err = renderer.encode_and_submit(&invalid, 32, 32).expect_err("GPU rejects invalid dof");
     assert!(err.message().contains("dof") && err.message().contains("Scene3D"), "{}", err.message());
+    Ok(())
+}
+
+#[test]
+fn post_matches_cpu_with_high_parity_and_reuses_lane_cleanly() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let make_post_const = |vignette: f32, ca: f32, saturation: f32, contrast: f32, grain: f32, seed: u32| {
+        let mut p = PostFx::default();
+        p.vignette = vignette;
+        p.chromatic_aberration = ca;
+        p.saturation = saturation;
+        p.contrast = contrast;
+        p.grain = grain;
+        p.grain_seed = seed;
+        p
+    };
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let cases = [
+        ("vignette", make_post_const(0.75, 0.0, 1.0, 1.0, 0.0, 0)),
+        ("chromatic_aberration", make_post_const(0.0, 0.035, 1.0, 1.0, 0.0, 0)),
+        ("saturation_zero", make_post_const(0.0, 0.0, 0.0, 1.0, 0.0, 0)),
+        ("contrast_high", make_post_const(0.0, 0.0, 1.0, 1.8, 0.0, 0)),
+        ("grain", make_post_const(0.0, 0.0, 1.0, 1.0, 0.12, 42)),
+        ("combined", make_post_const(0.55, 0.025, 1.35, 1.25, 0.06, 17)),
+    ];
+    for (label, post) in cases {
+        let mut scene1 = pbr_scene(1)?;
+        scene1.post = Some(post);
+        let cpu1 = render(&scene1, 200, 150, 4)?;
+        let gpu1 = renderer.encode_and_submit(&scene1, 200, 150)?.read(&device, &queue)?;
+        let (db1, ssim1) = (psnr(&cpu1.rgba, &gpu1.rgba), ssim(&cpu1.rgba, &gpu1.rgba, 200, 150));
+        eprintln!("post {label} (aa=1) parity: {db1:.2} dB, SSIM {ssim1:.5}");
+        assert!(db1 >= 45.0 && ssim1 >= 0.99, "post {label} (aa=1) parity: {db1:.2} dB, SSIM {ssim1:.5}");
+
+        let mut scene2 = pbr_scene(2)?;
+        scene2.post = Some(post);
+        let cpu2 = render(&scene2, 200, 150, 4)?;
+        let gpu2 = renderer.encode_and_submit(&scene2, 200, 150)?.read(&device, &queue)?;
+        let (db2, ssim2) = (psnr(&cpu2.rgba, &gpu2.rgba), ssim(&cpu2.rgba, &gpu2.rgba, 200, 150));
+        eprintln!("post {label} (aa=2) parity: {db2:.2} dB, SSIM {ssim2:.5}");
+        assert!(db2 >= 33.0 && ssim2 >= 0.99, "post {label} (aa=2) parity: {db2:.2} dB, SSIM {ssim2:.5}");
+    }
+
+    let mut mono_scene = Scene::default();
+    mono_scene.environment = Environment::None;
+    mono_scene.tone_mapping = ToneMapping::Linear;
+    mono_scene.antialias = 1;
+    let mut orange = material(Vec4::new(0.95, 0.4, 0.1, 1.0), 0.0, 1.0);
+    orange.unlit = true;
+    mono_scene.objects = vec![mesh("plane", &[10.0, 10.0], Mat4::IDENTITY, orange)?];
+    mono_scene.post = Some(make_post_const(0.0, 0.0, 0.0, 1.0, 0.0, 0));
+    let mono_gpu = renderer.encode_and_submit(&mono_scene, 64, 64)?.read(&device, &queue)?;
+    for px in mono_gpu.rgba.as_chunks::<4>().0 {
+        assert!(px[0] == px[1] && px[1] == px[2], "GPU saturation=0 yields monochrome R==G==B: {px:?}");
+    }
+
+    let base_scene = pbr_scene(2)?;
+    let mut default_scene = pbr_scene(2)?;
+    default_scene.post = Some(PostFx::default());
+    let base_gpu = renderer.encode_and_submit(&base_scene, 120, 90)?.read(&device, &queue)?;
+    let default_gpu = renderer.encode_and_submit(&default_scene, 120, 90)?.read(&device, &queue)?;
+    assert_eq!(base_gpu.rgba, default_gpu.rgba, "GPU PostFx::default() matches None bit-identically");
+
+    let mut on_scene = pbr_scene(2)?;
+    on_scene.post = Some(make_post_const(0.5, 0.02, 1.2, 1.3, 0.08, 9));
+    let on = Arc::new(on_scene);
+    let on_a = renderer.encode_and_submit(&on, 120, 90)?.read(&device, &queue)?;
+    let _off_mid = renderer.encode_and_submit(&base_scene, 120, 90)?.read(&device, &queue)?;
+    let on_b = renderer.encode_and_submit(&on, 120, 90)?.read(&device, &queue)?;
+    assert_eq!(on_a.rgba, on_b.rgba, "toggling post off and back on reuses lane cleanly");
+
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (renderer, on, device, queue) = (renderer.clone(), on.clone(), &device, &queue);
+                scope.spawn(move || {
+                    blake3::hash(
+                        &renderer
+                            .encode_and_submit(&on, 120, 90)
+                            .expect("encodes")
+                            .read(device, queue)
+                            .expect("read")
+                            .rgba,
+                    )
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("thread")).collect()
+    });
+    let expected_hash = blake3::hash(&on_a.rgba);
+    assert!(hashes.iter().all(|h| *h == expected_hash), "GPU post 1T == 4T deterministic");
+
+    let mut invalid = pbr_scene(1)?;
+    invalid.post = Some(make_post_const(1.5, 0.0, 1.0, 1.0, 0.0, 0));
+    let err = renderer.encode_and_submit(&invalid, 32, 32).expect_err("GPU rejects invalid post");
+    assert!(err.message().contains("post") && err.message().contains("Scene3D"), "{}", err.message());
     Ok(())
 }

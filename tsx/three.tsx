@@ -145,6 +145,7 @@ export type Scene3DDesc = {
   bloom?: Bloom3D | null;
   ssao?: Ssao3D | boolean | null;
   dof?: Dof3D | null;
+  post?: PostFx3D | null;
   lights?: LightDesc3D[];
   objects?: ObjectDesc3D[];
 };
@@ -171,6 +172,14 @@ export type Bloom3D = { threshold?: number; intensity?: number; radius?: number 
 
 export type Ssao3D = { radius?: number; intensity?: number; bias?: number };
 export type Dof3D = { focusDistance?: number; aperture?: number; maxBlur?: number };
+export type PostFx3D = {
+  vignette?: number;
+  chromaticAberration?: number;
+  saturation?: number;
+  contrast?: number;
+  grain?: number;
+  grainSeed?: number;
+};
 
 export type ShadowFlags3D = { castShadow?: boolean; receiveShadow?: boolean };
 
@@ -190,6 +199,7 @@ export type Scene3DProps = {
   bloom?: Bloom3D;
   ssao?: Value<Ssao3D | boolean | null>;
   dof?: Value<Dof3D | null>;
+  post?: Value<PostFx3D | null>;
   children?: unknown;
 };
 
@@ -817,6 +827,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     bloom: desc.bloom === null ? null : bloomJson(component, desc.bloom),
     ssao: ssaoJson(component, desc.ssao),
     dof: desc.dof === null ? null : dofJson(component, desc.dof),
+    post: desc.post === null ? null : postJson(component, desc.post),
     lights,
     objects,
   };
@@ -935,6 +946,31 @@ function dofJson(component: string, dof: Dof3D | null | undefined): Record<strin
   };
 }
 
+function postJson(component: string, post: PostFx3D | null | undefined): Record<string, unknown> | null {
+  if (post === undefined || post === null) return null;
+  if (typeof post !== "object" || Array.isArray(post)) {
+    throw new Error(`${component}: post must be an object`);
+  }
+  const grainSeed =
+    post.grainSeed === undefined || post.grainSeed === null
+      ? null
+      : (() => {
+          const seed = finite(component, "post grainSeed", post.grainSeed);
+          if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) {
+            throw new Error(`${component}: post grainSeed must be a whole number from 0 to 4294967295, got ${seed}`);
+          }
+          return seed;
+        })();
+  return {
+    vignette: optionalFinite(component, "post vignette", post.vignette),
+    chromaticAberration: optionalFinite(component, "post chromaticAberration", post.chromaticAberration),
+    saturation: optionalFinite(component, "post saturation", post.saturation),
+    contrast: optionalFinite(component, "post contrast", post.contrast),
+    grain: optionalFinite(component, "post grain", post.grain),
+    grainSeed,
+  };
+}
+
 function collector(bump: () => void): { collector: Collector; emitters: Emit[] } {
   const emitters: Emit[] = [];
   return {
@@ -1009,10 +1045,11 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
       props.envRotation === undefined ? "" : `"envRotation":${finite(component, "envRotation", read(props.envRotation))},`;
     const ssao = `"ssao":${JSON.stringify(ssaoJson(component, read(props.ssao)))},`;
     const dof = props.dof === undefined ? "" : `"dof":${JSON.stringify(dofJson(component, read(props.dof)))},`;
+    const post = props.post === undefined ? "" : `"post":${JSON.stringify(postJson(component, read(props.post)))},`;
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects);
-    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${ssao}${dof}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${ssao}${dof}${post}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   const description = computed(describe);
   const source = signal("");
