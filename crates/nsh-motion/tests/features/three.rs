@@ -474,3 +474,27 @@ fn an_animated_gltf_renders_with_cpu_gpu_parity_and_determinism() {
     assert_eq!(one.lines().count(), 4);
     assert_eq!(one, hashes(4), "the animated clip is 1T == 4T");
 }
+
+#[test]
+fn platonic_solids_catmull_rom_and_fit_camera_render_with_cpu_gpu_parity_and_determinism() {
+    let (_w, cpu) = still_with_renderer("platonic_spline.tsx", Renderer::Cpu).expect("CPU renders platonic_spline");
+    let red_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 140 && p[1] < 80 && p[2] < 80).count();
+    let green_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[1] > 120 && p[0] < 90 && p[2] < 100).count();
+    let blue_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[2] > 140 && p[0] < 90 && p[1] < 140).count();
+    let amber_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 140 && p[1] > 90 && p[2] < 80).count();
+    assert!(red_hits > 100, "tetrahedron rendered red pixels: {red_hits}");
+    assert!(green_hits > 100, "octahedron rendered green pixels: {green_hits}");
+    assert!(blue_hits > 100, "dodecahedron rendered blue pixels: {blue_hits}");
+    assert!(amber_hits > 80, "catmullRom3 tube rendered amber pixels: {amber_hits}");
+
+    if let Ok((_, gpu)) = still_with_renderer("platonic_spline.tsx", Renderer::Gpu) {
+        let db = psnr(&cpu, &gpu);
+        assert!(db >= 35.0, "platonic_spline GPU matches CPU: {db:.2} dB");
+    } else if cfg!(target_os = "macos") {
+        panic!("a Mac has a Metal GPU");
+    }
+
+    let one = video_hashes("platonic_spline.tsx", "platonic-spin", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("platonic_spline.tsx", "platonic-spin", 4), "platonic_spline 1T == 4T");
+}

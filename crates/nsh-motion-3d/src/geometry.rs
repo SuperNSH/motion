@@ -78,6 +78,9 @@ pub fn primitive(kind: &str, args: &[f32]) -> Result<Mesh> {
         "capsule" => capsule(args.positive(0, 0.4)?, args.positive(1, 1.0)?),
         "torus" => torus(args.positive(0, 1.0)?, args.positive(1, 0.35)?),
         "icosahedron" => icosahedron(args.positive(0, 1.0)?, args.detail(1)?),
+        "tetrahedron" => tetrahedron(args.positive(0, 1.0)?, args.detail(1)?),
+        "octahedron" => octahedron(args.positive(0, 1.0)?, args.detail(1)?),
+        "dodecahedron" => dodecahedron(args.positive(0, 1.0)?, args.detail(1)?),
         "torusKnot" => torus_knot(&args)?,
         "ring" => ring(args.non_negative(0, 0.5)?, args.positive(1, 1.0)?, args.count(2, 32)?)?,
         other => return Err(Error::new(format!("unknown geometry \"{other}\""))),
@@ -730,6 +733,109 @@ fn knot_frames(curve: &impl Fn(f32) -> Vec3, rings: u32) -> Vec<[Vec3; 3]> {
         .collect()
 }
 
+fn subdivided_polyhedron(mut triangles: Vec<[Vec3; 3]>, radius: f32, detail: u32) -> Mesh {
+    for _ in 0..detail.min(4) {
+        triangles = triangles
+            .iter()
+            .flat_map(|[a, b, c]| {
+                let ab = ((*a + *b) / 2.0).normalize();
+                let bc = ((*b + *c) / 2.0).normalize();
+                let ca = ((*c + *a) / 2.0).normalize();
+                [[*a, ab, ca], [ab, *b, bc], [ca, bc, *c], [ab, bc, ca]]
+            })
+            .collect();
+    }
+    let mut mesh = Mesh::default();
+    for [a, b, c] in triangles {
+        let (a, b, c) = (a * radius, b * radius, c * radius);
+        let mut normal = (b - a).cross(c - a).normalize();
+        let (b, c) = if normal.dot(a + b + c) < 0.0 {
+            normal = -normal;
+            (c, b)
+        } else {
+            (b, c)
+        };
+        let base = mesh.positions.len() as u32;
+        mesh.positions.extend([a, b, c]);
+        mesh.normals.extend([normal; 3]);
+        mesh.uvs.extend(seam_free([sphere_uv(a), sphere_uv(b), sphere_uv(c)]));
+        mesh.indices.extend([base, base + 1, base + 2]);
+    }
+    mesh
+}
+
+fn tetrahedron(radius: f32, detail: u32) -> Mesh {
+    let vertices =
+        [Vec3::new(1.0, 1.0, 1.0), Vec3::new(-1.0, -1.0, 1.0), Vec3::new(-1.0, 1.0, -1.0), Vec3::new(1.0, -1.0, -1.0)]
+            .map(Vec3::normalize);
+    const FACES: [[usize; 3]; 4] = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    let triangles = FACES.iter().map(|face| face.map(|index| vertices[index])).collect();
+    subdivided_polyhedron(triangles, radius, detail)
+}
+
+fn octahedron(radius: f32, detail: u32) -> Mesh {
+    let vertices = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 0.0, -1.0),
+    ];
+    const FACES: [[usize; 3]; 8] =
+        [[0, 2, 4], [4, 2, 1], [1, 2, 5], [5, 2, 0], [0, 4, 3], [4, 1, 3], [1, 5, 3], [5, 0, 3]];
+    let triangles = FACES.iter().map(|face| face.map(|index| vertices[index])).collect();
+    subdivided_polyhedron(triangles, radius, detail)
+}
+
+fn dodecahedron(radius: f32, detail: u32) -> Mesh {
+    let t = (1.0 + 5f32.sqrt()) / 2.0;
+    let r = 1.0 / t;
+    let vertices = [
+        Vec3::new(-1.0, -1.0, -1.0),
+        Vec3::new(-1.0, -1.0, 1.0),
+        Vec3::new(-1.0, 1.0, -1.0),
+        Vec3::new(-1.0, 1.0, 1.0),
+        Vec3::new(1.0, -1.0, -1.0),
+        Vec3::new(1.0, -1.0, 1.0),
+        Vec3::new(1.0, 1.0, -1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(0.0, -r, -t),
+        Vec3::new(0.0, -r, t),
+        Vec3::new(0.0, r, -t),
+        Vec3::new(0.0, r, t),
+        Vec3::new(-r, -t, 0.0),
+        Vec3::new(-r, t, 0.0),
+        Vec3::new(r, -t, 0.0),
+        Vec3::new(r, t, 0.0),
+        Vec3::new(-t, 0.0, -r),
+        Vec3::new(t, 0.0, -r),
+        Vec3::new(-t, 0.0, r),
+        Vec3::new(t, 0.0, r),
+    ]
+    .map(Vec3::normalize);
+    const PENTAGONS: [[usize; 5]; 12] = [
+        [3, 11, 7, 15, 13],
+        [6, 10, 2, 13, 15],
+        [1, 12, 14, 5, 9],
+        [0, 8, 4, 14, 12],
+        [7, 19, 17, 6, 15],
+        [5, 14, 4, 17, 19],
+        [2, 16, 18, 3, 13],
+        [1, 18, 16, 0, 12],
+        [7, 11, 9, 5, 19],
+        [3, 18, 1, 9, 11],
+        [6, 17, 4, 8, 10],
+        [2, 10, 8, 0, 16],
+    ];
+    let triangles = PENTAGONS
+        .iter()
+        .flat_map(|&[a, b, c, d, e]| [[a, b, c], [a, c, d], [a, d, e]])
+        .map(|face| face.map(|index| vertices[index]))
+        .collect();
+    subdivided_polyhedron(triangles, radius, detail)
+}
+
 fn icosahedron(radius: f32, detail: u32) -> Mesh {
     let t = (1.0 + 5f32.sqrt()) / 2.0;
     let vertices = [
@@ -769,35 +875,8 @@ fn icosahedron(radius: f32, detail: u32) -> Mesh {
         [8, 6, 7],
         [9, 8, 1],
     ];
-    let mut triangles: Vec<[Vec3; 3]> = FACES.iter().map(|face| face.map(|index| vertices[index])).collect();
-    for _ in 0..detail.min(4) {
-        triangles = triangles
-            .iter()
-            .flat_map(|[a, b, c]| {
-                let ab = ((*a + *b) / 2.0).normalize();
-                let bc = ((*b + *c) / 2.0).normalize();
-                let ca = ((*c + *a) / 2.0).normalize();
-                [[*a, ab, ca], [ab, *b, bc], [ca, bc, *c], [ab, bc, ca]]
-            })
-            .collect();
-    }
-    let mut mesh = Mesh::default();
-    for [a, b, c] in triangles {
-        let (a, b, c) = (a * radius, b * radius, c * radius);
-        let mut normal = (b - a).cross(c - a).normalize();
-        let (b, c) = if normal.dot(a + b + c) < 0.0 {
-            normal = -normal;
-            (c, b)
-        } else {
-            (b, c)
-        };
-        let base = mesh.positions.len() as u32;
-        mesh.positions.extend([a, b, c]);
-        mesh.normals.extend([normal; 3]);
-        mesh.uvs.extend(seam_free([sphere_uv(a), sphere_uv(b), sphere_uv(c)]));
-        mesh.indices.extend([base, base + 1, base + 2]);
-    }
-    mesh
+    let triangles = FACES.iter().map(|face| face.map(|index| vertices[index])).collect();
+    subdivided_polyhedron(triangles, radius, detail)
 }
 
 fn sphere_uv(point: Vec3) -> Vec2 {
@@ -850,13 +929,16 @@ mod tests {
 
     #[test]
     fn every_closed_shape_winds_its_front_faces_outward() {
-        let shapes: [(&str, &[f32]); 7] = [
+        let shapes: [(&str, &[f32]); 10] = [
             ("box", &[1.0, 1.0, 1.0]),
             ("sphere", &[1.0]),
             ("cylinder", &[0.5, 1.0]),
             ("cone", &[0.5, 1.0]),
             ("capsule", &[0.4, 1.0]),
             ("icosahedron", &[1.0, 1.0]),
+            ("tetrahedron", &[1.0, 1.0]),
+            ("octahedron", &[1.0, 1.0]),
+            ("dodecahedron", &[1.0, 1.0]),
             ("torusKnot", &[0.9, 0.3, 2.0, 3.0, 0.1]),
         ];
         for (name, args) in shapes {
@@ -933,5 +1015,45 @@ mod tests {
         let stride = 9usize;
         let closure = closed_tube.normals[0].dot(closed_tube.normals[32 * stride]);
         assert!(closure > 0.99, "closed tube frame closes smoothly: {closure}");
+    }
+
+    #[test]
+    fn platonic_solids_have_exact_counts_radii_outward_normals_and_subdivision() {
+        let cases = [("tetrahedron", 4usize), ("octahedron", 8usize), ("dodecahedron", 36usize)];
+        for (name, base_tris) in cases {
+            let radius = 1.75f32;
+            for detail in [0u32, 1, 2] {
+                let mesh = primitive(name, &[radius, detail as f32]).expect(name);
+                mesh.check().expect("valid mesh");
+                let expected_tris = base_tris * 4usize.pow(detail);
+                assert_eq!(mesh.triangle_count(), expected_tris, "{name} detail {detail} triangles");
+                for p in &mesh.positions {
+                    assert!((p.length() - radius).abs() < 1e-4, "{name} vertex radius {} != {radius}", p.length());
+                }
+                for (n, uv) in mesh.normals.iter().zip(&mesh.uvs) {
+                    assert!((n.length() - 1.0).abs() < 1e-4, "{name} normal not unit: {n:?}");
+                    assert!(uv.is_finite(), "{name} uv not finite: {uv:?}");
+                }
+                let mut signed_volume = 0.0f32;
+                for tri in mesh.indices.as_chunks::<3>().0 {
+                    let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| mesh.positions[i as usize]);
+                    let face = (b - a).cross(c - a);
+                    signed_volume += a.dot(face) / 6.0;
+                    let centroid = (a + b + c) / 3.0;
+                    let normal = mesh.normals[tri[0] as usize];
+                    assert!(normal.dot(centroid) > 0.0, "{name} detail {detail} inward normal");
+                    assert!(face.dot(normal) > 0.0, "{name} detail {detail} inward winding");
+                }
+                assert!(signed_volume > 0.0, "{name} detail {detail} positive volume {signed_volume}");
+            }
+            let default_mesh = primitive(name, &[]).expect("default args");
+            assert_eq!(default_mesh.triangle_count(), base_tris);
+            assert!((default_mesh.positions[0].length() - 1.0).abs() < 1e-4);
+            assert!(primitive(name, &[0.0, 0.0]).is_err(), "{name} rejects zero radius");
+            assert!(primitive(name, &[-1.0, 0.0]).is_err(), "{name} rejects negative radius");
+            assert!(primitive(name, &[f32::NAN, 0.0]).is_err(), "{name} rejects NaN radius");
+            assert!(primitive(name, &[1.0, 5.0]).is_err(), "{name} rejects detail > 4");
+            assert!(primitive(name, &[1.0, 1.5]).is_err(), "{name} rejects fractional detail");
+        }
     }
 }
