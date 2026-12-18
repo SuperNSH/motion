@@ -283,6 +283,57 @@ fn nested_four_level_svg_and_sub_scene_matches_cpu_and_gpu_and_stays_determinist
 }
 
 #[test]
+fn an_hdri_environment_lights_the_scene_on_cpu_and_gpu_and_stays_deterministic() {
+    let (width, cpu) = still_with_renderer("hdri.tsx", nsh_motion::Renderer::Cpu).expect("CPU renders the HDRI scene");
+    assert_ne!(
+        pixel_at(width, &cpu, 4, 4),
+        [255, 0, 255, 255],
+        "background=\"environment\" paints the map, not the View"
+    );
+    assert_ne!(pixel_at(width, &cpu, 236, 176), [255, 0, 255, 255], "the backdrop covers the whole frame");
+    assert!(
+        pixel_at(width, &cpu, 4, 4)[2] > pixel_at(width, &cpu, 4, 176)[2],
+        "the backdrop is brighter above than below"
+    );
+    let (_, clear) = still_of("hdri.tsx", Some(json!({ "clear": true })), 0).expect("renders without a backdrop");
+    assert_eq!(pixel_at(width, &clear, 4, 4), [255, 0, 255, 255], "a null background leaves the View showing");
+    let chrome = (20..100).flat_map(|y| (20..100).map(move |x| (x, y))).map(|(x, y)| pixel_at(width, &cpu, x, y)[0]);
+    assert!(chrome.clone().max().unwrap_or_default() > 240, "the polished sphere mirrors the map's sun");
+    assert!(chrome.min().unwrap_or_default() < 90, "and its dark floor");
+
+    if let Ok((_, gpu)) = still_with_renderer("hdri.tsx", nsh_motion::Renderer::Gpu) {
+        let db = psnr(&cpu, &gpu);
+        eprintln!("hdri GPU vs CPU: {db:.2} dB");
+        assert!(db >= 34.0, "HDRI scene GPU matches CPU: {db:.2} dB");
+    } else if cfg!(target_os = "macos") {
+        panic!("a Mac has a Metal GPU");
+    }
+
+    let one = video_hashes("hdri.tsx", "hdri-spin", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("hdri.tsx", "hdri-spin", 4), "HDRI 1T == 4T");
+    assert_ne!(
+        one.lines().next(),
+        one.lines().last(),
+        "the turning envRotation changes the reflections frame to frame"
+    );
+}
+
+#[test]
+fn a_missing_or_broken_environment_map_fails_the_render_naming_it() {
+    let error = still_of("hdri.tsx", Some(json!({ "src": "missing.hdr" })), 0).expect_err("there is no such map");
+    let message = error.to_string();
+    assert!(message.contains("Scene3D") && message.contains("missing.hdr"), "{message}");
+    use base64::Engine as _;
+    let truncated =
+        base64::engine::general_purpose::STANDARD.encode(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 64 +X 128\n\0\0");
+    let error = still_of("hdri.tsx", Some(json!({ "src": format!("data:image/vnd.radiance;base64,{truncated}") })), 0)
+        .expect_err("a truncated map fails");
+    let message = error.to_string();
+    assert!(message.contains("Scene3D") && message.contains("ends before"), "{message}");
+}
+
+#[test]
 fn cinema_3d_features_render_with_cpu_gpu_parity_and_determinism() {
     let (width, cpu) = still_with_renderer("cinema.tsx", nsh_motion::Renderer::Cpu).expect("CPU renders cinema");
     let expected_px = (180.0 / (2.0 * (4.8_f64.hypot(1.4)) * (22.5_f64.to_radians()).tan())).round() as usize;

@@ -119,7 +119,7 @@ export type ObjectDesc3D = ShadowFlags3D & {
 
 export type Scene3DDesc = {
   camera: Camera3D;
-  background?: ColorInput3D | null;
+  background?: ColorInput3D | "environment" | null;
   environment?: Environment3D;
   envIntensity?: number;
   envRotation?: number;
@@ -143,7 +143,7 @@ export type Camera3D = {
   far?: number;
 };
 
-export type Environment3D = "studio" | "sunset" | "night" | "none";
+export type Environment3D = "studio" | "sunset" | "night" | "none" | { src: string };
 
 export type ToneMapping3D = "aces" | "neutral" | "linear";
 
@@ -159,7 +159,7 @@ export type Scene3DProps = {
   width: number;
   height: number;
   camera: Value<Camera3D>;
-  background?: string;
+  background?: ColorInput3D | "environment" | null;
   environment?: Environment3D;
   envIntensity?: number;
   envRotation?: Value<number>;
@@ -581,12 +581,29 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
   throw new Error(`${component}: ${prop} must be a string or { src | svg | scene } object`);
 }
 
+function environmentValue(component: string, environment: Environment3D | undefined): Environment3D {
+  if (environment === undefined) return "studio";
+  if (typeof environment === "string") {
+    if (!ENVIRONMENTS.includes(environment)) {
+      throw new Error(`${component}: environment must be one of ${ENVIRONMENTS.join(", ")} or { src }, got ${environment}`);
+    }
+    return environment;
+  }
+  if (typeof environment !== "object" || environment === null || typeof environment.src !== "string" || environment.src === "") {
+    throw new Error(`${component}: environment must be a preset or { src }, got ${JSON.stringify(environment)}`);
+  }
+  return { src: environment.src };
+}
+
+function backgroundValue(component: string, background: ColorInput3D | "environment" | null | undefined): string | number[] | null {
+  if (background === undefined || background === null) return null;
+  if (background === "environment") return "environment";
+  return colorInputJson(component, background);
+}
+
 function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
   const component = "Scene3D";
-  const environment = desc.environment ?? "studio";
-  if (!ENVIRONMENTS.includes(environment)) {
-    throw new Error(`${component}: environment must be one of ${ENVIRONMENTS.join(", ")}, got ${environment}`);
-  }
+  const environment = environmentValue(component, desc.environment);
   const antialias = desc.antialias ?? 2;
   if (antialias !== 1 && antialias !== 2 && antialias !== 4) {
     throw new Error(`${component}: antialias must be 1, 2 or 4, got ${antialias}`);
@@ -681,7 +698,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
   });
   const out: Record<string, unknown> = {
     camera,
-    background: desc.background === undefined || desc.background === null ? null : colorInputJson(component, desc.background),
+    background: backgroundValue(component, desc.background),
     environment,
     envIntensity: finite(component, "envIntensity", desc.envIntensity ?? 1),
     shadows: Boolean(desc.shadows ?? false),
@@ -811,15 +828,12 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
   const describe = (): string => {
     void revision();
     if (staticFields === null) {
-      const environment = props.environment ?? "studio";
-      if (!ENVIRONMENTS.includes(environment)) {
-        throw new Error(`${component}: environment must be one of ${ENVIRONMENTS.join(", ")}, got ${environment}`);
-      }
+      const environment = environmentValue(component, props.environment);
       const antialias = props.antialias ?? 2;
       if (antialias !== 1 && antialias !== 2 && antialias !== 4) {
         throw new Error(`${component}: antialias must be 1, 2 or 4, got ${antialias}`);
       }
-      const background = props.background === undefined ? null : colorJson(component, props.background);
+      const background = backgroundValue(component, props.background);
       const envIntensity = finite(component, "envIntensity", props.envIntensity ?? 1);
       staticFields = `"background":${JSON.stringify(background)},"environment":${JSON.stringify(environment)},"envIntensity":${envIntensity},"shadows":${Boolean(props.shadows ?? false)},"antialias":${antialias},"toneMapping":${JSON.stringify(props.toneMapping ?? "aces")},"exposure":${finite(component, "exposure", props.exposure ?? 1)},"fog":${JSON.stringify(fogJson(component, props.fog))},"bloom":${JSON.stringify(bloomJson(component, props.bloom))}`;
     }
