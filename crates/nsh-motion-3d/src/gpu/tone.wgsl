@@ -139,6 +139,12 @@ fn fs_backdrop(@builtin(position) position: vec4f) -> @location(0) vec4f {
 }
 
 @fragment
+fn fs_accum(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = select(resolved_pixel(position), backdrop_pixel(position), tone.info.x == 2u);
+    return pixel * tone.grade.z;
+}
+
+@fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let factor = tone.info.y;
     let rad_size = vec2f(textureDimensions(radiance));

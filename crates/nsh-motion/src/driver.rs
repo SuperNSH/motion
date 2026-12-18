@@ -330,6 +330,28 @@ impl<M: TextEngine + 'static> Driver<M> {
                 lock(&three_state).errors.push("Scene3D: missing scene id".to_owned());
                 return;
             };
+            if let Some(scenes_val) = data.get("scenes") {
+                let Some(array) = scenes_val.as_array() else {
+                    lock(&three_state)
+                        .errors
+                        .push("Scene3D: motionBlur scenes must be an array of JSON strings".to_owned());
+                    return;
+                };
+                let mut scenes = Vec::with_capacity(array.len());
+                for item in array {
+                    let Some(scene) = item.as_str() else {
+                        lock(&three_state)
+                            .errors
+                            .push("Scene3D: the scene must be the JSON text of a scene".to_owned());
+                        return;
+                    };
+                    scenes.push(scene);
+                }
+                if let Err(error) = three.store_slot_scenes(id, &scenes) {
+                    lock(&three_state).errors.push(error.to_string());
+                }
+                return;
+            }
             let Some(scene) = data.get("scene").and_then(Value::as_str) else {
                 lock(&three_state).errors.push("Scene3D: the scene must be the JSON text of a scene".to_owned());
                 return;

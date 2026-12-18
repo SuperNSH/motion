@@ -13,8 +13,8 @@ use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
     Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR, MIN_IOR, Material, Mesh,
-    Object, PostFx, Scene, Ssao, Texture, ToneMapping, check_clip_plane, check_points, check_reflector, check_sprite,
-    check_transform, rect_area_basis, srgb_color,
+    MotionBlur, Object, PostFx, Scene, Ssao, Texture, ToneMapping, check_clip_plane, check_points, check_reflector,
+    check_sprite, check_transform, rect_area_basis, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -107,6 +107,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         ssao: ssao(root.get("ssao")).map_err(scene_error)?,
         dof: dof(root.get("dof")).map_err(scene_error)?,
         post: post(root.get("post")).map_err(scene_error)?,
+        motion_blur: motion_blur(root.get("motionBlur")).map_err(scene_error)?,
         ..Scene::default()
     };
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
@@ -1385,6 +1386,21 @@ fn post(value: Option<&Value>) -> Result<Option<PostFx>> {
         })?;
     }
     Ok(Some(post))
+}
+
+fn motion_blur(value: Option<&Value>) -> Result<Option<MotionBlur>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let fields = object(value, "motionBlur")?;
+    let mut blur = MotionBlur::default();
+    if let Some(value) = fields.get("samples").filter(|value| !value.is_null()) {
+        blur.samples = u32_range(Some(value), "motionBlur samples", 1, MotionBlur::MAX_SAMPLES)?;
+    }
+    if let Some(value) = fields.get("shutterAngle").filter(|value| !value.is_null()) {
+        blur.shutter_angle = ranged(Some(value), "motionBlur shutterAngle", 0.0, 360.0)?;
+    }
+    Ok(Some(blur))
 }
 
 fn antialias(value: Option<&Value>) -> Result<u32> {

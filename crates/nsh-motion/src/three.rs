@@ -33,6 +33,7 @@ const MAX_SVG_TEXTURES: usize = 64;
 const MAX_SCENE_TEXTURES: usize = 32;
 const MAX_TEXTURE_CACHE_BYTES: usize = 256 << 20;
 const MAX_NESTING_DEPTH: u8 = 6;
+const MAX_MOTION_BLUR_SAMPLES: usize = nsh_motion_3d::MotionBlur::MAX_SAMPLES as usize;
 const FIRST_PRUNE: usize = 16;
 
 pub(crate) type Outline = Arc<[Vec<Vec2>]>;
@@ -46,34 +47,66 @@ struct GpuPictures {
     prune_at: usize,
 }
 
+#[derive(Clone)]
+enum StoredScene {
+    Single(Arc<str>),
+    Multi(Arc<[Arc<str>]>),
+}
+
 struct LazyScene {
-    description: Arc<str>,
+    stored: StoredScene,
     assets: Arc<SceneAssets>,
-    parsed_cpu: OnceLock<Result<Arc<Scene>, String>>,
-    parsed_gpu: OnceLock<Result<Arc<Scene>, String>>,
+    parsed_cpu: OnceLock<Result<Arc<[Arc<Scene>]>, String>>,
+    parsed_gpu: OnceLock<Result<Arc<[Arc<Scene>]>, String>>,
 }
 
 impl LazyScene {
-    fn new(description: Arc<str>, assets: Arc<SceneAssets>) -> Self {
-        Self { description, assets, parsed_cpu: OnceLock::new(), parsed_gpu: OnceLock::new() }
+    fn new(stored: StoredScene, assets: Arc<SceneAssets>) -> Self {
+        Self { stored, assets, parsed_cpu: OnceLock::new(), parsed_gpu: OnceLock::new() }
     }
 
-    fn get(&self, gpu: Option<&SharedGpuContext>) -> Result<Arc<Scene>, String> {
+    fn get(&self, gpu: Option<&SharedGpuContext>) -> Result<Arc<[Arc<Scene>]>, String> {
         let cell = if gpu.is_some() { &self.parsed_gpu } else { &self.parsed_cpu };
-        cell.get_or_init(|| {
-            let mut loader = SharedLoader { assets: &self.assets, gpu, depth: 0, max_subtree_depth: 0 };
-            nsh_motion_3d::parse_scene(&self.description, &mut loader)
-                .map(Arc::new)
-                .map_err(|error| error.message().to_owned())
-        })
-        .clone()
+        cell.get_or_init(|| parse_stored(&self.stored, &self.assets, gpu)).clone()
     }
 
-    fn get_prepared_gpu(&self) -> Result<Arc<Scene>, String> {
+    fn get_prepared_gpu(&self) -> Result<Arc<[Arc<Scene>]>, String> {
         self.parsed_gpu
             .get()
             .ok_or_else(|| "Scene3D: GPU scene was not prepared before paint; call prepare_list first".to_owned())?
             .clone()
+    }
+}
+
+fn parse_stored(
+    stored: &StoredScene,
+    assets: &Arc<SceneAssets>,
+    gpu: Option<&SharedGpuContext>,
+) -> Result<Arc<[Arc<Scene>]>, String> {
+    let mut loader = SharedLoader { assets, gpu, depth: 0, max_subtree_depth: 0 };
+    match stored {
+        StoredScene::Single(description) => {
+            let scene = nsh_motion_3d::parse_scene(description, &mut loader)
+                .map(Arc::new)
+                .map_err(|error| error.message().to_owned())?;
+            Ok(Arc::from([scene]))
+        }
+        StoredScene::Multi(descriptions) => {
+            let mut parsed_cache: FxHashMap<&str, Arc<Scene>> = FxHashMap::default();
+            let mut scenes = Vec::with_capacity(descriptions.len());
+            for description in descriptions.iter() {
+                if let Some(existing) = parsed_cache.get(description.as_ref()) {
+                    scenes.push(existing.clone());
+                    continue;
+                }
+                let scene = nsh_motion_3d::parse_scene(description, &mut loader)
+                    .map(Arc::new)
+                    .map_err(|error| error.message().to_owned())?;
+                parsed_cache.insert(description.as_ref(), scene.clone());
+                scenes.push(scene);
+            }
+            Ok(Arc::from(scenes))
+        }
     }
 }
 
@@ -145,7 +178,7 @@ impl TextureSource for ThreeTextures {
 
 fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu::Texture, String> {
     // why: TextureSource::texture runs inside Painter's Vulkan queue lock, so parsing must happen earlier in prepare_list.
-    let scene = picture.scene.get_prepared_gpu()?;
+    let scenes = picture.scene.get_prepared_gpu()?;
     let renderer = RENDERER
         .get_or_init(|| {
             GpuRenderer::new(shared.device(), shared.queue()).map(Arc::new).map_err(|error| error.message().to_owned())
@@ -153,9 +186,13 @@ fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu
         .clone()?;
     // why: the encode lock is taken inside the queue lock, never the other way, so Vulkan workers cannot deadlock.
     let _queue = shared.lock_queue();
-    let image = renderer
-        .encode_and_submit(&scene, picture.width, picture.height)
-        .map_err(|error| error.message().to_owned())?;
+    let image = if scenes.len() == 1 {
+        renderer.encode_and_submit(&scenes[0], picture.width, picture.height)
+    } else {
+        let refs: Vec<&Scene> = scenes.iter().map(Arc::as_ref).collect();
+        renderer.encode_and_submit_scenes(&refs, picture.width, picture.height)
+    }
+    .map_err(|error| error.message().to_owned())?;
     Ok(image.texture)
 }
 
@@ -312,7 +349,7 @@ pub(crate) struct ThreeScenes {
 struct State {
     descriptions: Lru<Arc<str>>,
     description_bytes: usize,
-    slots: FxHashMap<String, (String, Arc<str>)>,
+    slots: FxHashMap<String, (String, StoredScene)>,
     rendered: Lru<Arc<Pixels>>,
 }
 
@@ -363,7 +400,48 @@ impl ThreeScenes {
             state.add_description_arc(hash.clone(), shared.clone());
             shared
         };
-        state.slots.insert(id.to_owned(), (hash.clone(), description));
+        state.slots.insert(id.to_owned(), (hash.clone(), StoredScene::Single(description)));
+        Ok(hash)
+    }
+
+    pub(crate) fn store_slot_scenes(&self, id: &str, scenes: &[&str]) -> Result<String, Error> {
+        if scenes.is_empty() || scenes.len() > MAX_MOTION_BLUR_SAMPLES {
+            return Err(Error::invalid(format!(
+                "Scene3D: motionBlur samples must be a whole number from 1 to {MAX_MOTION_BLUR_SAMPLES}, got {}",
+                scenes.len()
+            )));
+        }
+        if scenes.len() == 1 || scenes.iter().all(|scene| *scene == scenes[0]) {
+            return self.store_slot(id, scenes[0]);
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"nsh-motion-3d:mb\0");
+        hasher.update(&(scenes.len() as u32).to_le_bytes());
+        for scene in scenes {
+            if scene.len() > MAX_SCENE_BYTES {
+                return Err(Error::invalid(format!(
+                    "Scene3D: a scene of {} bytes is over the {MAX_SCENE_BYTES} limit: lower the Surface3D steps",
+                    scene.len()
+                )));
+            }
+            hasher.update(&(scene.len() as u64).to_le_bytes());
+            hasher.update(scene.as_bytes());
+        }
+        let hash = hasher.finalize().to_hex().to_string();
+        let mut state = self.lock();
+        let mut interned = Vec::with_capacity(scenes.len());
+        for scene in scenes {
+            let scene_hash = blake3::hash(scene.as_bytes()).to_hex().to_string();
+            let shared = if let Some(existing) = state.descriptions.get(&scene_hash).cloned() {
+                existing
+            } else {
+                let shared: Arc<str> = Arc::from(*scene);
+                state.add_description_arc(scene_hash, shared.clone());
+                shared
+            };
+            interned.push(shared);
+        }
+        state.slots.insert(id.to_owned(), (hash.clone(), StoredScene::Multi(Arc::from(interned))));
         Ok(hash)
     }
 
@@ -453,18 +531,24 @@ impl ThreeScenes {
         if let Some(pixels) = state.rendered.get(&key) {
             return Ok((hash, pixels.clone()));
         }
-        let description = slot_description
-            .or_else(|| state.descriptions.get(&hash).cloned())
+        let stored = slot_description
+            .or_else(|| state.descriptions.get(&hash).cloned().map(StoredScene::Single))
             .ok_or_else(|| Error::invalid("a 3D picture names a scene that was not stored"))?;
-        let scene = Arc::new(LazyScene::new(description, self.scene_assets.clone()));
+        let scene = Arc::new(LazyScene::new(stored, self.scene_assets.clone()));
         let (rendering, cpu_renders) = (self.rendering.clone(), self.cpu_renders.clone());
         let on_cpu = scene.clone();
         let rgba = PixelBytes::lazy(move || {
-            let scene = on_cpu.get(None)?;
+            let scenes = on_cpu.get(None)?;
             cpu_renders.fetch_add(1, Ordering::Relaxed);
             let busy = rendering.fetch_add(1, Ordering::Relaxed) + 1;
             let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-            let image = nsh_motion_3d::render(&scene, width, height, (cores / busy).max(1));
+            let threads = (cores / busy).max(1);
+            let image = if scenes.len() == 1 {
+                nsh_motion_3d::render(&scenes[0], width, height, threads)
+            } else {
+                let refs: Vec<&Scene> = scenes.iter().map(Arc::as_ref).collect();
+                nsh_motion_3d::render_scenes(&refs, width, height, threads)
+            };
             rendering.fetch_sub(1, Ordering::Relaxed);
             image.map(|image| image.rgba).map_err(|error| error.message().to_owned())
         });

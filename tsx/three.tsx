@@ -1,7 +1,7 @@
 import { cleanup, computed, context, effect, Image, signal, View, type JSX, type ViewStyle } from "nsh";
 
 import { parseColor, type Rgba } from "./color-parse";
-import { isAudioPass, isLive, send } from "./host";
+import { isAudioPass, isLive, rootFrame, send, withSubframe } from "./host";
 import { useKit } from "./kit";
 
 export type Vec2 = [number, number];
@@ -169,6 +169,7 @@ export type Scene3DDesc = {
   ssao?: Ssao3D | boolean | null;
   dof?: Dof3D | null;
   post?: PostFx3D | null;
+  motionBlur?: MotionBlur3D | null;
   lights?: LightDesc3D[];
   objects?: ObjectDesc3D[];
 };
@@ -196,6 +197,7 @@ export type Bloom3D = { threshold?: number; intensity?: number; radius?: number 
 
 export type Ssao3D = { radius?: number; intensity?: number; bias?: number };
 export type Dof3D = { focusDistance?: number; aperture?: number; maxBlur?: number };
+export type MotionBlur3D = { samples?: number; shutterAngle?: number };
 export type PostFx3D = {
   vignette?: number;
   chromaticAberration?: number;
@@ -224,6 +226,7 @@ export type Scene3DProps = {
   ssao?: Value<Ssao3D | boolean | null>;
   dof?: Value<Dof3D | null>;
   post?: Value<PostFx3D | null>;
+  motionBlur?: Value<MotionBlur3D | null>;
   children?: unknown;
 };
 
@@ -938,6 +941,9 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
   if (desc.envRotation !== undefined) {
     out.envRotation = finite(component, "envRotation", desc.envRotation);
   }
+  if (desc.motionBlur !== undefined) {
+    out.motionBlur = motionBlurConfig(component, desc.motionBlur);
+  }
   return out;
 }
 
@@ -1105,6 +1111,26 @@ function postJson(component: string, post: PostFx3D | null | undefined): Record<
   };
 }
 
+function motionBlurConfig(
+  component: string,
+  raw: MotionBlur3D | null | undefined,
+): { samples: number; shutterAngle: number } | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`${component}: motionBlur must be an object`);
+  }
+  const samples = raw.samples === undefined ? 4 : finite(component, "motionBlur samples", raw.samples);
+  if (!Number.isInteger(samples) || samples < 1 || samples > 16) {
+    throw new Error(`${component}: motionBlur samples must be a whole number from 1 to 16, got ${samples}`);
+  }
+  const shutterAngle =
+    raw.shutterAngle === undefined ? 180 : finite(component, "motionBlur shutterAngle", raw.shutterAngle);
+  if (shutterAngle < 0 || shutterAngle > 360) {
+    throw new Error(`${component}: motionBlur shutterAngle must be from 0 to 360, got ${shutterAngle}`);
+  }
+  return { samples, shutterAngle };
+}
+
 function collector(bump: () => void): { collector: Collector; emitters: Emit[] } {
   const emitters: Emit[] = [];
   return {
@@ -1154,8 +1180,7 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
   };
   const { collector: root, emitters } = collector(bump);
   let staticFields: string | null = null;
-  const describe = (): string => {
-    void revision();
+  const buildScene = (): string => {
     if (staticFields === null) {
       const environment = environmentValue(component, props.environment);
       const antialias = props.antialias ?? 2;
@@ -1185,18 +1210,41 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects);
     return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${ssao}${dof}${post}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
+  const describe = (): string | string[] => {
+    void revision();
+    const mb = motionBlurConfig(component, read(props.motionBlur));
+    if (mb === null || mb.samples === 1 || mb.shutterAngle === 0) {
+      return buildScene();
+    }
+    void rootFrame.frame();
+    const shutter = mb.shutterAngle / 360;
+    const subframes: string[] = [];
+    let allEqual = true;
+    for (let i = 0; i < mb.samples; i++) {
+      const offset = ((i + 0.5) / mb.samples - 0.5) * shutter;
+      const json = withSubframe(offset, buildScene);
+      if (i > 0 && json !== subframes[0]) allEqual = false;
+      subframes.push(json);
+    }
+    return allEqual ? subframes[0] : subframes;
+  };
   const description = computed(describe);
   const source = signal("");
   const slotId = `s${++nextSceneSlot}`;
   let rev = 0;
-  let lastJson = "";
+  let lastKey = "";
   cleanup(() => send("nsh-motion:three-scene-drop", { id: slotId }));
   effect(() => {
-    const json = description();
-    if (json !== lastJson) {
-      lastJson = json;
+    const payload = description();
+    const key = typeof payload === "string" ? payload : payload.join("\0");
+    if (key !== lastKey) {
+      lastKey = key;
       rev += 1;
-      send("nsh-motion:three-scene", { id: slotId, scene: json });
+      if (typeof payload === "string") {
+        send("nsh-motion:three-scene", { id: slotId, scene: payload });
+      } else {
+        send("nsh-motion:three-scene", { id: slotId, scenes: payload });
+      }
       source.set(`asset:/.nsh-motion-3d/${slotId}_${rev}/${width}x${height}`);
     }
   });

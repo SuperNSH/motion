@@ -104,8 +104,20 @@ export function absoluteFrame(frame: number): number {
   return frame;
 }
 
+let subframeOffset: number | null = null;
+
+export function withSubframe<T>(offset: number, fn: () => T): T {
+  const prev = subframeOffset;
+  subframeOffset = offset;
+  try {
+    return fn();
+  } finally {
+    subframeOffset = prev;
+  }
+}
+
 export const rootFrame: FrameInfo = {
-  frame: () => currentFrame(),
+  frame: () => (subframeOffset !== null ? untracked(currentFrame) + subframeOffset : currentFrame()),
   start: 0,
   end: Infinity,
   rate: 1,

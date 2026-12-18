@@ -54,7 +54,9 @@ type SamplerKey = (TextureWrap, TextureWrap, TextureFilter);
 type DrawGroupKey = ([usize; 5], [SamplerKey; 5]);
 type DrawGroupEntry = ([Option<Weak<Texture>>; 5], wgpu::BindGroup);
 type BloomGroupKey = (u32, u32, u32, u32, u32, bool);
+type AccumBloomGroupKey = ((u32, u32), (u32, u32));
 type ToneGroupKey = (u32, u32, u32, Option<(u32, u32)>, bool, bool);
+type AccumToneGroupKey = ((u32, u32), Option<(u32, u32)>);
 
 pub const OUTPUT_USAGES: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
     .union(wgpu::TextureUsages::TEXTURE_BINDING)
@@ -147,6 +149,7 @@ pub struct GpuRenderer {
     mip_layout: wgpu::BindGroupLayout,
     mip_pipeline: wgpu::RenderPipeline,
     backdrop_pipeline: wgpu::RenderPipeline,
+    accum_pipeline: wgpu::RenderPipeline,
     down_bright: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
     glow_format: wgpu::TextureFormat,
     bright_pipeline: wgpu::RenderPipeline,
@@ -252,6 +255,7 @@ struct GpuEnv {
 struct Lane {
     shadow_maps: Option<ShadowMaps>,
     targets: FxHashMap<(u32, u32, u32), Targets>,
+    accums: FxHashMap<(u32, u32), wgpu::TextureView>,
     glows: FxHashMap<(u32, u32), [wgpu::TextureView; 2]>,
     dof_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
     down_rads: FxHashMap<(u32, u32), wgpu::TextureView>,
@@ -271,6 +275,7 @@ struct Lane {
     down_bright_buffer: Option<wgpu::Buffer>,
     dof_buffer: Option<wgpu::Buffer>,
     bloom_groups: FxHashMap<BloomGroupKey, [wgpu::BindGroup; 3]>,
+    accum_bloom_groups: FxHashMap<AccumBloomGroupKey, [wgpu::BindGroup; 3]>,
     down_bright_groups: FxHashMap<(u32, u32, u32, bool), wgpu::BindGroup>,
     dof_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     transmission: Option<TransmissionCache>,
@@ -284,6 +289,7 @@ struct Lane {
     ssao_blur_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     tone_buffer: Option<wgpu::Buffer>,
     tone_groups: FxHashMap<ToneGroupKey, wgpu::BindGroup>,
+    accum_tone_groups: FxHashMap<AccumToneGroupKey, wgpu::BindGroup>,
     post_sources: FxHashMap<(u32, u32), wgpu::TextureView>,
     post_buffer: Option<wgpu::Buffer>,
     post_groups: FxHashMap<(u32, u32), wgpu::BindGroup>,
@@ -822,6 +828,42 @@ impl GpuRenderer {
         let dof_msaa_pipeline = fullscreen(&dof_module, "fs_msaa", &dof_msaa_pipeline_layout, RADIANCE);
         let mip_pipeline = fullscreen(&mip_module, "fs_mip", &mip_pipeline_layout, RADIANCE);
         let backdrop_pipeline = fullscreen(&tone_module, "fs_backdrop", &tone_pipeline_layout, RADIANCE);
+        let accum_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nsh-motion-3d accum"),
+            layout: Some(&tone_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &tone_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &tone_module,
+                entry_point: Some("fs_accum"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: RADIANCE,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("nsh-motion-3d shadow"),
             layout: Some(&shadow_layout),
@@ -1066,6 +1108,7 @@ impl GpuRenderer {
             mip_layout,
             mip_pipeline,
             backdrop_pipeline,
+            accum_pipeline,
             down_bright,
             glow_format,
             bright_pipeline,
@@ -1103,6 +1146,153 @@ impl GpuRenderer {
     }
 
     pub fn encode_and_submit(&self, scene: &Scene, width: u32, height: u32) -> Result<GpuImage> {
+        let (samples, factor) = self.scene_sample_config(scene, width, height)?;
+        let prepared = self.prepare(scene, (width, height), samples, factor)?;
+        let output = self.output(width, height);
+        // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
+        let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or_default();
+        let (image, commands) = self.encode_prepared(&prepared, output, (width, height), samples, factor, &mut lane);
+        self.queue.submit([commands]);
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        if lanes.len() < MAX_LANES {
+            lanes.push_back(lane);
+        }
+        Ok(image)
+    }
+
+    pub fn encode_and_submit_scenes(&self, scenes: &[&Scene], width: u32, height: u32) -> Result<GpuImage> {
+        let Some((&first, rest)) = scenes.split_first() else {
+            return Err(Error::new("Scene3D: motionBlur needs at least 1 scene"));
+        };
+        if rest.is_empty() {
+            return self.encode_and_submit(first, width, height);
+        }
+        let mut prepared_scenes = Vec::with_capacity(scenes.len());
+        for &scene in scenes {
+            let (samples, factor) = self.scene_sample_config(scene, width, height)?;
+            let prepared = self.prepare(scene, (width, height), samples, factor)?;
+            prepared_scenes.push((scene, samples, factor, prepared));
+        }
+        let weight = 1.0 / scenes.len() as f32;
+        let center = scenes[scenes.len() / 2];
+        let final_bloom = self.prepare_bloom(center, (width, height), 1);
+        let final_tone_bytes = tone_uniform_with_opts(
+            center,
+            1,
+            center.bloom.map(|bloom| bloom.intensity),
+            (width, height),
+            camera_basis(&center.camera),
+            false,
+            0.0,
+        );
+        let final_post = center.post.filter(PostFx::is_active).map(|post| post_uniform(post, (width, height)));
+        let output = self.output(width, height);
+        // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
+        let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or_default();
+        let accum_view = lane.accum_view(&self.device, (width, height));
+        for (index, (scene, samples, factor, prepared)) in prepared_scenes.iter().enumerate() {
+            let mut encoder =
+                self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh-motion-3d") });
+            let (post_radiance, target_key, dof_active) =
+                self.encode_scene_radiance(&mut encoder, prepared, (width, height), *samples, *factor, &mut lane);
+            let accum_tone_bytes = tone_uniform_with_opts(
+                scene,
+                *factor,
+                None,
+                (width, height),
+                camera_basis(&scene.camera),
+                true,
+                weight,
+            );
+            let tone_buffer = lane.tone_buffer(&self.device).clone();
+            self.queue.write_buffer(&tone_buffer, 0, &accum_tone_bytes);
+            let tone_group =
+                lane.tone_group(self, target_key, None, false, dof_active, &post_radiance, &self.no_glow.clone());
+            let tone_env = prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group);
+            {
+                let load = if index == 0 {
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("nsh-motion-3d accum"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &accum_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.accum_pipeline);
+                pass.set_bind_group(0, &tone_group, &[]);
+                pass.set_bind_group(1, tone_env, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            // why: subsequent subframes overwrite shared lane uniform and vertex buffers, so each subframe submits before the next writes.
+            self.queue.submit([encoder.finish()]);
+        }
+        let mut finish_encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh-motion-3d") });
+        let glow_size_and_view = final_bloom.as_ref().map(|bloom| {
+            let [first, second] = lane.glows(&self.device, self.glow_format, bloom.glow_size);
+            let buffers = lane.bloom_buffers(&self.device);
+            for (buffer, bytes) in buffers.iter().zip(&bloom.bytes) {
+                self.queue.write_buffer(buffer, 0, bytes);
+            }
+            let groups = lane.accum_bloom_groups(self, (width, height), bloom.glow_size, &accum_view, &first, &second);
+            for (pipeline, group, target) in [
+                (&self.bright_pipeline, &groups[0], &first),
+                (&self.blur_pipeline, &groups[1], &second),
+                (&self.blur_pipeline, &groups[2], &first),
+            ] {
+                let mut pass = fullscreen_pass(&mut finish_encoder, "nsh-motion-3d bloom", target);
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            (bloom.glow_size, first)
+        });
+        let post_source_view = final_post.is_some().then(|| lane.post_source(&self.device, (width, height)));
+        let tone_buffer = lane.tone_buffer(&self.device).clone();
+        self.queue.write_buffer(&tone_buffer, 0, &final_tone_bytes);
+        {
+            let (glow_key, glow_view) = match glow_size_and_view {
+                Some((size, view)) => (Some(size), view),
+                None => (None, self.no_glow.clone()),
+            };
+            let tone_group = lane.accum_tone_group(self, (width, height), glow_key, &accum_view, &glow_view);
+            let tone_target = post_source_view.as_ref().unwrap_or(&output.1);
+            let mut pass = fullscreen_pass(&mut finish_encoder, "nsh-motion-3d tone", tone_target);
+            pass.set_pipeline(&self.tone_pipeline);
+            pass.set_bind_group(0, &tone_group, &[]);
+            pass.set_bind_group(1, &self.env_dummy_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if let (Some(post_bytes), Some(post_source)) = (&final_post, post_source_view.as_ref()) {
+            let post_buffer = lane.post_buffer(&self.device).clone();
+            self.queue.write_buffer(&post_buffer, 0, post_bytes);
+            let post_group = lane.post_group(self, (width, height), post_source);
+            let mut pass = fullscreen_pass(&mut finish_encoder, "nsh-motion-3d post", &output.1);
+            pass.set_pipeline(&self.post_pipeline);
+            pass.set_bind_group(0, &post_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([finish_encoder.finish()]);
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        if lanes.len() < MAX_LANES {
+            lanes.push_back(lane);
+        }
+        Ok(GpuImage { texture: output.0, width, height })
+    }
+
+    fn scene_sample_config(&self, scene: &Scene, width: u32, height: u32) -> Result<(u32, u32)> {
         if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
             return Err(Error::new(format!(
                 "Scene3D: the image is {width}x{height}: each side must be from 1 to {MAX_SIDE}"
@@ -1121,18 +1311,30 @@ impl GpuRenderer {
                 scene.antialias
             )));
         }
-        let prepared = self.prepare(scene, (width, height), samples, factor)?;
-        let output = self.output(width, height);
-        // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
-        let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or_default();
-        let (image, commands) = self.encode_prepared(&prepared, output, (width, height), samples, factor, &mut lane);
-        self.queue.submit([commands]);
-        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
-        if lanes.len() < MAX_LANES {
-            lanes.push_back(lane);
-        }
-        Ok(image)
+        Ok((samples, factor))
+    }
+
+    fn prepare_bloom(&self, scene: &Scene, (width, height): (u32, u32), factor: u32) -> Option<PreparedBloom> {
+        scene.bloom.map(|bloom| {
+            let half = width >= 512
+                && height >= 512
+                && width.is_multiple_of(2)
+                && height.is_multiple_of(2)
+                && bloom.radius * height as f32 >= 8.0;
+            let glow_scale = if half { 2u32 } else { 1u32 };
+            let glow_size = (width / glow_scale, height / glow_scale);
+            let radius_px = bloom.radius * glow_size.1 as f32;
+            let taps = bloom_taps(radius_px);
+            let bytes = [
+                bloom_bright_uniform(scene.exposure, bloom.threshold, factor, glow_scale),
+                bloom_blur_uniform(scene.exposure, bloom.threshold, glow_size, true, factor, glow_scale, &taps),
+                bloom_blur_uniform(scene.exposure, bloom.threshold, glow_size, false, factor, glow_scale, &taps),
+            ];
+            let down_bright_bytes = (self.down_bright.is_some() && factor == 2 && glow_scale == 2).then(|| {
+                down_bright_uniform(scene.exposure, bloom.threshold, (width * factor, height * factor), glow_size)
+            });
+            PreparedBloom { glow_size, glow_scale, bytes, down_bright_bytes }
+        })
     }
 
     pub fn recycle(&self, texture: wgpu::Texture) {
@@ -1198,6 +1400,9 @@ impl GpuRenderer {
         }
         if let Some(fog) = scene.fog {
             fog.check()?;
+        }
+        if let Some(blur) = scene.motion_blur {
+            blur.check()?;
         }
         scene.objects.iter().try_for_each(check_material)?;
         let alignment =
@@ -1795,26 +2000,7 @@ impl GpuRenderer {
             }
         }
         let dof = scene.dof.filter(Dof::is_active).map(|dof| dof_uniform(dof, &camera, (height * factor) as f32));
-        let bloom = scene.bloom.map(|bloom| {
-            let half = width >= 512
-                && height >= 512
-                && width.is_multiple_of(2)
-                && height.is_multiple_of(2)
-                && bloom.radius * height as f32 >= 8.0;
-            let glow_scale = if half { 2u32 } else { 1u32 };
-            let glow_size = (width / glow_scale, height / glow_scale);
-            let radius_px = bloom.radius * glow_size.1 as f32;
-            let taps = bloom_taps(radius_px);
-            let bytes = [
-                bloom_bright_uniform(scene.exposure, bloom.threshold, factor, glow_scale),
-                bloom_blur_uniform(scene.exposure, bloom.threshold, glow_size, true, factor, glow_scale, &taps),
-                bloom_blur_uniform(scene.exposure, bloom.threshold, glow_size, false, factor, glow_scale, &taps),
-            ];
-            let down_bright_bytes = (self.down_bright.is_some() && factor == 2 && glow_scale == 2).then(|| {
-                down_bright_uniform(scene.exposure, bloom.threshold, (width * factor, height * factor), glow_size)
-            });
-            PreparedBloom { glow_size, glow_scale, bytes, down_bright_bytes }
-        });
+        let bloom = self.prepare_bloom(scene, (width, height), factor);
         let ssao_bytes = scene.ssao.filter(|ssao| ssao.intensity > 0.0).map(|ssao| {
             ssao_uniform(ssao, projection, camera.ortho_height.is_some(), (width * factor, height * factor))
         });
@@ -1855,10 +2041,179 @@ impl GpuRenderer {
         factor: u32,
         lane: &mut Lane,
     ) -> (GpuImage, wgpu::CommandBuffer) {
-        let frame_buffer = lane.frame_buffer(&self.device).clone();
-        self.queue.write_buffer(&frame_buffer, 0, &prepared.frame_bytes[..prepared.frame_write_len]);
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh-motion-3d") });
+        let (post_radiance, target_key, dof_active) =
+            self.encode_scene_radiance(&mut encoder, prepared, (width, height), samples, factor, lane);
         let tone_buffer = lane.tone_buffer(&self.device).clone();
         self.queue.write_buffer(&tone_buffer, 0, &prepared.tone_bytes);
+        let mut tone_radiance = post_radiance.clone();
+        let mut downsampled = false;
+        let glow_size_and_view = prepared.bloom.as_ref().map(|bloom| {
+            let [first, second] = lane.glows(&self.device, self.glow_format, bloom.glow_size);
+            if let (Some((down_layout, down_pipeline)), Some(down_bytes)) =
+                (&self.down_bright, &bloom.down_bright_bytes)
+            {
+                let down_buf = lane.down_bright_buffer(&self.device).clone();
+                self.queue.write_buffer(&down_buf, 0, down_bytes);
+                let buffers = lane.bloom_buffers(&self.device);
+                self.queue.write_buffer(&buffers[1], 0, &bloom.bytes[1]);
+                self.queue.write_buffer(&buffers[2], 0, &bloom.bytes[2]);
+                let down_rad = lane.down_rad(&self.device, (width, height));
+                let bright_storage = lane.bright_storage(&self.device, bloom.glow_size);
+                let down_group = lane.down_bright_group(
+                    self,
+                    down_layout,
+                    target_key,
+                    dof_active,
+                    &post_radiance,
+                    &down_rad,
+                    &bright_storage,
+                );
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("nsh-motion-3d down bright"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(down_pipeline);
+                    pass.set_bind_group(0, &down_group, &[]);
+                    pass.dispatch_workgroups(bloom.glow_size.0.div_ceil(16), bloom.glow_size.1.div_ceil(8), 1);
+                }
+                let blur_groups = lane.blur_storage_groups(self, bloom.glow_size, &bright_storage, &second);
+                for (group, target) in [(&blur_groups[0], &second), (&blur_groups[1], &first)] {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("nsh-motion-3d bloom"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                                load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&self.blur_pipeline);
+                    pass.set_bind_group(0, group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                tone_radiance = down_rad;
+                downsampled = true;
+                (bloom.glow_size, first)
+            } else {
+                let buffers = lane.bloom_buffers(&self.device);
+                for (buffer, bytes) in buffers.iter().zip(&bloom.bytes) {
+                    self.queue.write_buffer(buffer, 0, bytes);
+                }
+                let groups =
+                    lane.bloom_groups(self, target_key, bloom.glow_size, dof_active, &post_radiance, &first, &second);
+                let passes = [
+                    (&self.bright_pipeline, &groups[0], &first),
+                    (&self.blur_pipeline, &groups[1], &second),
+                    (&self.blur_pipeline, &groups[2], &first),
+                ];
+                for (pipeline, group, target) in passes {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("nsh-motion-3d bloom"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                                load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                (bloom.glow_size, first)
+            }
+        });
+        let post_source_view = prepared.post.is_some().then(|| lane.post_source(&self.device, (width, height)));
+        {
+            let (glow_key, glow_view) = match glow_size_and_view {
+                Some((size, view)) => (Some(size), view),
+                None => (None, self.no_glow.clone()),
+            };
+            let tone_group =
+                lane.tone_group(self, target_key, glow_key, downsampled, dof_active, &tone_radiance, &glow_view);
+            let tone_env = prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group);
+            let tone_target = post_source_view.as_ref().unwrap_or(&output_view);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("nsh-motion-3d tone"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: tone_target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.tone_pipeline);
+            pass.set_bind_group(0, &tone_group, &[]);
+            pass.set_bind_group(1, tone_env, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if let (Some(post_bytes), Some(post_source)) = (&prepared.post, post_source_view.as_ref()) {
+            let post_buffer = lane.post_buffer(&self.device).clone();
+            self.queue.write_buffer(&post_buffer, 0, post_bytes);
+            let post_group = lane.post_group(self, (width, height), post_source);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("nsh-motion-3d post"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &output_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.post_pipeline);
+            pass.set_bind_group(0, &post_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let _ = bloom_scale_used(prepared.bloom.as_ref());
+        (GpuImage { texture: output, width, height }, encoder.finish())
+    }
+
+    fn encode_scene_radiance(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        prepared: &PreparedFrame,
+        (width, height): (u32, u32),
+        samples: u32,
+        factor: u32,
+        lane: &mut Lane,
+    ) -> (wgpu::TextureView, (u32, u32, u32), bool) {
+        let frame_buffer = lane.frame_buffer(&self.device).clone();
+        self.queue.write_buffer(&frame_buffer, 0, &prepared.frame_bytes[..prepared.frame_write_len]);
         if !prepared.draw_bytes.is_empty() {
             let draw_buffer = lane.draw_buffer(&self.device, prepared.draw_bytes.len() as u64).clone();
             self.queue.write_buffer(&draw_buffer, 0, &prepared.draw_bytes);
@@ -1904,8 +2259,6 @@ impl GpuRenderer {
         let env_view = prepared.env.as_ref().map(|env| &env.view);
         let frame_group = lane.frame_group(self, maps.is_some(), shadow_view, env_view);
 
-        let mut encoder =
-            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh-motion-3d") });
         if let (Some(maps), Some(set), Some(default_group)) = (maps.as_ref(), &prepared.shadow, &default_group) {
             self.queue.write_buffer(&shadow_layer_buffer, 0, &set.bytes);
             for (index, layer) in set.layers.iter().enumerate() {
@@ -2112,14 +2465,14 @@ impl GpuRenderer {
                         },
                     ],
                 });
-                let mut pass = fullscreen_pass(&mut encoder, "nsh-motion-3d reflection backdrop", &snapshot.levels[0]);
+                let mut pass = fullscreen_pass(encoder, "nsh-motion-3d reflection backdrop", &snapshot.levels[0]);
                 pass.set_pipeline(&self.backdrop_pipeline);
                 pass.set_bind_group(0, &r_tone_group, &[]);
                 pass.set_bind_group(1, prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group), &[]);
                 pass.draw(0..3, 0..1);
             }
             for (target, group) in snapshot.levels.iter().skip(1).zip(&snapshot.mip_groups) {
-                let mut pass = fullscreen_pass(&mut encoder, "nsh-motion-3d reflection mip", target);
+                let mut pass = fullscreen_pass(encoder, "nsh-motion-3d reflection mip", target);
                 pass.set_pipeline(&self.mip_pipeline);
                 pass.set_bind_group(0, group, &[]);
                 pass.draw(0..3, 0..1);
@@ -2211,14 +2564,14 @@ impl GpuRenderer {
                 let group =
                     lane.tone_group(self, target_key, None, false, false, &radiance_view, &self.no_glow.clone());
                 let mut pass =
-                    fullscreen_pass(&mut encoder, "nsh-motion-3d transmission backdrop", &transmission.levels[0]);
+                    fullscreen_pass(encoder, "nsh-motion-3d transmission backdrop", &transmission.levels[0]);
                 pass.set_pipeline(&self.backdrop_pipeline);
                 pass.set_bind_group(0, &group, &[]);
                 pass.set_bind_group(1, prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group), &[]);
                 pass.draw(0..3, 0..1);
             }
             for (target, group) in transmission.levels.iter().skip(1).zip(&transmission.mip_groups) {
-                let mut pass = fullscreen_pass(&mut encoder, "nsh-motion-3d transmission mip", target);
+                let mut pass = fullscreen_pass(encoder, "nsh-motion-3d transmission mip", target);
                 pass.set_pipeline(&self.mip_pipeline);
                 pass.set_bind_group(0, group, &[]);
                 pass.draw(0..3, 0..1);
@@ -2374,160 +2727,7 @@ impl GpuRenderer {
         } else {
             radiance_view.clone()
         };
-        let mut tone_radiance = post_radiance.clone();
-        let mut downsampled = false;
-        let glow_size_and_view = prepared.bloom.as_ref().map(|bloom| {
-            let [first, second] = lane.glows(&self.device, self.glow_format, bloom.glow_size);
-            if let (Some((down_layout, down_pipeline)), Some(down_bytes)) =
-                (&self.down_bright, &bloom.down_bright_bytes)
-            {
-                let down_buf = lane.down_bright_buffer(&self.device).clone();
-                self.queue.write_buffer(&down_buf, 0, down_bytes);
-                let buffers = lane.bloom_buffers(&self.device);
-                self.queue.write_buffer(&buffers[1], 0, &bloom.bytes[1]);
-                self.queue.write_buffer(&buffers[2], 0, &bloom.bytes[2]);
-                let down_rad = lane.down_rad(&self.device, (width, height));
-                let bright_storage = lane.bright_storage(&self.device, bloom.glow_size);
-                let down_group = lane.down_bright_group(
-                    self,
-                    down_layout,
-                    target_key,
-                    dof_active,
-                    &post_radiance,
-                    &down_rad,
-                    &bright_storage,
-                );
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("nsh-motion-3d down bright"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(down_pipeline);
-                    pass.set_bind_group(0, &down_group, &[]);
-                    pass.dispatch_workgroups(bloom.glow_size.0.div_ceil(16), bloom.glow_size.1.div_ceil(8), 1);
-                }
-                let blur_groups = lane.blur_storage_groups(self, bloom.glow_size, &bright_storage, &second);
-                for (group, target) in [(&blur_groups[0], &second), (&blur_groups[1], &first)] {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("nsh-motion-3d bloom"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: target,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                // SAFETY: fullscreen triangle writes every pixel with blend disabled.
-                                load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&self.blur_pipeline);
-                    pass.set_bind_group(0, group, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                tone_radiance = down_rad;
-                downsampled = true;
-                (bloom.glow_size, first)
-            } else {
-                let buffers = lane.bloom_buffers(&self.device);
-                for (buffer, bytes) in buffers.iter().zip(&bloom.bytes) {
-                    self.queue.write_buffer(buffer, 0, bytes);
-                }
-                let groups =
-                    lane.bloom_groups(self, target_key, bloom.glow_size, dof_active, &post_radiance, &first, &second);
-                let passes = [
-                    (&self.bright_pipeline, &groups[0], &first),
-                    (&self.blur_pipeline, &groups[1], &second),
-                    (&self.blur_pipeline, &groups[2], &first),
-                ];
-                for (pipeline, group, target) in passes {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("nsh-motion-3d bloom"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: target,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                // SAFETY: fullscreen triangle writes every pixel with blend disabled.
-                                load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, group, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                (bloom.glow_size, first)
-            }
-        });
-        let post_source_view = prepared.post.is_some().then(|| lane.post_source(&self.device, (width, height)));
-        {
-            let (glow_key, glow_view) = match glow_size_and_view {
-                Some((size, view)) => (Some(size), view),
-                None => (None, self.no_glow.clone()),
-            };
-            let tone_group =
-                lane.tone_group(self, target_key, glow_key, downsampled, dof_active, &tone_radiance, &glow_view);
-            let tone_env = prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group);
-            let tone_target = post_source_view.as_ref().unwrap_or(&output_view);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nsh-motion-3d tone"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: tone_target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        // SAFETY: fullscreen triangle writes every pixel with blend disabled.
-                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.tone_pipeline);
-            pass.set_bind_group(0, &tone_group, &[]);
-            pass.set_bind_group(1, tone_env, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        if let (Some(post_bytes), Some(post_source)) = (&prepared.post, post_source_view.as_ref()) {
-            let post_buffer = lane.post_buffer(&self.device).clone();
-            self.queue.write_buffer(&post_buffer, 0, post_bytes);
-            let post_group = lane.post_group(self, (width, height), post_source);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nsh-motion-3d post"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &output_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        // SAFETY: fullscreen triangle writes every pixel with blend disabled.
-                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.post_pipeline);
-            pass.set_bind_group(0, &post_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        let _ = bloom_scale_used(prepared.bloom.as_ref());
-        (GpuImage { texture: output, width, height }, encoder.finish())
+        (post_radiance, target_key, dof_active)
     }
 
     fn scene_pipeline(&self, samples: u32, kind: PipelineKind, reflected: bool) -> wgpu::RenderPipeline {
@@ -2682,6 +2882,91 @@ impl GpuRenderer {
 }
 
 impl Lane {
+    fn accum_view(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
+        if self.accums.len() >= MAX_TARGETS && !self.accums.contains_key(&size) {
+            self.accums.clear();
+            self.accum_bloom_groups.clear();
+            self.accum_tone_groups.clear();
+        }
+        self.accums
+            .entry(size)
+            .or_insert_with(|| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("nsh-motion-3d accum radiance"),
+                        size: extent(size.0, size.1),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: RADIANCE,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            })
+            .clone()
+    }
+
+    fn accum_bloom_groups(
+        &mut self,
+        renderer: &GpuRenderer,
+        size: (u32, u32),
+        glow_size: (u32, u32),
+        accum: &wgpu::TextureView,
+        first: &wgpu::TextureView,
+        second: &wgpu::TextureView,
+    ) -> [wgpu::BindGroup; 3] {
+        let key = (size, glow_size);
+        if let Some(groups) = self.accum_bloom_groups.get(&key) {
+            return groups.clone();
+        }
+        let buffers = self.bloom_buffers(&renderer.device).clone();
+        let sources = [accum, first, second];
+        let groups = [0, 1, 2].map(|index| {
+            renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nsh-motion-3d bloom"),
+                layout: &renderer.bloom_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buffers[index].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(sources[index]) },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler),
+                    },
+                ],
+            })
+        });
+        self.accum_bloom_groups.insert(key, groups.clone());
+        groups
+    }
+
+    fn accum_tone_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        size: (u32, u32),
+        glow_key: Option<(u32, u32)>,
+        accum: &wgpu::TextureView,
+        glow: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let key = (size, glow_key);
+        if let Some(group) = self.accum_tone_groups.get(&key) {
+            return group.clone();
+        }
+        let buffer = self.tone_buffer(&renderer.device).clone();
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nsh-motion-3d tone"),
+            layout: &renderer.tone_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(accum) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(glow) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+            ],
+        });
+        self.accum_tone_groups.insert(key, group.clone());
+        group
+    }
+
     fn glows(
         &mut self,
         device: &wgpu::Device,
@@ -2691,8 +2976,10 @@ impl Lane {
         if self.glows.len() >= MAX_TARGETS && !self.glows.contains_key(&(width, height)) {
             self.glows.clear();
             self.bloom_groups.clear();
+            self.accum_bloom_groups.clear();
             self.blur_storage_groups.clear();
             self.tone_groups.clear();
+            self.accum_tone_groups.clear();
         }
         self.glows
             .entry((width, height))
@@ -4829,7 +5116,19 @@ fn tone_uniform_with_basis(
     factor: u32,
     bloom: Option<f32>,
     size: (u32, u32),
+    basis: (Vec3, Vec3, Vec3),
+) -> [u8; TONE_BYTES] {
+    tone_uniform_with_opts(scene, factor, bloom, size, basis, true, 0.0)
+}
+
+fn tone_uniform_with_opts(
+    scene: &Scene,
+    factor: u32,
+    bloom: Option<f32>,
+    size: (u32, u32),
     (forward, right, up): (Vec3, Vec3, Vec3),
+    allow_sky: bool,
+    weight: f32,
 ) -> [u8; TONE_BYTES] {
     let mut out = [0u8; TONE_BYTES];
     let mut tone = SliceBytes::new(&mut out);
@@ -4839,10 +5138,10 @@ fn tone_uniform_with_basis(
         ToneMapping::Neutral => 1,
         ToneMapping::Linear => 2,
     };
-    let sky = scene.background_environment && scene.env_map.is_some();
+    let sky = allow_sky && scene.background_environment && scene.env_map.is_some();
     let backdrop = if sky { 2 } else { u32::from(scene.background.is_some()) };
     tone.u32s(&[backdrop, factor, mode, u32::from(bloom.is_some())]);
-    tone.f32s(&[scene.exposure, bloom.unwrap_or(0.0), 0.0, 0.0]);
+    tone.f32s(&[scene.exposure, bloom.unwrap_or(0.0), weight, 0.0]);
     let half_tangent = (scene.camera.fov_y_degrees.to_radians() * 0.5).tan();
     tone.vec4(forward.extend(half_tangent * size.0 as f32 / size.1 as f32));
     tone.vec4(right.extend(half_tangent));

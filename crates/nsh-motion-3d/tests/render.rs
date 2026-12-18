@@ -911,3 +911,103 @@ fn sprite_validation_errors_name_sprite3d_and_cpu_determinism_holds() -> Result<
     assert_eq!(render(&det_scene, 96, 72, 1)?.rgba, render(&det_scene, 96, 72, 4)?.rgba);
     Ok(())
 }
+
+#[test]
+fn render_scenes_validates_accumulates_hdr_and_is_deterministic() -> Result<()> {
+    use nsh_motion_3d::{MotionBlur, render_scenes};
+
+    let err = render_scenes(&[], 32, 32, 1).expect_err("empty scenes must fail");
+    assert!(err.message().contains("Scene3D"), "empty scenes error names Scene3D: {}", err.message());
+
+    for bad in [
+        r#"{"samples":0}"#,
+        r#"{"samples":17}"#,
+        r#"{"samples":2.5}"#,
+        r#"{"samples":"bad"}"#,
+        r#"{"samples":4,"shutterAngle":-1}"#,
+        r#"{"samples":4,"shutterAngle":361}"#,
+        r#"{"samples":4,"shutterAngle":"bad"}"#,
+    ] {
+        let json = format!(r#"{{{CAMERA},"environment":"none","motionBlur":{bad},"objects":[]}}"#);
+        let err = parse_scene(&json, &mut NoTextures).expect_err("invalid motionBlur JSON must fail");
+        assert!(
+            err.message().contains("Scene3D") && err.message().contains("motionBlur"),
+            "invalid {bad} error: {}",
+            err.message()
+        );
+    }
+
+    assert!(MotionBlur::new(0, 180.0).is_err());
+    assert!(MotionBlur::new(17, 180.0).is_err());
+    assert!(MotionBlur::new(4, -0.1).is_err());
+    assert!(MotionBlur::new(4, 360.1).is_err());
+    assert!(MotionBlur::new(4, f32::NAN).is_err());
+    assert!(!MotionBlur::new(1, 180.0)?.is_active());
+    assert!(!MotionBlur::new(4, 0.0)?.is_active());
+    assert!(MotionBlur::new(4, 180.0)?.is_active());
+
+    let parsed = parse_scene(
+        &format!(r#"{{{CAMERA},"environment":"none","motionBlur":{{}},"objects":[]}}"#),
+        &mut NoTextures,
+    )?;
+    assert_eq!(parsed.motion_blur, Some(MotionBlur::default()));
+
+    let dot_mesh = Arc::new(primitive("box", &[0.25, 0.25, 0.25])?);
+    let wall_mesh = Arc::new(primitive("plane", &[20.0, 20.0])?);
+    let subframe = |x: f32| {
+        let mut wall_mat = Material::default();
+        wall_mat.color = Vec4::new(0.0, 0.0, 0.0, 1.0);
+        wall_mat.unlit = true;
+        let mut dot_mat = Material::default();
+        dot_mat.color = Vec4::new(0.0, 0.0, 0.0, 1.0);
+        dot_mat.emissive = Vec3::splat(20.0);
+        let mut scene = Scene::default();
+        scene.environment = Environment::None;
+        scene.tone_mapping = ToneMapping::Aces;
+        scene.antialias = 1;
+        scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+        scene.camera.fov_y_degrees = 40.0;
+        scene.objects = vec![
+            Object::Mesh {
+                mesh: wall_mesh.clone(),
+                matrix: Mat4::from_translation(Vec3::new(0.0, 0.0, -0.5)),
+                material: wall_mat,
+            },
+            Object::Mesh {
+                mesh: dot_mesh.clone(),
+                matrix: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+                material: dot_mat,
+            },
+        ];
+        scene
+    };
+
+    let s0 = subframe(-0.75);
+    let s1 = subframe(-0.25);
+    let s2 = subframe(0.25);
+    let s3 = subframe(0.75);
+    assert_eq!(render_scenes(&[&s1], 128, 96, 1)?.rgba, render(&s1, 128, 96, 1)?.rgba);
+
+    let hdr_blur_1 = render_scenes(&[&s0, &s1, &s2, &s3], 128, 96, 1)?;
+    let hdr_blur_4 = render_scenes(&[&s0, &s1, &s2, &s3], 128, 96, 4)?;
+    assert_eq!(hdr_blur_1.rgba, hdr_blur_4.rgba, "CPU render_scenes 1T == 4T");
+
+    let singles = [&s0, &s1, &s2, &s3].map(|s| render(s, 128, 96, 1).expect("single"));
+    let mut best_hdr = 0u8;
+    let mut naive_at_best = 0u8;
+    for y in 0..96 {
+        for x in 0..128 {
+            let offset = ((y * 128 + x) * 4) as usize;
+            let val = hdr_blur_1.rgba[offset];
+            if val > best_hdr {
+                best_hdr = val;
+                naive_at_best = (singles.iter().map(|img| u32::from(img.rgba[offset])).sum::<u32>() / 4) as u8;
+            }
+        }
+    }
+    assert!(
+        best_hdr > 220 && naive_at_best < 90,
+        "linear HDR ({best_hdr}) stays luminous vs naive sRGB average ({naive_at_best})"
+    );
+    Ok(())
+}

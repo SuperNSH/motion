@@ -1066,6 +1066,50 @@ impl PostFx {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct MotionBlur {
+    pub samples: u32,
+    pub shutter_angle: f32,
+}
+
+impl Default for MotionBlur {
+    fn default() -> Self {
+        Self { samples: 4, shutter_angle: 180.0 }
+    }
+}
+
+impl MotionBlur {
+    pub const MAX_SAMPLES: u32 = 16;
+
+    pub fn new(samples: u32, shutter_angle: f32) -> Result<Self> {
+        let blur = Self { samples, shutter_angle };
+        blur.check()?;
+        Ok(blur)
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if !(1..=Self::MAX_SAMPLES).contains(&self.samples) {
+            return Err(Error::new(format!(
+                "Scene3D: motionBlur samples must be a whole number from 1 to {}, not {}",
+                Self::MAX_SAMPLES,
+                self.samples
+            )));
+        }
+        if !(self.shutter_angle.is_finite() && (0.0..=360.0).contains(&self.shutter_angle)) {
+            return Err(Error::new(format!(
+                "Scene3D: motionBlur shutterAngle must be finite and from 0 to 360, not {}",
+                self.shutter_angle
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.samples > 1 && self.shutter_angle > 0.0
+    }
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Scene {
@@ -1087,6 +1131,7 @@ pub struct Scene {
     pub ssao: Option<Ssao>,
     pub dof: Option<Dof>,
     pub post: Option<PostFx>,
+    pub motion_blur: Option<MotionBlur>,
 }
 
 impl Default for Scene {
@@ -1110,6 +1155,7 @@ impl Default for Scene {
             ssao: None,
             dof: None,
             post: None,
+            motion_blur: None,
         }
     }
 }

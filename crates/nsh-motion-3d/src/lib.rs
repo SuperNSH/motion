@@ -25,9 +25,10 @@ pub use gltf_model::{
     load_with_base as load_gltf_with_base,
 };
 pub use json::{Assets, ModelPart, SvgEmbed, parse_scene};
-pub use render::{Image, render};
+pub use render::{Image, render, render_scenes};
 pub use scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object,
-    PostFx, Scene, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
+    AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, Material, Mesh, MotionBlur,
+    Object, PostFx, Scene, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping, linear_to_srgb, srgb_color,
+    srgb_to_linear,
 };
 pub use text3d::{FontBook, Text3DOptions, TextAlign, text_contours, text_mesh};
