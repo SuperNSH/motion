@@ -315,10 +315,15 @@ the install line.
   edit the browser Studio accepts); a sidecar the browser Studio wrote opens as it is (images, gradients, blend, blur,
   backdrop blur, text style, markers) and Save keeps every field. While a sidecar is still loading or fails to load,
   Save and Export MP4 are off and the status line says so, so the file that could not be read is never written over;
-  Copy TSX still works. A composition past 2 MiB, counted in UTF-8 bytes, fails to load the same way, and Save refuses
-  an edit that would push a composition past it: nothing is written, and the status line names the composition.
-  An edit made while a Save is writing is not marked saved: the status line reads `Saved <sidecar file>, except the
-  changes made while it was saving`, and the next Save writes it.
+  Copy TSX still works. Save and Export MP4 are off while a Save is writing too, and `Cmd/Ctrl+S` does nothing
+  then, so one Save is in flight at a time; Export waits for the one in flight, then saves and renders. A
+  composition past 2 MiB, counted in UTF-8 bytes, fails to load the same way, and Save refuses an edit that would
+  push a composition past it: nothing is written, and the status line names the composition.
+  An edit made while a Save is writing is not marked saved, and neither is an undo, a delete or a marker removed
+  meanwhile: the window is judged against the file the Save wrote, so the status line reads `Saved <sidecar file>,
+  except the changes made while it was saving` while the two differ and no edit has followed, `Unsaved changes`
+  after the next edit, `Saved` once an undo brings the window back to the file's content, and the next Save writes
+  the window.
   Export MP4 runs `nsh-motion render --studio --renderer gpu` into `out/<composition>.mp4` beside the entry. The
   stage, that painter and the copied TSX draw a layer the same way (a badge grown to its text, one clip formula per
   transition edge on both edges of a clip, a line's or arrow's caps flush with the box under a clip transition, an

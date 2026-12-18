@@ -112,7 +112,7 @@ function topBar(store: StudioStore): JSX.Element {
         Safe
       </StudioButton>
       <Spacer />
-      <StudioButton testID="top-save" label="Save the sidecar" tone="accent" disabled={() => saveBlocked(store.loadStatus())} onPress={() => void saveStudioSidecar(store)} width={56}>
+      <StudioButton testID="top-save" label="Save the sidecar" tone="accent" disabled={() => saveBlocked(store.loadStatus(), store.saveStatus())} onPress={() => void saveStudioSidecar(store)} width={56}>
         Save
       </StudioButton>
       <StudioButton label="Copy the overlay as TSX" onPress={() => void copyStudioTsx(store)}>
@@ -299,7 +299,7 @@ export function saveStatusText(store: StudioStore): { text: string; color: strin
   if (store.saveStatus() === "error") return { text: `Not saved: ${store.saveError() ?? "unknown error"}`, color: INK.rose };
   if (store.loadStatus() === "error") return { text: `Not loaded: ${store.loadError() ?? "unknown error"}. The file was left unchanged; Save and Export are off until it loads.`, color: INK.rose };
   if (store.loadStatus() === "idle") return { text: `Loading ${fileName(store.sidecarPath() ?? "")}…`, color: INK.muted };
-  if (store.saveStatus() === "saved" && store.editedWhileSaving()) return { text: `Saved ${fileName(store.sidecarPath() ?? "")}, except the changes made while it was saving`, color: INK.amber };
+  if (store.saveStatus() === "saved" && store.dirty() && store.editedWhileSaving()) return { text: `Saved ${fileName(store.sidecarPath() ?? "")}, except the changes made while it was saving`, color: INK.amber };
   if (store.dirty()) return { text: "Unsaved changes", color: INK.amber };
   if (store.saveStatus() === "saved") return { text: `Saved ${fileName(store.sidecarPath() ?? "")}`, color: INK.emerald };
   if (store.loadStatus() === "loaded") return { text: `Loaded ${fileName(store.sidecarPath() ?? "")}`, color: INK.muted };

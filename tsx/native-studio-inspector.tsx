@@ -785,9 +785,9 @@ function LayerRow(props: { store: StudioStore; layer: () => StudioLayer }) {
   );
 }
 
-export function exportDisabled(store: Pick<StudioStore, "mp4Status"> & Partial<Pick<StudioStore, "loadStatus">>, suggestions: readonly string[]): boolean {
+export function exportDisabled(store: Pick<StudioStore, "mp4Status"> & Partial<Pick<StudioStore, "loadStatus" | "saveStatus">>, suggestions: readonly string[]): boolean {
   const load: LoadStatus = store.loadStatus?.() ?? "loaded";
-  return suggestions.length === 0 || store.mp4Status() === "rendering" || saveBlocked(load);
+  return suggestions.length === 0 || store.mp4Status() === "rendering" || saveBlocked(load, store.saveStatus?.() ?? "idle");
 }
 
 function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
@@ -847,7 +847,7 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
       </Section>
       <Section title="Sidecar">
         <Text style={{ color: INK.muted, fontSize: 11, numberOfLines: 2 }}>{store.sidecarPath() ?? "No entry: this window was not opened by nsh-motion preview"}</Text>
-        <Text style={{ color: status().color, fontSize: 11 }}>{status().text}</Text>
+        <Text testID="project-status" style={{ color: status().color, fontSize: 11 }}>{status().text}</Text>
         <If when={store.loadStatus() === "error"}>
           {() => <Text style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>{`Not loaded: ${store.loadError() ?? "unknown error"}. The file was left unchanged; Save and Export are off until it loads.`}</Text>}
         </If>
@@ -855,7 +855,7 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
           {() => <Text style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>{saveError()}</Text>}
         </If>
         <ChipRow>
-          <StudioButton testID="project-save" label="Save the sidecar" disabled={() => saveBlocked(store.loadStatus())} onPress={() => void saveStudioSidecar(store)}>
+          <StudioButton testID="project-save" label="Save the sidecar" disabled={() => saveBlocked(store.loadStatus(), store.saveStatus())} onPress={() => void saveStudioSidecar(store)}>
             Save
           </StudioButton>
           <StudioButton testID="project-copy" label="Copy the overlay as TSX" onPress={copy}>

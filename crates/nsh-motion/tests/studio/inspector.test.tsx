@@ -474,12 +474,14 @@ test("the Duration field bakes a transition the shorter clip would re-time", asy
   expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
 });
 
-test("Export MP4 is disabled without an entry, while a render runs and while the sidecar loads or fails to load", () => {
+test("Export MP4 is disabled without an entry, while a render runs, while a Save is in flight and while the sidecar loads or fails to load", () => {
   expect(exportDisabled({ mp4Status: () => "idle" }, [])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "idle" }, ["out/main.mp4"])).toBe(false);
   expect(exportDisabled({ mp4Status: () => "rendering" }, ["out/main.mp4"])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "done" }, ["out/main.mp4"])).toBe(false);
   expect(exportDisabled({ mp4Status: () => "error" }, ["out/main.mp4"])).toBe(false);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "loaded", saveStatus: () => "saving" }, ["out/main.mp4"])).toBe(true);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "loaded", saveStatus: () => "saved" }, ["out/main.mp4"])).toBe(false);
   expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "error" }, ["out/main.mp4"])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "idle" }, ["out/main.mp4"])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "missing" }, ["out/main.mp4"])).toBe(false);

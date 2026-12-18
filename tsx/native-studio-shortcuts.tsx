@@ -67,7 +67,8 @@ const SHORTCUTS: Record<string, Run> = {
     store.dispatch({ type: "SELECT_TOOL", tool: "select" });
   },
   "mod+s": (store) => {
-    void saveStudioSidecar(store);
+    // why: the Save buttons are off while a Save is in flight; the key must not queue a second write behind it.
+    if (store.saveStatus() !== "saving") void saveStudioSidecar(store);
   },
   "shift+/": () => shortcutsOpen.set(!shortcutsOpen()),
   "[": (store) => reorder(store, "down"),

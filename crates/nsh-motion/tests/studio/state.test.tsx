@@ -13,6 +13,7 @@ import { PLAYBACK_RATES } from "../../../../tsx/playback.ts";
 import * as S from "../../../../tsx/native-studio-state.ts";
 import { clipOf } from "../../../../tsx/native-studio-stage.tsx";
 import { saveStatusText } from "../../../../tsx/native-studio.tsx";
+import { INK } from "../../../../tsx/native-studio-ui.tsx";
 import { isUndoable } from "./undoable.ts";
 import parity from "../fixtures/studio/export-parity.studio.json";
 import golden from "../fixtures/studio/export-parity.golden.json";
@@ -2141,6 +2142,12 @@ counted("dirty is derived from the saved documents: an undo back to them cleans,
   const saved = S.reduceStudio(added, { type: "MARK_SAVED" });
   check([saved.dirty, saved.saved]).toEqual([false, saved.documents]);
   check(S.reduceStudio(saved, { type: "MARK_SAVED" })).toBe(saved);
+  check(S.reduceStudio(saved, { type: "MARK_SAVED", documents: saved.documents })).toBe(saved);
+  check(S.reduceStudio(added, { type: "MARK_SAVED", documents: added.documents })).toEqual(saved);
+  // why: the store marks saved the documents it wrote, which can be the window of an earlier moment; dirty is then that window against them.
+  const overtaken = S.reduceStudio(undone, { type: "MARK_SAVED", documents: added.documents });
+  check([overtaken.dirty, overtaken.saved === added.documents, S.reduceStudio(overtaken, { type: "REDO" }).dirty]).toEqual([true, true, false]);
+  check(S.reduceStudio(saved, { type: "MARK_SAVED", documents: origin.documents }).dirty).toBe(true);
   const moved = S.reduceStudio(saved, { type: "MOVE_SELECTED", dx: 10, dy: 0 });
   check([moved.dirty, moved.saved]).toEqual([true, saved.documents]);
   const back = S.reduceStudio(moved, { type: "UNDO" });
@@ -3208,6 +3215,15 @@ counted("isStudioAction takes LOAD_SIDECAR with json or with documents and forma
   throws({ type: "LOAD_SIDECAR", documents, format: "1" }, 'invalid studio action "LOAD_SIDECAR": format must be a number');
 });
 
+counted("isStudioAction takes MARK_SAVED bare or with documents, and refuses every other payload", () => {
+  const documents = S.parseStudioSidecar(sidecarOf({ layers: [WEB_TEXT] }), fpsOf);
+  check([S.isStudioAction({ type: "MARK_SAVED" }), S.isStudioAction({ type: "MARK_SAVED", documents }), S.isStudioAction({ type: "MARK_SAVED", documents: {} })]).toEqual([true, true, true]);
+  for (const payload of [{ documents: [] }, { documents: null }, { documents: undefined }, { documents: "reel" }, { documents: 1 }]) {
+    check(S.isStudioAction({ type: "MARK_SAVED", ...payload })).toBe(false);
+    throws({ type: "MARK_SAVED", ...payload }, 'invalid studio action "MARK_SAVED": documents must be an object');
+  }
+});
+
 counted("a bad composition in a chunked load fails with the json path's message and the file is left unchanged", async () => {
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
   const writes: string[] = [];
@@ -3293,6 +3309,141 @@ counted("an edit that lands while a Save is in flight is not marked saved: the f
   await saveStudioSidecar(untouched);
   check([writes.length, ids(writes[3]), untouched.saveStatus(), untouched.saveError(), untouched.dirty(), saveStatusText(untouched).text]).toEqual([4, ["original", "layer-1"], "saved", null, false, "Saved video.studio.json"]);
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
+});
+
+// why: a write that lands only when released models a slow disk, so an action can be slipped in while the Save is in flight.
+type Disk = { landed: string[]; pending: { body: string; release: () => void; fail: () => void }[] };
+const slowDisk =
+  (disk: Disk): ((path: string, body: string) => Promise<void>) =>
+  (_path, body) =>
+    new Promise<void>((resolve, reject) => {
+      disk.pending.push({ body, release: () => { disk.landed.push(body); resolve(); }, fail: () => reject(new Error("disk full")) });
+    });
+async function until(ready: () => boolean): Promise<void> {
+  const start = Date.now();
+  while (!ready() && Date.now() - start < 20_000) await new Promise((resolve) => setTimeout(resolve, 5));
+  if (!ready()) throw new Error("the Save did not reach its write within 20 s");
+}
+const PATHS = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+const paths = (on: boolean): void => {
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = on ? PATHS : undefined;
+};
+
+counted("a change that brings the window back to the saved content while a Save is in flight is judged against the file: an undo, a delete, an edit back to the saved value or a marker removed again leaves the window dirty with the except wording, and the next Save writes it", async () => {
+  paths(true);
+  const except = "Saved video.studio.json, except the changes made while it was saving";
+  const plain = "Saved video.studio.json";
+  const original = sidecarOf({ layers: [{ ...WEB_TEXT, id: "original" }] });
+  const missing = (): Promise<string> => Promise.reject(Object.assign(new Error("no file"), { code: "ENOENT" }));
+  const content = (text: string): string => {
+    const reel = S.parseStudioSidecar(text, fpsOf).reel;
+    return json([reel.layers.map((layer) => layer.id), reel.layers[0]?.x, reel.markers]);
+  };
+  const shown = (store: StudioStore): string => json([store.layers().map((layer) => layer.id), store.layers()[0]?.x, store.markers()]);
+  const view = (store: StudioStore): unknown[] => [store.dirty(), store.saveStatus(), store.saveError(), store.editedWhileSaving(), saveStatusText(store).text, saveStatusText(store).color];
+  const overtaken = [true, "saved", null, true, except, INK.amber];
+  const clean = [false, "saved", null, false, plain, INK.emerald];
+  const unsaved = [true, "saved", null, false, "Unsaved changes", INK.amber];
+  const add: S.StudioAction = { type: "ADD_LAYER", kind: "text" };
+  const cases: [string, S.StudioAction[], S.StudioAction, boolean, boolean, unknown[]][] = [
+    ["an undo of the saved edit", [add], { type: "UNDO" }, false, true, overtaken],
+    ["an undo over a missing sidecar", [add], { type: "UNDO" }, true, false, overtaken],
+    ["a delete of the saved layer", [add], { type: "DELETE_SELECTED" }, true, false, overtaken],
+    ["an edit back to the saved value", [{ type: "UPDATE_LAYER", id: "original", patch: { x: 30 } }], { type: "UPDATE_LAYER", id: "original", patch: { x: 10 } }, false, true, overtaken],
+    ["a marker removed again", [{ type: "ADD_MARKER", frame: 5, label: "gone" }], { type: "DELETE_MARKER", frame: 5 }, false, true, overtaken],
+    ["an undo of one of two edits", [add, add], { type: "UNDO" }, false, false, overtaken],
+    ["a redo", [add, { type: "UNDO" }], { type: "REDO" }, false, false, overtaken],
+    ["no change", [add], { type: "SEEK", frame: 3 }, false, false, clean],
+  ];
+  for (const [label, edits, during, absent, back, outcome] of cases) {
+    const disk: Disk = { landed: [], pending: [] };
+    const store = createStudioStore(runnerPlayer(), { read: absent ? missing : async () => original, write: slowDisk(disk) });
+    await settled(store);
+    for (const edit of edits) store.dispatch(edit);
+    const written = shown(store);
+    const saving = saveStudioSidecar(store);
+    await until(() => disk.pending.length === 1);
+    check([store.saveStatus(), disk.landed.length], label).toEqual(["saving", 0]);
+    store.dispatch(during);
+    check(shown(store) !== written, `${label}: the window after the change`).toBe(outcome !== clean);
+    disk.pending[0].release();
+    await saving;
+    check([content(disk.landed[0]), back ? shown(store) === content(original) : null, ...view(store)], label).toEqual([written, back ? true : null, ...outcome]);
+    const again = saveStudioSidecar(store);
+    await until(() => disk.pending.length === 2);
+    check(store.saveStatus(), label).toBe("saving");
+    disk.pending[1].release();
+    await again;
+    check([content(disk.landed[1]) === shown(store), ...view(store)], `${label}: the next Save`).toEqual([true, ...clean]);
+  }
+  const disk: Disk = { landed: [], pending: [] };
+  const store = createStudioStore(runnerPlayer(), { read: async () => original, write: slowDisk(disk) });
+  await settled(store);
+  store.dispatch(add);
+  const saving = saveStudioSidecar(store);
+  await until(() => disk.pending.length === 1);
+  store.dispatch(add);
+  disk.pending[0].release();
+  await saving;
+  check([content(disk.landed[0]), shown(store), ...view(store)], "an edit during the Save").toEqual([json([["original", "layer-1"], 10, []]), json([["original", "layer-1", "layer-2"], 10, []]), ...overtaken]);
+  store.dispatch({ type: "ADD_MARKER", frame: 3 });
+  check(view(store), "a later edit").toEqual(unsaved);
+  store.dispatch({ type: "UNDO" });
+  check(view(store), "the later edit undone").toEqual(unsaved);
+  store.dispatch({ type: "UNDO" });
+  check([shown(store) === content(disk.landed[0]), ...view(store)], "back on the file's content").toEqual([true, ...clean]);
+  store.dispatch({ type: "REDO" });
+  check(view(store), "redo").toEqual(unsaved);
+  store.dispatch({ type: "UNDO" });
+  check(view(store), "undo").toEqual(clean);
+  paths(false);
+});
+
+counted("a Save called while one is in flight waits for it and then writes the window itself: one write is pending at a time, each promise settles after its own write, and a failed write before does not stop the next", async () => {
+  paths(true);
+  const original = sidecarOf({ layers: [{ ...WEB_TEXT, id: "original" }] });
+  const ids = (text: string): string[] => S.parseStudioSidecar(text, fpsOf).reel.layers.map((layer) => layer.id);
+  const disk: Disk = { landed: [], pending: [] };
+  const store = createStudioStore(runnerPlayer(), { read: async () => original, write: slowDisk(disk) });
+  await settled(store);
+  const done: number[] = [];
+  const track = (order: number, saving: Promise<void>): Promise<void> => saving.then(() => { done.push(order); });
+  const add = (): void => store.dispatch({ type: "ADD_LAYER", kind: "text" });
+  add();
+  const first = track(1, saveStudioSidecar(store));
+  await until(() => disk.pending.length === 1);
+  add();
+  const second = track(2, saveStudioSidecar(store));
+  const third = track(3, saveStudioSidecar(store));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check([disk.pending.length, done, store.saveStatus(), saveStatusText(store).text]).toEqual([1, [], "saving", "Saving…"]);
+  disk.pending[0].release();
+  await first;
+  await until(() => disk.pending.length === 2);
+  check([done, ids(disk.landed[0]), store.saveStatus(), saveStatusText(store).text]).toEqual([[1], ["original", "layer-1"], "saving", "Saving…"]);
+  disk.pending[1].release();
+  await second;
+  await until(() => disk.pending.length === 3);
+  check([done, disk.landed.map(ids), store.saveStatus()]).toEqual([[1, 2], [["original", "layer-1"], ["original", "layer-1", "layer-2"]], "saving"]);
+  disk.pending[2].release();
+  await third;
+  const written = ["original", "layer-1", "layer-2"];
+  check([done, disk.landed.map(ids), store.dirty(), store.saveStatus(), store.saveError(), saveStatusText(store).text]).toEqual([[1, 2, 3], [["original", "layer-1"], written, written], false, "saved", null, "Saved video.studio.json"]);
+  add();
+  const failing = track(4, saveStudioSidecar(store));
+  await until(() => disk.pending.length === 4);
+  add();
+  const queued = track(5, saveStudioSidecar(store));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check(disk.pending.length).toBe(4);
+  disk.pending[3].fail();
+  await failing;
+  await until(() => disk.pending.length === 5);
+  check([done, store.saveStatus(), saveStatusText(store).text], "the queued Save starts once the failed one settles").toEqual([[1, 2, 3, 4], "saving", "Saving…"]);
+  disk.pending[4].release();
+  await queued;
+  check([done, ids(disk.landed[3]), store.saveStatus(), store.saveError(), store.dirty(), saveStatusText(store).text]).toEqual([[1, 2, 3, 4, 5], ["original", "layer-1", "layer-2", "layer-3", "layer-4"], "saved", null, false, "Saved video.studio.json"]);
+  paths(false);
 });
 
 counted("a store created with a known sidecar path starts reading it at once", async () => {

@@ -43,10 +43,12 @@ one to the count, `CopySelected` and `LoadSidecar` reset it, and `Undo`, `Redo` 
 alone because it is not part of a snapshot.
 
 `dirty` is not written by any action: `saved` is `NoSaved` until `MarkSaved` or `LoadSidecar` records the
-documents, and `Next` derives `dirty'` from `docs'` and `saved'`. `ClipTo` only filters keyframes to the
-kept range, its end exclusive as the TypeScript `clipKeyframes`: every keyframe value in the model is 0, so
-the value a real cut resamples at its boundary cannot be told from the hold, and that property is the
-TypeScript checker's. So is the rule that an edit of an
+documents, and `Next` derives `dirty'` from `docs'` and `saved'`. The TypeScript `MARK_SAVED` may also carry the
+documents a Save wrote, which become `saved` as they are; `MarkSaved` here is the payload-less form
+(`saved' = docs`), the only one the mirror generates, and `Next` derives `dirty'` from either the same way.
+`ClipTo` only filters keyframes to the kept range, its end exclusive as the TypeScript `clipKeyframes`: every
+keyframe value in the model is 0, so the value a real cut resamples at its boundary cannot be told from the
+hold, and that property is the TypeScript checker's. So is the rule that an edit of an
 animated property writes the keyframe at the playhead (`UpdateLayer` in the model writes the field only), and
 the memory of in and out points per composition (`marksByComp` in the TypeScript state): the model's
 compositions share one length, so a mark never needs remembering there.

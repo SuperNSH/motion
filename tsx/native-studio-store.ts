@@ -22,8 +22,8 @@ export type LoadStatus = "idle" | "loaded" | "missing" | "error";
 export type SaveStatus = "idle" | "saving" | "saved" | "error";
 export type Mp4Status = "idle" | "rendering" | "done" | "error";
 
-export function saveBlocked(status: LoadStatus): boolean {
-  return status === "idle" || status === "error";
+export function saveBlocked(status: LoadStatus, save: SaveStatus): boolean {
+  return status === "idle" || status === "error" || save === "saving";
 }
 
 export type StudioStore = {
@@ -70,6 +70,7 @@ type Internals = {
   saveStatus: Signal<SaveStatus>;
   saveError: Signal<string | null>;
   editedWhileSaving: Signal<boolean>;
+  inFlight: Promise<void> | null;
   mp4Status: Signal<Mp4Status>;
   mp4Message: Signal<string | null>;
 };
@@ -143,7 +144,10 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
   const dispatch = (action: StudioAction): void => {
     const current = untracked(state);
     const next = reduceStudio(current, action);
-    if (next !== current) state.set(next);
+    if (next === current) return;
+    state.set(next);
+    // why: the except wording is for changes that overtook a Save; an edit after it settled is plain unsaved work.
+    if (next.documents !== current.documents && untracked(saveStatus) !== "saving") editedWhileSaving.set(false);
   };
 
   effect(() => {
@@ -245,6 +249,7 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
     saveStatus,
     saveError,
     editedWhileSaving,
+    inFlight: null,
     mp4Status,
     mp4Message,
   });
@@ -301,10 +306,22 @@ async function loadFrom(store: StudioStore, path: string): Promise<void> {
   }
 }
 
-export async function saveStudioSidecar(store: StudioStore): Promise<void> {
+export function saveStudioSidecar(store: StudioStore): Promise<void> {
   const io = internals.get(store);
+  if (io === undefined) return Promise.resolve();
+  // why: two writes in flight can land in either order and leave the older body on disk, so a Save called during one waits for it, then writes the window as it stands then.
+  if (io.inFlight !== null) return io.inFlight.then(() => saveStudioSidecar(store));
+  const running = writeSidecar(store, io);
+  io.inFlight = running;
+  const settled = (): void => {
+    if (io.inFlight === running) io.inFlight = null;
+  };
+  void running.then(settled, settled);
+  return running;
+}
+
+async function writeSidecar(store: StudioStore, io: Internals): Promise<void> {
   const path = store.sidecarPath();
-  if (io === undefined) return;
   if (path === null) {
     io.saveError.set("the studio has no sidecar path");
     io.saveStatus.set("error");
@@ -331,11 +348,9 @@ export async function saveStudioSidecar(store: StudioStore): Promise<void> {
       return;
     }
     await io.write(path, sidecarText(sidecar));
-    // why: the size count and the write span macrotasks, so an edit can land in between; marking it saved would leave it off disk under a Saved status.
-    const current = untracked(store.state);
-    const edited = current.documents !== snapshot.documents;
-    if (!edited) store.dispatch({ type: "MARK_SAVED" });
-    io.editedWhileSaving.set(edited && current.dirty);
+    // why: the size count and the write span macrotasks, so an edit can land in between; the file is the snapshot, so that is what the window is judged against.
+    store.dispatch({ type: "MARK_SAVED", documents: snapshot.documents });
+    io.editedWhileSaving.set(untracked(store.state).dirty);
     io.saveStatus.set("saved");
   } catch (error) {
     io.saveError.set(messageOf(error));

@@ -477,11 +477,102 @@ test("while the sidecar's first read is pending, Save and Export MP4 are off in 
   expect([text(app, "id:pending-written"), text(app, "id:save-status"), app.shows("text:Saved")]).toEqual(["original,layer-1", "Saved scene.studio.json", true]);
 });
 
+const EXCEPT = "Saved scene.studio.json, except the changes made while it was saving";
+const PLAIN = "Saved scene.studio.json";
+
+async function saving(): Promise<App> {
+  const app = await open("./saving.tsx", { width: 1175, height: 800, platform: "macos" });
+  await app.waitUntil(() => text(app, "id:saving-load") === "loaded", { timeout: 5000 });
+  await app.press("label:Project tab");
+  return app;
+}
+
+async function addLayer(app: App, label: string): Promise<void> {
+  await app.press(label);
+  await app.press("label:Project tab");
+}
+
+async function heldSave(app: App): Promise<void> {
+  await app.press("id:top-save");
+  await app.waitUntil(() => text(app, "id:saving-held") === "1", { timeout: 5000 });
+}
+
+async function released(app: App, landed: string): Promise<void> {
+  await app.press("label:Release the held write");
+  await app.waitUntil(() => text(app, "id:saving-landed") === landed && text(app, "id:saving-held") === "0", { timeout: 5000 });
+}
+
+const verdict = (app: App): string[] => [text(app, "id:save-status"), text(app, "id:project-status")];
+const controls = (app: App): boolean[] => [app.enabled("id:top-save"), app.enabled("id:project-save"), app.enabled("id:project-export")];
+const UNSAVED = ["Unsaved changes", "Unsaved changes"];
+
+test("an undo during a Save is judged against the file: both status lines say the window differs from it until a Save writes the window, and an undo back to the file, a redo and a later edit move them together", async () => {
+  const app = await saving();
+  expect([verdict(app), text(app, "id:saving-layers")]).toEqual([["Loaded scene.studio.json", "Saved"], "original"]);
+  await addLayer(app, "label:Add a text layer");
+  expect(verdict(app)).toEqual(UNSAVED);
+  await heldSave(app);
+  expect(verdict(app)).toEqual(["Saving…", "Unsaved changes"]);
+  await app.keyboard.press("mod+z");
+  expect(text(app, "id:saving-layers")).toBe("original");
+  await released(app, "1");
+  expect([text(app, "id:saving-written"), text(app, "id:saving-layers"), text(app, "id:saving-dirty"), verdict(app)], "the file holds the undone layer").toEqual(["original,layer-1", "original", "true", [EXCEPT, "Unsaved changes"]]);
+  await heldSave(app);
+  await released(app, "2");
+  expect([text(app, "id:saving-written"), verdict(app)], "the next Save writes the window").toEqual(["original", [PLAIN, "Saved"]]);
+  await addLayer(app, "label:Add a text layer");
+  await heldSave(app);
+  await addLayer(app, "label:Add a shape layer");
+  await released(app, "3");
+  expect([text(app, "id:saving-written"), text(app, "id:saving-layers"), verdict(app)], "an edit during the Save").toEqual(["original,layer-2", "original,layer-2,layer-3", [EXCEPT, "Unsaved changes"]]);
+  await app.keyboard.press("mod+z");
+  expect(verdict(app), "an undo back to the file's content").toEqual([PLAIN, "Saved"]);
+  await app.keyboard.press("mod+shift+z");
+  expect(verdict(app), "a redo").toEqual(UNSAVED);
+  await app.keyboard.press("mod+z");
+  expect(verdict(app)).toEqual([PLAIN, "Saved"]);
+  await addLayer(app, "label:Add a shape layer");
+  expect([verdict(app), text(app, "id:saving-written")], "a later edit").toEqual([UNSAVED, "original,layer-2"]);
+});
+
+test("while a Save is in flight Save, Cmd+S and Export MP4 are off and one write is pending; once it lands they are back on, and Export waits for the write in flight, then writes and renders once", async () => {
+  const app = await saving();
+  await addLayer(app, "label:Add a text layer");
+  await heldSave(app);
+  expect([text(app, "id:save-status"), controls(app), app.enabled("id:project-copy")]).toEqual(["Saving…", [false, false, false], true]);
+  await app.keyboard.press("mod+s");
+  await addLayer(app, "label:Add a shape layer");
+  await app.keyboard.press("mod+s");
+  await app.wait(100);
+  expect([text(app, "id:saving-held"), text(app, "id:saving-landed"), text(app, "id:saving-mp4")]).toEqual(["1", "0", "idle"]);
+  await released(app, "1");
+  expect([text(app, "id:saving-written"), verdict(app), controls(app)]).toEqual(["original,layer-1", [EXCEPT, "Unsaved changes"], [true, true, true]]);
+  await app.press("id:project-export");
+  await app.waitUntil(() => text(app, "id:saving-held") === "1", { timeout: 5000 });
+  expect([controls(app), text(app, "id:saving-mp4"), text(app, "id:saving-renders")], "Export's own Save is in flight").toEqual([[false, false, false], "idle", "0"]);
+  await app.keyboard.press("mod+s");
+  await app.wait(100);
+  expect([text(app, "id:saving-held"), text(app, "id:saving-renders")]).toEqual(["1", "0"]);
+  await released(app, "2");
+  expect([text(app, "id:saving-written"), verdict(app), text(app, "id:saving-renders")]).toEqual(["original,layer-1,layer-2", [PLAIN, "Saved"], "1"]);
+  await app.waitUntil(() => text(app, "id:saving-renders") === "1" && text(app, "id:saving-mp4") !== "rendering", { timeout: 5000 });
+  expect([text(app, "id:saving-mp4"), text(app, "id:saving-landed"), controls(app)]).toEqual(["error", "2", [true, true, true]]);
+  await heldSave(app);
+  const refused = await app.press("id:project-export").then(
+    () => "pressed",
+    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  );
+  expect([refused.includes("`id:project-export` is disabled"), text(app, "id:saving-held"), text(app, "id:saving-renders"), text(app, "id:saving-landed")], "Export pressed during a Save").toEqual([true, "1", "1", "2"]);
+  await released(app, "3");
+  expect([text(app, "id:saving-renders"), text(app, "id:saving-landed"), text(app, "id:saving-mp4")]).toEqual(["1", "3", "error"]);
+});
+
 test("saveStatusText orders saving, save errors, load errors, loading, saved but overtaken, dirty, saved, loaded and missing", () => {
   const store = (patch: Partial<Record<"saveStatus" | "saveError" | "editedWhileSaving" | "loadStatus" | "loadError" | "dirty" | "sidecarPath", () => unknown>>): StudioStore =>
     ({ saveStatus: () => "idle", saveError: () => null, editedWhileSaving: () => false, loadStatus: () => "missing", loadError: () => null, dirty: () => false, sidecarPath: () => "/tmp/reel.studio.json", ...patch }) as unknown as StudioStore;
   expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true }))).toEqual({ text: "Unsaved changes", color: INK.amber });
   expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true, editedWhileSaving: () => true }))).toEqual({ text: "Saved reel.studio.json, except the changes made while it was saving", color: INK.amber });
+  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => false, editedWhileSaving: () => true }))).toEqual({ text: "Saved reel.studio.json", color: INK.emerald });
   expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded" }))).toEqual({ text: "Saved reel.studio.json", color: INK.emerald });
   expect(saveStatusText(store({ saveStatus: () => "saving", loadStatus: () => "loaded", dirty: () => true, editedWhileSaving: () => true }))).toEqual({ text: "Saving…", color: INK.muted });
   expect(saveStatusText(store({ saveStatus: () => "error", saveError: () => "disk full", dirty: () => true }))).toEqual({ text: "Not saved: disk full", color: INK.rose });

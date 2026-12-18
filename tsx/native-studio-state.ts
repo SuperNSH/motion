@@ -249,7 +249,7 @@ export type StudioAction =
   | { type: "TOGGLE_GRID" }
   | { type: "LOAD_SIDECAR"; json: unknown; documents?: never; format?: never }
   | { type: "LOAD_SIDECAR"; documents: StudioDocuments; format: number; json?: never }
-  | { type: "MARK_SAVED" }
+  | { type: "MARK_SAVED"; documents?: StudioDocuments }
   | { type: "SYNC_PLAYBACK"; frame?: number; playing?: boolean; loop?: boolean; rate?: number; inFrame?: number | null; outFrame?: number | null; compId?: string }
   | { type: "LOAD_COMPS"; comps: StudioComp[] }
   | { type: "BEGIN_GESTURE" }
@@ -350,7 +350,7 @@ const ACTION_FIELDS: Record<StudioAction["type"], ActionFields> = {
   TOGGLE_GRID: { required: [], optional: [] },
   // why: the store hands LOAD_SIDECAR documents it parsed between macrotasks; json stays for one-call callers such as the model-checker mirror and the tests.
   LOAD_SIDECAR: { required: [], optional: [["json", "any"], ["documents", "object"], ["format", "number"]], either: [["json"], ["documents", "format"]] },
-  MARK_SAVED: { required: [], optional: [] },
+  MARK_SAVED: { required: [], optional: [["documents", "object"]] },
   SYNC_PLAYBACK: {
     required: [],
     optional: [["frame", "number"], ["playing", "boolean"], ["loop", "boolean"], ["rate", "number"], ["inFrame", "number|null"], ["outFrame", "number|null"], ["compId", "string"]],
@@ -1576,8 +1576,10 @@ function step(state: StudioState, action: StudioAction): StudioState {
         return loadSidecar(state, action.documents);
       }
       return loadSidecar(state, parseStudioSidecar(action.json, (id) => state.comps.find((item) => item.id === id)?.fps ?? 30));
-    case "MARK_SAVED":
-      return state.saved !== null && documentsEqual(state.documents, state.saved) ? state : apply(state, { saved: state.documents });
+    case "MARK_SAVED": {
+      const written = action.documents ?? state.documents;
+      return state.saved !== null && documentsEqual(written, state.saved) ? state : apply(state, { saved: written });
+    }
     case "SYNC_PLAYBACK": {
       const compId = action.compId === undefined ? state.activeCompId : state.comps.some((item) => item.id === action.compId) ? action.compId : state.activeCompId;
       const target = state.comps.find((item) => item.id === compId) ?? null;
