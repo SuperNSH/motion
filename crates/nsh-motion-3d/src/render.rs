@@ -973,7 +973,6 @@ fn apply_ssao(
     });
 }
 
-
 fn aces(color: Vec3) -> Vec3 {
     let input = Mat3::from_cols(
         Vec3::new(0.59719, 0.07600, 0.02840),

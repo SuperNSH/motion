@@ -5,8 +5,8 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::gpu::{GpuRenderer, render_gpu};
 use nsh_motion_3d::{
-    AlphaMode, Blending, Bloom, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object,
-    Result, Scene, Dof, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, primitive,
+    AlphaMode, Blending, Bloom, Dof, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object,
+    Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, primitive,
     render, srgb_color, text_mesh,
 };
 
@@ -1402,5 +1402,149 @@ fn dof_matches_cpu_across_antialias_ortho_bloom_and_reuses_lane_cleanly() -> Res
     let invalid = make_dof_scene(1, None, Some(make_dof_const(-1.0, 0.05, 0.02)), None)?;
     let err = renderer.encode_and_submit(&invalid, 32, 32).expect_err("GPU rejects invalid dof");
     assert!(err.message().contains("dof") && err.message().contains("Scene3D"), "{}", err.message());
+    Ok(())
+}
+
+#[test]
+fn sheen_and_toon_match_cpu_and_stay_deterministic() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let make_scene = |objects: Vec<Object>, env: Environment| -> Scene {
+        let mut scene = Scene::default();
+        scene.environment = env;
+        scene.tone_mapping = ToneMapping::Aces;
+        scene.antialias = 2;
+        scene.camera.position = Vec3::new(0.0, 0.4, 4.4);
+        scene.camera.target = Vec3::ZERO;
+        scene.background = Some(Vec4::new(0.02, 0.03, 0.05, 1.0));
+        scene.lights = vec![
+            light(LightKind::Directional, Vec3::new(2.0, 3.5, 4.0), 2.2, Vec3::ONE),
+            light(LightKind::Ambient, Vec3::ZERO, 0.25, Vec3::ONE),
+        ];
+        scene.objects = objects;
+        scene
+    };
+
+    let mut velvet = material(srgb_color(0.18, 0.20, 0.28).extend(1.0), 0.0, 0.75);
+    velvet.sheen = 1.0;
+    velvet.sheen_color = srgb_color(1.0, 0.4, 0.8);
+    velvet.sheen_roughness = 0.4;
+
+    let mut velvet_coat = velvet.clone();
+    velvet_coat.clearcoat = 0.7;
+    velvet_coat.clearcoat_roughness = 0.1;
+
+    let mut toon_matte = material(srgb_color(0.85, 0.85, 0.83).extend(1.0), 0.0, 0.85);
+    toon_matte.toon_steps = 3;
+
+    let mut toon_glossy = material(srgb_color(0.2, 0.55, 0.95).extend(1.0), 0.1, 0.2);
+    toon_glossy.toon_steps = 4;
+    toon_glossy.clearcoat = 0.8;
+    toon_glossy.clearcoat_roughness = 0.08;
+    toon_glossy.emissive = Vec3::new(0.04, 0.02, 0.0);
+
+    for (label, mat, env) in [
+        ("velvet_studio", velvet.clone(), Environment::Studio),
+        ("velvet_clearcoat", velvet_coat, Environment::Studio),
+        ("toon_matte", toon_matte.clone(), Environment::None),
+        ("toon_glossy_combo", toon_glossy, Environment::Studio),
+    ] {
+        let scene = make_scene(vec![mesh("sphere", &[0.95], Mat4::IDENTITY, mat)?], env);
+        let cpu = render(&scene, 192, 192, 4)?;
+        let gpu = renderer.encode_and_submit(&scene, 192, 192)?.read(&device, &queue)?;
+        let (db, sim) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 192, 192));
+        eprintln!("{label} GPU vs CPU: {db:.2} dB, SSIM {sim:.5}");
+        assert!(db >= 45.0 && sim >= 0.99, "{label} parity: {db:.2} dB, SSIM {sim:.5}");
+    }
+
+    let base_mat = material(srgb_color(0.4, 0.5, 0.6).extend(1.0), 0.0, 0.6);
+    let mut explicit_zero = base_mat.clone();
+    explicit_zero.sheen = 0.0;
+    explicit_zero.sheen_color = srgb_color(1.0, 0.4, 0.8);
+    explicit_zero.sheen_roughness = 0.4;
+    explicit_zero.toon_steps = 0;
+    let base_gpu = renderer
+        .encode_and_submit(
+            &make_scene(vec![mesh("sphere", &[0.9], Mat4::IDENTITY, base_mat.clone())?], Environment::Studio),
+            120,
+            120,
+        )?
+        .read(&device, &queue)?;
+    let zero_gpu = renderer
+        .encode_and_submit(
+            &make_scene(vec![mesh("sphere", &[0.9], Mat4::IDENTITY, explicit_zero)?], Environment::Studio),
+            120,
+            120,
+        )?
+        .read(&device, &queue)?;
+    assert_eq!(base_gpu.rgba, zero_gpu.rgba, "GPU sheen=0 toonSteps=0 matches baseline bit-identically");
+
+    let mut diff_toon = base_mat.clone();
+    diff_toon.toon_steps = 3;
+    let mut diff_sheen = base_mat.clone();
+    diff_sheen.sheen = 1.0;
+    diff_sheen.sheen_color = srgb_color(1.0, 0.4, 0.8);
+    let mut diff_sheen_rough = diff_sheen.clone();
+    diff_sheen_rough.sheen_roughness = 0.9;
+    let cache_scene = make_scene(
+        vec![
+            mesh("sphere", &[0.45], Mat4::from_translation(Vec3::new(-1.1, 0.0, 0.0)), base_mat)?,
+            mesh("sphere", &[0.45], Mat4::from_translation(Vec3::new(-0.35, 0.0, 0.0)), diff_toon)?,
+            mesh("sphere", &[0.45], Mat4::from_translation(Vec3::new(0.4, 0.0, 0.0)), diff_sheen)?,
+            mesh("sphere", &[0.45], Mat4::from_translation(Vec3::new(1.15, 0.0, 0.0)), diff_sheen_rough)?,
+        ],
+        Environment::None,
+    );
+    let cache_cpu = render(&cache_scene, 240, 120, 2)?;
+    let cache_gpu = renderer.encode_and_submit(&cache_scene, 240, 120)?.read(&device, &queue)?;
+    let cache_db = psnr(&cache_cpu.rgba, &cache_gpu.rgba);
+    assert!(cache_db >= 45.0, "distinct sheen/toon materials never merge in draw cache: {cache_db:.2} dB");
+    let velvet_gpu = renderer
+        .encode_and_submit(
+            &make_scene(vec![mesh("sphere", &[0.9], Mat4::IDENTITY, velvet.clone())?], Environment::Studio),
+            120,
+            120,
+        )?
+        .read(&device, &queue)?;
+    assert_ne!(base_gpu.rgba, velvet_gpu.rgba, "GPU velvet differs from baseline");
+
+    let shared = Arc::new(make_scene(vec![mesh("sphere", &[0.9], Mat4::IDENTITY, velvet)?], Environment::Studio));
+    let first = renderer.encode_and_submit(&shared, 128, 128)?.read(&device, &queue)?;
+    let expected = blake3::hash(&first.rgba);
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let (renderer, shared, device, queue) = (renderer.clone(), shared.clone(), &device, &queue);
+                scope.spawn(move || {
+                    blake3::hash(
+                        &renderer
+                            .encode_and_submit(&shared, 128, 128)
+                            .expect("encodes")
+                            .read(device, queue)
+                            .expect("read")
+                            .rgba,
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect()
+    });
+    assert!(hashes.iter().all(|h| *h == expected), "GPU sheen 1T == 4T deterministic");
+
+    for mutate in [
+        (|m: &mut Material| m.sheen = 2.0) as fn(&mut Material),
+        |m| m.sheen_roughness = -0.1,
+        |m| m.toon_steps = 1,
+        |m| m.toon_steps = 99,
+    ] {
+        let mut bad = Material::default();
+        mutate(&mut bad);
+        let bad_scene = make_scene(vec![mesh("sphere", &[0.5], Mat4::IDENTITY, bad)?], Environment::None);
+        assert!(renderer.encode_and_submit(&bad_scene, 32, 32).is_err(), "GPU rejects invalid sheen/toon");
+    }
     Ok(())
 }

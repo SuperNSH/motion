@@ -428,6 +428,10 @@ pub struct Material {
     pub roughness: f32,
     pub clearcoat: f32,
     pub clearcoat_roughness: f32,
+    pub sheen: f32,
+    pub sheen_color: Vec3,
+    pub sheen_roughness: f32,
+    pub toon_steps: u32,
     pub emissive: Vec3,
     pub wireframe: bool,
     pub flat_shading: bool,
@@ -456,6 +460,10 @@ impl Default for Material {
             roughness: 0.5,
             clearcoat: 0.0,
             clearcoat_roughness: 0.08,
+            sheen: 0.0,
+            sheen_color: Vec3::ONE,
+            sheen_roughness: 0.5,
+            toon_steps: 0,
             emissive: Vec3::ZERO,
             wireframe: false,
             flat_shading: false,
@@ -498,6 +506,21 @@ impl Material {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
+        if !self.sheen.is_finite() || !(0.0..=1.0).contains(&self.sheen) {
+            return Err(Error::new(format!("material sheen must be from 0 to 1, not {}", self.sheen)));
+        }
+        if !self.sheen_color.is_finite() || self.sheen_color.min_element() < 0.0 {
+            return Err(Error::new("material sheenColor must be finite and non-negative"));
+        }
+        if !self.sheen_roughness.is_finite() || !(0.0..=1.0).contains(&self.sheen_roughness) {
+            return Err(Error::new(format!(
+                "material sheenRoughness must be from 0 to 1, not {}",
+                self.sheen_roughness
+            )));
+        }
+        if self.toon_steps == 1 || self.toon_steps > 16 {
+            return Err(Error::new(format!("material toonSteps must be 0 or from 2 to 16, not {}", self.toon_steps)));
+        }
         for (slot, texture) in [
             ("material map", self.texture.as_deref()),
             ("material emissiveMap", self.emissive_map.as_deref()),

@@ -42,6 +42,10 @@ export type Material3D = {
   roughness?: number;
   clearcoat?: number;
   clearcoatRoughness?: number;
+  sheen?: number;
+  sheenColor?: ColorInput3D;
+  sheenRoughness?: number;
+  toonSteps?: number;
   emissive?: string;
   opacity?: number;
   wireframe?: boolean;
@@ -848,6 +852,7 @@ function clipPlaneJson(component: string, value: unknown): [number, number, numb
 function materialJson(component: string, material: Material3D | null | undefined): Record<string, unknown> | null {
   if (material === undefined || material === null) return null;
   const color = material.color === undefined || material.color === null ? null : colorInputJson(component, material.color as ColorInput3D);
+  const sheenColor = material.sheenColor === undefined || material.sheenColor === null ? null : colorInputJson(component, material.sheenColor);
   const emissive = material.emissive === undefined || material.emissive === null ? null : colorInputJson(component, material.emissive as ColorInput3D);
   return {
     color,
@@ -855,6 +860,10 @@ function materialJson(component: string, material: Material3D | null | undefined
     roughness: optionalFinite(component, "material roughness", material.roughness),
     clearcoat: optionalFinite(component, "material clearcoat", material.clearcoat),
     clearcoatRoughness: optionalFinite(component, "material clearcoatRoughness", material.clearcoatRoughness),
+    sheen: optionalFinite(component, "material sheen", material.sheen),
+    sheenColor: sheenColor === null ? null : sheenColor.slice(0, 3),
+    sheenRoughness: optionalFinite(component, "material sheenRoughness", material.sheenRoughness),
+    toonSteps: optionalFinite(component, "material toonSteps", material.toonSteps),
     emissive: emissive === null ? null : emissive.slice(0, 3),
     opacity: optionalFinite(component, "material opacity", material.opacity),
     wireframe: material.wireframe ?? false,
