@@ -357,8 +357,9 @@ needs that preview first.
 half-scale H.264 MP4 instead (VideoToolbox when available) to the system temp directory and opens it with `open` (macOS),
 `xdg-open` (Linux) or `start` (Windows). `--watch` polls the entry's directory and re-renders when a file changes.
 
-`nsh-motion preview <entry> --exact [--port N] [--host ADDR] [--no-open] [--composition ID] [--scale F] [--props JSON]
-[--system-fonts] [--motion-blur N]` serves the composition on 127.0.0.1 and opens a player page in the browser. Every frame the page shows is painted by the same
+**Legacy and deprecated (no longer maintained):** `nsh-motion preview <entry> --exact [--port N] [--host ADDR] [--no-open] [--composition ID] [--scale F] [--props JSON]
+[--system-fonts] [--motion-blur N]` serves the old web studio on 127.0.0.1 and prints a deprecation warning to stderr.
+Only the native studio (`nsh-motion preview`) is maintained going forward. Every frame the page shows is painted by the same
 engine, scene and painter as a render, so it is the video's picture; fonts, shadows and gradients in the native window
 above can differ slightly. It needs no `nsh` binary.
 

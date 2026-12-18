@@ -101,8 +101,8 @@ enum Cmd {
     Timeline(TimelineArgs),
     /// Capture a web page or a local .html file into a folder for <Img>: page.png, tokens.json and visible-text.txt.
     Capture(CaptureArgs),
-    /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it; with --exact,
-    /// serve the renderer's own frames in the browser.
+    /// Open the native studio window for an entry; with --video, render a half-scale MP4 and open it; with --exact
+    /// (legacy, deprecated, no longer maintained), serve the web studio in the browser.
     Preview(PreviewArgs),
     /// Print the compositions and what the first frames commit.
     Dev(DevArgs),
@@ -816,7 +816,8 @@ struct PreviewArgs {
     /// Render a half-scale MP4 and open it, instead of the preview window.
     #[arg(long, group = "mode")]
     video: bool,
-    /// Serve the composition's frames as the renderer paints them, and open them in the browser.
+    /// Legacy and deprecated (no longer maintained): serve the web studio in the browser; use `nsh-motion preview`
+    /// (the native studio) instead.
     #[arg(long, group = "mode")]
     exact: bool,
     /// Open the preview in NSH's host for this platform (nsh run --target) instead of a window here.
@@ -2609,6 +2610,9 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
 }
 
 fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    say!(
+        "warning: `preview --exact` (the web studio) is legacy and deprecated and is no longer maintained; use `nsh-motion preview` (the native studio)."
+    );
     let mut options = ExactOptions::new(args.entry.clone());
     options.composition = args.composition;
     options.props = parse_props(args.props.as_deref())?;

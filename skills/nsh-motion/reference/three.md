@@ -149,7 +149,7 @@ mount(() => <Composition id="studio" width={1920} height={1080} fps={30} duratio
 - One shadow map for the first directional light (default `2048x2048`, configurable via `shadowMapSize` `64..4096`); point and spot lights do not cast shadows. Wireframe and transparent meshes do not cast shadows.
 - Scene description cap: 8 MiB per scene (~3 `Surface3D` grids of 256 steps); store retains the 128 most recent scenes up to 64 MiB.
 - Camera view parallel to `up` automatically falls back to `Z` (or `X`), so straight-down top views render cleanly.
-- Live preview draws an empty box for `<Scene3D>`; use `nsh-motion still` or `preview --exact` to view 3D frames.
+- Live preview draws an empty box for `<Scene3D>`; use `nsh-motion still` (or the legacy, deprecated `preview --exact`) to view 3D frames.
 - GPU vs CPU bloom matches to ~48 dB (float texture vs f32), not byte-for-byte; a scene lit by an environment map with a sky backdrop matched to 65-68 dB on the test maps. Errors fail the render naming the component (`Mesh: unknown geometry "blob"`).
 - glTF animation plays node TRS clips and skins; morph target `weights` channels are ignored, and a model without clips fails the render when `animationTime` is given.
 

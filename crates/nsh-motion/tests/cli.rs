@@ -1070,6 +1070,27 @@ fn preview_exact_conflicts_with_video_and_no_open_needs_exact() {
 }
 
 #[test]
+fn preview_exact_warns_that_it_is_legacy_and_deprecated() {
+    let dir = scratch("preview-exact-deprecated");
+    let entry = write_composition(dir.path(), 640, 360);
+    let run_out = run(Command::new(binary())
+        .args(["preview", "--exact", "--no-open", "--props", "not-json"])
+        .arg(&entry)
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        stderr.contains("legacy and deprecated") && stderr.contains("no longer maintained"),
+        "expected deprecation warning on stderr, got: {stderr}"
+    );
+    let help = run(Command::new(binary()).args(["preview", "--help"]));
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        stdout.contains("--exact") && stdout.contains("legacy") && stdout.contains("deprecated"),
+        "expected --exact help to mark it legacy and deprecated, got: {stdout}"
+    );
+}
+
+#[test]
 fn preview_target_and_video_cannot_be_combined() {
     let dir = scratch("preview-target-video");
     let entry = write_composition(dir.path(), 640, 360);
