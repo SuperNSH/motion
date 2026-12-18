@@ -390,6 +390,8 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
             sheen_color: material.sheen_color,
             sheen_roughness: material.sheen_roughness,
             toon_steps: material.toon_steps,
+            anisotropy: material.anisotropy,
+            anisotropy_rotation: material.anisotropy_rotation,
             emissive,
             ao,
             receive_shadow: material.receive_shadow,

@@ -52,6 +52,8 @@ pub(crate) struct Surface {
     pub sheen_color: Vec3,
     pub sheen_roughness: f32,
     pub toon_steps: u32,
+    pub anisotropy: f32,
+    pub anisotropy_rotation: f32,
     pub emissive: Vec3,
     pub ao: f32,
     pub receive_shadow: bool,
@@ -179,6 +181,18 @@ impl Lighting {
         };
         let is_toon = surface.toon_steps >= 2;
         let toon_f = surface.toon_steps as f32;
+        let anisotropy = surface.anisotropy.clamp(0.0, 1.0);
+        let has_aniso = anisotropy > 0.0;
+        let (at, ab, tangent, bitangent, tv, bv) = if has_aniso {
+            let (sin_r, cos_r) = surface.anisotropy_rotation.sin_cos();
+            let (tangent, bitangent) = aniso_basis(normal, cos_r, sin_r);
+            let k = anisotropy * anisotropy;
+            let at = (alpha * (1.0 - k) + k).max(0.001);
+            let ab = alpha.max(0.001);
+            (at, ab, tangent, bitangent, tangent.dot(view), bitangent.dot(view))
+        } else {
+            (alpha, alpha, Vec3::X, Vec3::Y, 0.0, 0.0)
+        };
         let rim_factor = if has_sheen { (1.0 - nv).powi(3) } else { 0.0 };
         let sheen_atten =
             if has_sheen { 1.0 - 0.15 * sheen * sheen_color.max_element().min(1.0) * rim_factor } else { 1.0 };
@@ -207,6 +221,13 @@ impl Lighting {
                     rim_factor,
                     sheen_atten,
                     toon_steps: surface.toon_steps,
+                    has_aniso,
+                    at,
+                    ab,
+                    tangent,
+                    bitangent,
+                    tv,
+                    bv,
                 };
                 color += shade_rect_area(rect, params);
                 continue;
@@ -233,7 +254,13 @@ impl Lighting {
             let f_pow5 = (1.0 - vh).powi(5);
             if !is_toon && !has_sheen {
                 let fresnel = f0 + (Vec3::ONE - f0) * f_pow5;
-                let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
+                let ndf_vis = if has_aniso {
+                    ggx_aniso(at, ab, tangent.dot(half), bitangent.dot(half), nh)
+                        * smith_aniso(at, ab, tv, bv, tangent.dot(to_light), bitangent.dot(to_light), nv, nl)
+                } else {
+                    ggx(nh, alpha2) * smith(nl, nv, alpha2)
+                };
+                let specular = fresnel * energy_comp * ndf_vis;
                 let diffuse = (Vec3::ONE - fresnel) * (diffuse_albedo / PI) * diffuse_scale;
                 let mut contrib = diffuse + specular;
                 if coat > 0.0 {
@@ -263,7 +290,13 @@ impl Lighting {
                 color += contrib * radiance * visibility;
             } else {
                 let fresnel = f0 + (Vec3::ONE - f0) * f_pow5;
-                let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
+                let ndf_vis = if has_aniso {
+                    ggx_aniso(at, ab, tangent.dot(half), bitangent.dot(half), nh)
+                        * smith_aniso(at, ab, tv, bv, tangent.dot(to_light), bitangent.dot(to_light), nv, nl)
+                } else {
+                    ggx(nh, alpha2) * smith(nl, nv, alpha2)
+                };
+                let specular = fresnel * energy_comp * ndf_vis;
                 let diffuse = (Vec3::ONE - fresnel) * (diffuse_albedo / PI) * diffuse_scale;
                 let sheen_direct =
                     sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + 0.25 * rim_factor / PI);
@@ -323,7 +356,7 @@ impl Lighting {
             ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
         }
         let out = color + ibl * surface.ao + surface.emissive;
-        if (has_sheen || is_toon) && !out.is_finite() { Vec3::ZERO } else { out }
+        if (has_sheen || is_toon || has_aniso) && !out.is_finite() { Vec3::ZERO } else { out }
     }
 }
 
@@ -369,6 +402,13 @@ struct ShadePoint {
     rim_factor: f32,
     sheen_atten: f32,
     toon_steps: u32,
+    has_aniso: bool,
+    at: f32,
+    ab: f32,
+    tangent: Vec3,
+    bitangent: Vec3,
+    tv: f32,
+    bv: f32,
 }
 
 fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
@@ -473,7 +513,13 @@ fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
             let radius = (area * cos_l / PI).sqrt();
             let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
             let spec_norm = (s.alpha / (s.alpha + alpha_area)).powi(2);
-            let mut base_spec = fresnel * s.energy_comp * (ggx(nh, s.alpha2) * smith(nl, s.nv, s.alpha2) * spec_norm);
+            let ndf_vis = if s.has_aniso {
+                ggx_aniso(s.at, s.ab, s.tangent.dot(half), s.bitangent.dot(half), nh)
+                    * smith_aniso(s.at, s.ab, s.tv, s.bv, s.tangent.dot(to_light), s.bitangent.dot(to_light), s.nv, nl)
+            } else {
+                ggx(nh, s.alpha2) * smith(nl, s.nv, s.alpha2)
+            };
+            let mut base_spec = fresnel * s.energy_comp * (ndf_vis * spec_norm);
             if s.coat > 0.0 {
                 let f_coat = (0.04 + 0.96 * f_pow5) * s.coat;
                 let coat_norm = (s.coat_alpha / (s.coat_alpha + alpha_area)).powi(2);
@@ -505,7 +551,13 @@ fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
             let radius = (area * cos_l / PI).sqrt();
             let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
             let spec_norm = (s.alpha / (s.alpha + alpha_area)).powi(2);
-            let mut base_spec = fresnel * s.energy_comp * (ggx(nh, s.alpha2) * smith(nl, s.nv, s.alpha2) * spec_norm);
+            let ndf_vis = if s.has_aniso {
+                ggx_aniso(s.at, s.ab, s.tangent.dot(half), s.bitangent.dot(half), nh)
+                    * smith_aniso(s.at, s.ab, s.tv, s.bv, s.tangent.dot(to_light), s.bitangent.dot(to_light), s.nv, nl)
+            } else {
+                ggx(nh, s.alpha2) * smith(nl, s.nv, s.alpha2)
+            };
+            let mut base_spec = fresnel * s.energy_comp * (ndf_vis * spec_norm);
             base_spec =
                 base_spec * s.sheen_atten + s.sheen_tint * (charlie_d(nh, s.sheen_inv_alpha) * sheen_vis(nl, s.nv));
             if s.coat > 0.0 {
@@ -549,6 +601,34 @@ fn smith(nl: f32, nv: f32, alpha2: f32) -> f32 {
     let lambda_v = nl * (nv * nv * (1.0 - alpha2) + alpha2).sqrt();
     let lambda_l = nv * (nl * nl * (1.0 - alpha2) + alpha2).sqrt();
     0.5 / (lambda_v + lambda_l).max(1e-7)
+}
+
+fn aniso_basis(normal: Vec3, cos_r: f32, sin_r: f32) -> (Vec3, Vec3) {
+    let ref_up = if normal.y.abs() > 0.99 { Vec3::X } else { Vec3::Y };
+    let t0 = ref_up.cross(normal).normalize_or(Vec3::X);
+    let b0 = normal.cross(t0);
+    (t0 * cos_r + b0 * sin_r, -t0 * sin_r + b0 * cos_r)
+}
+
+fn ggx_aniso(at: f32, ab: f32, th: f32, bh: f32, nh: f32) -> f32 {
+    let a2 = at * ab;
+    let vx = ab * th;
+    let vy = at * bh;
+    let vz = a2 * nh;
+    let v2 = vx * vx + vy * vy + vz * vz;
+    if v2 <= 1e-20 || a2 <= 0.0 {
+        return 0.0;
+    }
+    let w = v2 / a2;
+    let d = a2 / (PI * w * w).max(1e-7);
+    if d.is_finite() { d } else { 0.0 }
+}
+
+fn smith_aniso(at: f32, ab: f32, tv: f32, bv: f32, tl: f32, bl: f32, nv: f32, nl: f32) -> f32 {
+    let lambda_v = nl * Vec3::new(at * tv, ab * bv, nv).length();
+    let lambda_l = nv * Vec3::new(at * tl, ab * bl, nl).length();
+    let vis = 0.5 / (lambda_v + lambda_l).max(1e-7);
+    if vis.is_finite() { vis } else { 0.0 }
 }
 
 fn env_brdf(roughness: f32, nv: f32) -> glam::Vec2 {

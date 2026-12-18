@@ -436,6 +436,8 @@ pub struct Material {
     pub sheen_color: Vec3,
     pub sheen_roughness: f32,
     pub toon_steps: u32,
+    pub anisotropy: f32,
+    pub anisotropy_rotation: f32,
     pub emissive: Vec3,
     pub wireframe: bool,
     pub flat_shading: bool,
@@ -474,6 +476,8 @@ impl Default for Material {
             sheen_color: Vec3::ONE,
             sheen_roughness: 0.5,
             toon_steps: 0,
+            anisotropy: 0.0,
+            anisotropy_rotation: 0.0,
             emissive: Vec3::ZERO,
             wireframe: false,
             flat_shading: false,
@@ -540,6 +544,15 @@ impl Material {
         }
         if self.toon_steps == 1 || self.toon_steps > 16 {
             return Err(Error::new(format!("material toonSteps must be 0 or from 2 to 16, not {}", self.toon_steps)));
+        }
+        if !self.anisotropy.is_finite() || !(0.0..=1.0).contains(&self.anisotropy) {
+            return Err(Error::new(format!("material anisotropy must be from 0 to 1, not {}", self.anisotropy)));
+        }
+        if !self.anisotropy_rotation.is_finite() {
+            return Err(Error::new(format!(
+                "material anisotropyRotation must be a finite number, not {}",
+                self.anisotropy_rotation
+            )));
         }
         for (slot, texture) in [
             ("material map", self.texture.as_deref()),

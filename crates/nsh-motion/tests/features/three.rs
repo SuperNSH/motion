@@ -1542,3 +1542,92 @@ fn glass_props_out_of_range_fail_the_render_naming_mesh_and_the_field() {
         assert!(error.contains("Mesh: ") && error.contains(message), "{message}: {error}");
     }
 }
+
+#[test]
+fn reactive_anisotropy_renders_with_cpu_gpu_parity_and_determinism() {
+    let still_aniso = |composition: &str, props: Option<serde_json::Value>, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("anisotropy.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/anisotropy.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some(composition.to_owned());
+        job.props = props;
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let wing_luma = |w: usize, pixels: &[u8], horizontal: bool| {
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for d in 18isize..=34 {
+            for sign in [-1isize, 1isize] {
+                let (x, y) =
+                    if horizontal { ((80 + sign * d) as usize, 80usize) } else { (80usize, (80 + sign * d) as usize) };
+                let p = pixel_at(w, pixels, x, y);
+                sum += 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+                count += 1;
+            }
+        }
+        sum / count as f64
+    };
+
+    let (w, iso) = still_aniso("brushed", None, 0, Renderer::Cpu).expect("CPU frame 0");
+    let (_, rot0) = still_aniso("brushed", None, 1, Renderer::Cpu).expect("CPU frame 1");
+    let (_, rot90) = still_aniso("brushed", None, 2, Renderer::Cpu).expect("CPU frame 2");
+    assert_ne!(iso, rot0, "reactive anisotropy changes image");
+    assert_ne!(rot0, rot90, "reactive anisotropyRotation changes image");
+    assert!(wing_luma(w, &rot0, true) > wing_luma(w, &rot0, false) + 40.0, "frame 1 stretches horizontally");
+    assert!(wing_luma(w, &rot90, false) > wing_luma(w, &rot90, true) + 40.0, "frame 2 rotates 90 degrees vertically");
+
+    let (_, base) = still_aniso("baseline", Some(json!({ "mode": "default" })), 0, Renderer::Cpu).expect("baseline");
+    let (_, zero) = still_aniso("baseline", Some(json!({ "mode": "explicit-zero" })), 0, Renderer::Cpu).expect("zero");
+    assert_eq!(base, zero, "anisotropy=0 matches baseline bit-identically on CPU");
+
+    for frame in [1u32, 2u32] {
+        match still_aniso("brushed", None, frame, Renderer::Gpu) {
+            Ok((_, gpu)) => {
+                let (_, cpu) = still_aniso("brushed", None, frame, Renderer::Cpu).expect("CPU frame");
+                let db = psnr(&cpu, &gpu);
+                assert!(db >= 45.0, "TSX anisotropy frame {frame} GPU matches CPU: {db:.2} dB");
+            }
+            Err(_) if !cfg!(target_os = "macos") => {}
+            Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+        }
+    }
+
+    let one = video_hashes("anisotropy.tsx", "brushed", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("anisotropy.tsx", "brushed", 4), "TSX anisotropy CPU 1T == 4T");
+    if cfg!(target_os = "macos") {
+        let base_gpu =
+            still_aniso("baseline", Some(json!({ "mode": "default" })), 0, Renderer::Gpu).expect("GPU base").1;
+        let zero_gpu =
+            still_aniso("baseline", Some(json!({ "mode": "explicit-zero" })), 0, Renderer::Gpu).expect("GPU zero").1;
+        assert_eq!(base_gpu, zero_gpu, "anisotropy=0 matches baseline bit-identically on GPU");
+
+        let gpu_hashes = |workers: usize| {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let hashes = dir.path().join("hashes.txt");
+            let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/anisotropy.tsx");
+            let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+            job.composition = Some("brushed".to_owned());
+            job.concurrency = Some(workers);
+            job.renderer = Renderer::Gpu;
+            job.frame_hashes = Some(hashes.clone());
+            job.hardware = nsh_media::Hardware::Software;
+            nsh_motion::render(&job, |_| {}).expect("renders");
+            std::fs::read_to_string(&hashes).expect("the hash file")
+        };
+        let gpu_one = gpu_hashes(1);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(gpu_one, gpu_hashes(4), "TSX anisotropy GPU 1T == 4T");
+    }
+
+    for (mode, expected) in [("bad-aniso-high", "anisotropy"), ("bad-aniso-neg", "anisotropy")] {
+        let err = still_in("anisotropy.tsx", Some("baseline"), Some(json!({ "mode": mode })), 0)
+            .expect_err("invalid anisotropy should fail");
+        let msg = err.to_string();
+        assert!(msg.contains(expected), "expected {expected} for {mode}, got: {msg}");
+    }
+}

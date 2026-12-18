@@ -53,6 +53,8 @@ export type Material3D = {
   thickness?: number;
   attenuationColor?: ColorInput3D;
   attenuationDistance?: number | "infinity";
+  anisotropy?: number;
+  anisotropyRotation?: number;
   emissive?: string;
   opacity?: number;
   wireframe?: boolean;
@@ -954,6 +956,8 @@ function materialJson(component: string, material: Material3D | null | undefined
     attenuationColor,
     attenuationDistance:
       material.attenuationDistance === "infinity" ? "infinity" : optionalFinite(component, "material attenuationDistance", material.attenuationDistance),
+    anisotropy: optionalFinite(component, "material anisotropy", material.anisotropy),
+    anisotropyRotation: optionalFinite(component, "material anisotropyRotation", material.anisotropyRotation),
     emissive: emissive === null ? null : emissive.slice(0, 3),
     opacity: optionalFinite(component, "material opacity", material.opacity),
     wireframe: material.wireframe ?? false,

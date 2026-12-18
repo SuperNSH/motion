@@ -847,6 +847,12 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
     if let Some(value) = fields.get("attenuationDistance").filter(|value| !value.is_null()) {
         material.attenuation_distance = attenuation_distance(Some(value))?;
     }
+    if let Some(value) = fields.get("anisotropy").filter(|value| !value.is_null()) {
+        material.anisotropy = unit(Some(value), "material anisotropy")?;
+    }
+    if let Some(value) = fields.get("anisotropyRotation").filter(|value| !value.is_null()) {
+        material.anisotropy_rotation = number(Some(value), "material anisotropyRotation")?;
+    }
     material.wireframe = flag(fields.get("wireframe"), "material wireframe", false)?;
     material.flat_shading = flag(fields.get("flatShading"), "material flatShading", false)?;
     material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", false)?;

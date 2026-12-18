@@ -2032,3 +2032,236 @@ fn a_refractive_gpu_frame_refracts_blurs_and_tints_like_the_cpu() -> Result<()> 
     assert!(c[1] > c[2] && c[2] > c[0] && c[3] == 255, "the volume tints the white backdrop: {c:?}");
     Ok(())
 }
+
+fn gpu_wing_luma(image: &Image, horizontal: bool) -> f64 {
+    let cx = image.width / 2;
+    let cy = image.height / 2;
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for d in 18u32..=34 {
+        for sign in [-1i32, 1i32] {
+            let (x, y) = if horizontal {
+                ((cx as i32 + sign * d as i32) as u32, cy)
+            } else {
+                (cx, (cy as i32 + sign * d as i32) as u32)
+            };
+            let idx = ((y * image.width + x) * 4) as usize;
+            sum += 0.299 * f64::from(image.rgba[idx])
+                + 0.587 * f64::from(image.rgba[idx + 1])
+                + 0.114 * f64::from(image.rgba[idx + 2]);
+            count += 1;
+        }
+    }
+    sum / count as f64
+}
+
+#[test]
+fn anisotropy_matches_cpu_and_stays_deterministic() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let make_scene = |objects: Vec<Object>, lights: Vec<Light>, env: Environment, tone: ToneMapping| -> Scene {
+        let mut scene = Scene::default();
+        scene.environment = env;
+        scene.tone_mapping = tone;
+        scene.antialias = 1;
+        scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+        scene.lights = lights;
+        scene.objects = objects;
+        scene
+    };
+
+    let sun_front = vec![light(LightKind::Directional, Vec3::new(0.0, 0.0, 4.0), 2.5, Vec3::ONE)];
+    let mut brushed_0 = material(srgb_color(0.85, 0.86, 0.88).extend(1.0), 1.0, 0.25);
+    brushed_0.anisotropy = 0.85;
+    brushed_0.anisotropy_rotation = 0.0;
+
+    let mut brushed_90 = brushed_0.clone();
+    brushed_90.anisotropy_rotation = std::f32::consts::FRAC_PI_2;
+
+    let mut brushed_coat = brushed_0.clone();
+    brushed_coat.clearcoat = 0.8;
+    brushed_coat.clearcoat_roughness = 0.08;
+
+    let mut brushed_sheen = brushed_0.clone();
+    brushed_sheen.metalness = 0.4;
+    brushed_sheen.sheen = 0.7;
+    brushed_sheen.sheen_color = srgb_color(1.0, 0.45, 0.8);
+
+    let mut rect_light = Light::default();
+    rect_light.kind = LightKind::RectArea { width: 2.2, height: 0.7 };
+    rect_light.color = Vec3::ONE;
+    rect_light.intensity = 3.0;
+    rect_light.position = Vec3::new(0.0, 1.2, 3.2);
+    rect_light.target = Vec3::ZERO;
+    let rect_lights = vec![rect_light];
+    let point_spot_lights = vec![
+        light(LightKind::Point, Vec3::new(1.5, 2.0, 3.0), 18.0, Vec3::new(1.0, 0.9, 0.8)),
+        light(LightKind::Spot { cone_degrees: 35.0 }, Vec3::new(-1.5, 2.2, 3.0), 20.0, Vec3::new(0.8, 0.9, 1.0)),
+    ];
+
+    for (label, objs, lights, env, tone) in [
+        (
+            "aniso_rot0",
+            vec![mesh("sphere", &[1.0], Mat4::IDENTITY, brushed_0.clone())?],
+            sun_front.clone(),
+            Environment::None,
+            ToneMapping::Linear,
+        ),
+        (
+            "aniso_rot90",
+            vec![mesh("sphere", &[1.0], Mat4::IDENTITY, brushed_90.clone())?],
+            sun_front.clone(),
+            Environment::None,
+            ToneMapping::Linear,
+        ),
+        (
+            "aniso_clearcoat_studio",
+            vec![mesh("sphere", &[0.95], Mat4::IDENTITY, brushed_coat)?],
+            sun_front.clone(),
+            Environment::Studio,
+            ToneMapping::Aces,
+        ),
+        (
+            "aniso_sheen_studio",
+            vec![mesh("sphere", &[0.95], Mat4::IDENTITY, brushed_sheen)?],
+            sun_front.clone(),
+            Environment::Studio,
+            ToneMapping::Aces,
+        ),
+        (
+            "aniso_rect_area",
+            vec![mesh("plane", &[2.8, 2.8], Mat4::IDENTITY, brushed_0.clone())?],
+            rect_lights,
+            Environment::None,
+            ToneMapping::Aces,
+        ),
+        (
+            "aniso_floor_point_spot",
+            vec![mesh(
+                "plane",
+                &[4.0, 4.0],
+                Mat4::from_translation(Vec3::new(0.0, -0.7, 0.0)) * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                brushed_0.clone(),
+            )?],
+            point_spot_lights,
+            Environment::None,
+            ToneMapping::Aces,
+        ),
+    ] {
+        let scene = make_scene(objs, lights, env, tone);
+        let cpu = render(&scene, 160, 160, 1)?;
+        let gpu = renderer.encode_and_submit(&scene, 160, 160)?.read(&device, &queue)?;
+        let (db, sim) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 160, 160));
+        eprintln!("{label} GPU vs CPU: {db:.2} dB, SSIM {sim:.5}");
+        assert!(db >= 45.0 && sim >= 0.99, "{label} parity: {db:.2} dB, SSIM {sim:.5}");
+        if label == "aniso_rot0" {
+            let (h, v) = (gpu_wing_luma(&gpu, true), gpu_wing_luma(&gpu, false));
+            assert!(h > v + 40.0, "GPU rot=0 stretches horizontally: h={h:.2} v={v:.2}");
+        } else if label == "aniso_rot90" {
+            let (h, v) = (gpu_wing_luma(&gpu, true), gpu_wing_luma(&gpu, false));
+            assert!(v > h + 40.0, "GPU rot=pi/2 stretches vertically: h={h:.2} v={v:.2}");
+        }
+    }
+
+    let base_mat = material(srgb_color(0.85, 0.86, 0.88).extend(1.0), 1.0, 0.25);
+    let mut explicit_zero = base_mat.clone();
+    explicit_zero.anisotropy = 0.0;
+    explicit_zero.anisotropy_rotation = 1.23;
+    let base_gpu = renderer
+        .encode_and_submit(
+            &make_scene(
+                vec![mesh("sphere", &[0.95], Mat4::IDENTITY, base_mat.clone())?],
+                sun_front.clone(),
+                Environment::Studio,
+                ToneMapping::Aces,
+            ),
+            120,
+            120,
+        )?
+        .read(&device, &queue)?;
+    let zero_gpu = renderer
+        .encode_and_submit(
+            &make_scene(
+                vec![mesh("sphere", &[0.95], Mat4::IDENTITY, explicit_zero)?],
+                sun_front.clone(),
+                Environment::Studio,
+                ToneMapping::Aces,
+            ),
+            120,
+            120,
+        )?
+        .read(&device, &queue)?;
+    assert_eq!(base_gpu.rgba, zero_gpu.rgba, "GPU anisotropy=0 matches baseline bit-identically");
+
+    let mut brushed_45 = brushed_0.clone();
+    brushed_45.anisotropy_rotation = std::f32::consts::FRAC_PI_4;
+    let cache_scene = make_scene(
+        vec![
+            mesh("sphere", &[0.42], Mat4::from_translation(Vec3::new(-1.05, 0.0, 0.0)), base_mat)?,
+            mesh("sphere", &[0.42], Mat4::from_translation(Vec3::new(-0.35, 0.0, 0.0)), brushed_0.clone())?,
+            mesh("sphere", &[0.42], Mat4::from_translation(Vec3::new(0.35, 0.0, 0.0)), brushed_90)?,
+            mesh("sphere", &[0.42], Mat4::from_translation(Vec3::new(1.05, 0.0, 0.0)), brushed_45)?,
+        ],
+        sun_front.clone(),
+        Environment::None,
+        ToneMapping::Aces,
+    );
+    let cache_cpu = render(&cache_scene, 240, 120, 1)?;
+    let cache_gpu = renderer.encode_and_submit(&cache_scene, 240, 120)?.read(&device, &queue)?;
+    let cache_db = psnr(&cache_cpu.rgba, &cache_gpu.rgba);
+    assert!(cache_db >= 45.0, "distinct anisotropy materials never merge in draw cache: {cache_db:.2} dB");
+
+    let shared = Arc::new(make_scene(
+        vec![mesh("sphere", &[0.95], Mat4::IDENTITY, brushed_0)?],
+        sun_front.clone(),
+        Environment::Studio,
+        ToneMapping::Aces,
+    ));
+    let first = renderer.encode_and_submit(&shared, 128, 128)?.read(&device, &queue)?;
+    let expected = blake3::hash(&first.rgba);
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let (renderer, shared, device, queue) = (renderer.clone(), shared.clone(), &device, &queue);
+                scope.spawn(move || {
+                    blake3::hash(
+                        &renderer
+                            .encode_and_submit(&shared, 128, 128)
+                            .expect("encodes")
+                            .read(device, queue)
+                            .expect("read")
+                            .rgba,
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect()
+    });
+    assert!(hashes.iter().all(|h| *h == expected), "GPU anisotropy 1T == 4T deterministic");
+
+    for (mutate, needle) in [
+        ((|m: &mut Material| m.anisotropy = 1.5) as fn(&mut Material), "anisotropy"),
+        (|m| m.anisotropy = -0.1, "anisotropy"),
+        (|m| m.anisotropy = f32::NAN, "anisotropy"),
+        (|m| m.anisotropy_rotation = f32::INFINITY, "anisotropyRotation"),
+    ] {
+        let mut bad = Material::default();
+        mutate(&mut bad);
+        let bad_scene = make_scene(
+            vec![mesh("sphere", &[0.5], Mat4::IDENTITY, bad)?],
+            sun_front.clone(),
+            Environment::None,
+            ToneMapping::Aces,
+        );
+        let msg =
+            renderer.encode_and_submit(&bad_scene, 32, 32).expect_err("GPU rejects invalid anisotropy").to_string();
+        assert!(msg.contains(needle), "expected {needle} in {msg}");
+    }
+    Ok(())
+}
