@@ -12,8 +12,8 @@ use crate::extrude;
 use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
-    Blending, Bloom, Camera, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, Scene, Texture,
-    ToneMapping, check_clip_plane, check_transform, srgb_color,
+    Blending, Bloom, Camera, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, Scene, Ssao,
+    Texture, ToneMapping, check_clip_plane, check_transform, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -103,6 +103,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         },
         fog: fog(root.get("fog")).map_err(scene_error)?,
         bloom: bloom(root.get("bloom")).map_err(scene_error)?,
+        ssao: ssao(root.get("ssao")).map_err(scene_error)?,
         ..Scene::default()
     };
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
@@ -1029,6 +1030,27 @@ fn bloom(value: Option<&Value>) -> Result<Option<Bloom>> {
         bloom.radius = unit(Some(value), "bloom radius")?;
     }
     Ok(Some(bloom))
+}
+
+fn ssao(value: Option<&Value>) -> Result<Option<Ssao>> {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => Ok(Some(Ssao::default())),
+        Some(Value::Object(fields)) => {
+            let mut ssao = Ssao::default();
+            if let Some(value) = fields.get("radius").filter(|value| !value.is_null()) {
+                ssao.radius = positive(Some(value), "ssao radius")?;
+            }
+            if let Some(value) = fields.get("intensity").filter(|value| !value.is_null()) {
+                ssao.intensity = positive_or_zero(Some(value), "ssao intensity")?;
+            }
+            if let Some(value) = fields.get("bias").filter(|value| !value.is_null()) {
+                ssao.bias = positive_or_zero(Some(value), "ssao bias")?;
+            }
+            Ok(Some(ssao))
+        }
+        Some(_) => Err(Error::new("ssao must be a boolean or an object")),
+    }
 }
 
 fn antialias(value: Option<&Value>) -> Result<u32> {

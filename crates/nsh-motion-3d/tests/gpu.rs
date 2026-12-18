@@ -6,7 +6,7 @@ use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::gpu::{GpuRenderer, render_gpu};
 use nsh_motion_3d::{
     AlphaMode, Blending, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object, Result,
-    Scene, Text3DOptions, Texture, ToneMapping, lathe_mesh, primitive, render, srgb_color, text_mesh,
+    Scene, Ssao, Text3DOptions, Texture, ToneMapping, lathe_mesh, primitive, render, srgb_color, text_mesh,
 };
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -896,5 +896,92 @@ fn texture_uv_offset_and_rotation_match_cpu_gpu_determinism_and_identity() -> Re
     let bad_scene = make_scene(bad_mat)?;
     assert!(render(&bad_scene, 32, 32, 1).is_err(), "CPU rejects non-finite UV offset");
     assert!(render_gpu(&device, &queue, &bad_scene, 32, 32).is_err(), "GPU rejects non-finite UV offset");
+    Ok(())
+}
+
+#[test]
+fn ssao_matches_cpu_and_is_deterministic_on_gpu() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let make_scene = |antialias: u32, ortho: bool, ssao: Option<Ssao>| -> Result<Scene> {
+        let mut scene = Scene::default();
+        scene.environment = Environment::None;
+        scene.shadows = false;
+        scene.antialias = antialias;
+        scene.tone_mapping = ToneMapping::Linear;
+        scene.background = Some(Vec4::new(0.05, 0.05, 0.08, 1.0));
+        scene.camera.position = Vec3::new(0.0, 1.8, 3.8);
+        scene.camera.target = Vec3::new(0.0, 0.3, 0.0);
+        if ortho {
+            scene.camera.ortho_height = Some(4.0);
+        }
+        scene.lights = vec![
+            light(LightKind::Ambient, Vec3::ZERO, 0.75, Vec3::ONE),
+            light(LightKind::Directional, Vec3::new(2.0, 5.0, 4.0), 0.5, Vec3::ONE),
+        ];
+        let mat = material(Vec4::new(0.85, 0.85, 0.85, 1.0), 0.0, 0.9);
+        scene.objects = vec![
+            mesh("box", &[6.0, 0.1, 6.0], Mat4::from_translation(Vec3::new(0.0, -0.05, 0.0)), mat.clone())?,
+            mesh("box", &[1.2, 1.2, 1.2], Mat4::from_translation(Vec3::new(0.0, 0.6, 0.0)), mat)?,
+        ];
+        scene.ssao = ssao;
+        Ok(scene)
+    };
+
+    let ssao_cfg = |radius: f32, intensity: f32, bias: f32| {
+        let mut s = Ssao::default();
+        s.radius = radius;
+        s.intensity = intensity;
+        s.bias = bias;
+        s
+    };
+
+    let base_gpu = gpu_image(&device, &queue, &make_scene(2, false, None)?, 160, 160);
+    let zero_gpu = gpu_image(&device, &queue, &make_scene(2, false, Some(ssao_cfg(0.5, 0.0, 0.025)))?, 160, 160);
+    assert_eq!(base_gpu.rgba, zero_gpu.rgba, "GPU intensity 0 matches baseline bit-identically");
+
+    let ssao = Some(ssao_cfg(0.6, 1.4, 0.025));
+    for antialias in [1, 2, 4] {
+        let scene = make_scene(antialias, false, ssao)?;
+        let cpu = render(&scene, 160, 160, 4)?;
+        let gpu = gpu_image(&device, &queue, &scene, 160, 160);
+        let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 160, 160));
+        eprintln!("ssao aa={antialias}: {db:.2} dB, SSIM {similar:.5}");
+        assert!(db >= 38.0 && similar >= 0.99, "ssao aa={antialias}: {db:.2} dB, SSIM {similar:.5}");
+    }
+
+    let ortho_scene = make_scene(2, true, ssao)?;
+    let ortho_cpu = render(&ortho_scene, 160, 160, 4)?;
+    let ortho_gpu = gpu_image(&device, &queue, &ortho_scene, 160, 160);
+    let (db, similar) = (psnr(&ortho_cpu.rgba, &ortho_gpu.rgba), ssim(&ortho_cpu.rgba, &ortho_gpu.rgba, 160, 160));
+    eprintln!("ssao ortho: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 38.0 && similar >= 0.99, "ssao ortho: {db:.2} dB, SSIM {similar:.5}");
+
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let scene = Arc::new(make_scene(2, false, ssao)?);
+    let paint = |renderer: &GpuRenderer, scene: &Scene| {
+        blake3::hash(
+            &renderer.encode_and_submit(scene, 160, 160).expect("encodes").read(&device, &queue).expect("read").rgba,
+        )
+    };
+    let one = paint(&renderer, &scene);
+    let hashes: Vec<_> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let (renderer, scene) = (renderer.clone(), scene.clone());
+                let paint = &paint;
+                scope.spawn(move || paint(&renderer, &scene))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect()
+    });
+    assert!(hashes.iter().all(|h| *h == one), "GPU SSAO 1T == 4T");
+
+    let bad = make_scene(1, false, Some(ssao_cfg(-1.0, 1.0, 0.025)))?;
+    let err = render_gpu(&device, &queue, &bad, 32, 32).expect_err("GPU rejects invalid ssao").to_string();
+    assert!(err.contains("Scene3D") && err.contains("ssao"), "{err}");
     Ok(())
 }

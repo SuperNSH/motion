@@ -136,6 +136,7 @@ export type Scene3DDesc = {
   exposure?: number;
   fog?: Fog3D | null;
   bloom?: Bloom3D | null;
+  ssao?: Ssao3D | boolean | null;
   lights?: LightDesc3D[];
   objects?: ObjectDesc3D[];
 };
@@ -160,6 +161,8 @@ export type Fog3D =
 
 export type Bloom3D = { threshold?: number; intensity?: number; radius?: number };
 
+export type Ssao3D = { radius?: number; intensity?: number; bias?: number };
+
 export type ShadowFlags3D = { castShadow?: boolean; receiveShadow?: boolean };
 
 export type Scene3DProps = {
@@ -176,6 +179,7 @@ export type Scene3DProps = {
   exposure?: number;
   fog?: Fog3D;
   bloom?: Bloom3D;
+  ssao?: Value<Ssao3D | boolean | null>;
   children?: unknown;
 };
 
@@ -763,6 +767,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     exposure: finite(component, "exposure", desc.exposure ?? 1),
     fog: desc.fog === null ? null : fogJson(component, desc.fog),
     bloom: desc.bloom === null ? null : bloomJson(component, desc.bloom),
+    ssao: ssaoJson(component, desc.ssao),
     lights,
     objects,
   };
@@ -848,6 +853,30 @@ function bloomJson(component: string, bloom: Bloom3D | undefined): Record<string
   };
 }
 
+function ssaoJson(
+  component: string,
+  ssao: Ssao3D | boolean | null | undefined,
+): Record<string, unknown> | boolean | null {
+  if (ssao === undefined || ssao === null || ssao === false) return null;
+  if (ssao === true) return true;
+  if (typeof ssao !== "object" || Array.isArray(ssao)) {
+    throw new Error(`${component}: ssao must be a boolean or an object`);
+  }
+  const radius = optionalFinite(component, "ssao radius", ssao.radius);
+  if (radius !== null && radius <= 0) {
+    throw new Error(`${component}: ssao radius must be above 0, got ${radius}`);
+  }
+  const intensity = optionalFinite(component, "ssao intensity", ssao.intensity);
+  if (intensity !== null && intensity < 0) {
+    throw new Error(`${component}: ssao intensity must be 0 or more, got ${intensity}`);
+  }
+  const bias = optionalFinite(component, "ssao bias", ssao.bias);
+  if (bias !== null && bias < 0) {
+    throw new Error(`${component}: ssao bias must be 0 or more, got ${bias}`);
+  }
+  return { radius, intensity, bias };
+}
+
 function collector(bump: () => void): { collector: Collector; emitters: Emit[] } {
   const emitters: Emit[] = [];
   return {
@@ -920,10 +949,11 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
     const camFar = finite(component, "camera far", camera.far ?? 100);
     const envRotation =
       props.envRotation === undefined ? "" : `"envRotation":${finite(component, "envRotation", read(props.envRotation))},`;
+    const ssao = `"ssao":${JSON.stringify(ssaoJson(component, read(props.ssao)))},`;
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects);
-    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${ssao}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   const description = computed(describe);
   const source = signal("");

@@ -634,3 +634,52 @@ fn reactive_texture_uv_offset_and_rotation_animate_across_frames_with_parity() {
         .to_string();
     assert!(bad_rotation.contains("rotation") && bad_rotation.contains("finite"), "{bad_rotation}");
 }
+
+#[test]
+fn reactive_ssao_darkens_creases_across_frames_with_parity_and_determinism() {
+    let still_at =
+        |mode: Option<&str>, frame: u32, renderer: Renderer| -> Result<(usize, Vec<u8>), nsh_motion::Error> {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let out = dir.path().join("ssao.png");
+            let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/ssao.tsx");
+            let mut job = StillJob::new(entry, &out);
+            job.frame = frame;
+            job.renderer = renderer;
+            if let Some(mode) = mode {
+                job.props = Some(json!({ "mode": mode }));
+            }
+            render_still(&job)?;
+            Ok(decode_still(&out))
+        };
+
+    let (w, off) = still_at(Some("off"), 0, Renderer::Cpu).expect("off renders");
+    let (_, bool_on) = still_at(Some("bool"), 0, Renderer::Cpu).expect("bool renders");
+    let (_, f0_cpu) = still_at(None, 0, Renderer::Cpu).expect("f0 renders");
+    let (_, f2_cpu) = still_at(None, 2, Renderer::Cpu).expect("f2 renders");
+
+    let max_darken = |img: &[u8]| -> i32 {
+        (88..112)
+            .map(|y| i32::from(pixel_at(w, &off, 80, y)[0]) - i32::from(pixel_at(w, img, 80, y)[0]))
+            .max()
+            .unwrap_or(0)
+    };
+    assert!(max_darken(&bool_on) >= 15, "ssao=true darkens crease: {}", max_darken(&bool_on));
+    let d0 = max_darken(&f0_cpu);
+    let d2 = max_darken(&f2_cpu);
+    assert!(d2 > d0 + 8, "reactive ssao intensity increases darkening across frames: f0={d0}, f2={d2}");
+
+    if cfg!(target_os = "macos") {
+        let (_, f2_gpu) = still_at(None, 2, Renderer::Gpu).expect("GPU renders");
+        let db = psnr(&f2_cpu, &f2_gpu);
+        assert!(db >= 37.0, "TSX SSAO GPU matches CPU: {db:.2} dB");
+    }
+
+    let one = video_hashes("ssao.tsx", "ssao", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("ssao.tsx", "ssao", 4), "ssao 1T == 4T");
+
+    for bad in ["bad-radius", "bad-bias"] {
+        let err = still_at(Some(bad), 0, Renderer::Cpu).expect_err("invalid ssao fails").to_string();
+        assert!(err.contains("Scene3D") && err.contains("ssao"), "expected Scene3D + ssao in {err}");
+    }
+}
