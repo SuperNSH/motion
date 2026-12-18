@@ -4088,10 +4088,11 @@ fn frame_uniform(
     };
     frame.f32s(&[texel, shadow_size, 1.0 / shadow_size, shadow_softness]);
     frame.f32s(&shadow_bounds);
-    let (fog_color, mode, params) = match scene.fog {
+    let (fog_color, mode, params) = match scene.fog.filter(Fog::is_active) {
         None => (Vec3::ZERO, 0.0, [0.0; 4]),
         Some(Fog::Linear { near, far, color }) => (color, 1.0, [near, far, 0.0, 0.0]),
         Some(Fog::Exp2 { density, color }) => (color, 2.0, [0.0, 0.0, density, 0.0]),
+        Some(Fog::Height { density, base_y, falloff, color }) => (color, 3.0, [density, base_y, falloff, 0.0]),
     };
     frame.vec4(fog_color.extend(mode));
     frame.f32s(&params);

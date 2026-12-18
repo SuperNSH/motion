@@ -362,7 +362,7 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
         drawing.lighting.shade(&surface, drawing.eye)
     };
     if let Some(fog) = drawing.fog {
-        shaded = shaded.lerp(fog.color(), fog.amount(world.distance(drawing.eye)));
+        shaded = shaded.lerp(fog.color(), fog.amount_at(drawing.eye, world));
     }
     let premultiplied = shaded * alpha;
     Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha])

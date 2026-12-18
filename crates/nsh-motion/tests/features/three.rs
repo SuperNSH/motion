@@ -1347,3 +1347,62 @@ fn reactive_sheen_and_toon_render_with_cpu_gpu_parity_and_determinism() {
         assert!(msg.contains(expected), "expected {expected} for {mode}, got: {msg}");
     }
 }
+
+#[test]
+fn height_fog_layers_near_floor_spares_high_surfaces_and_matches_gpu_and_threads() {
+    let (width, cpu) = still_in("height_fog.tsx", Some("height-fog"), None, 0).expect("CPU height fog renders");
+    let bottom = pixel_at(width, &cpu, 120, 144);
+    let top = pixel_at(width, &cpu, 120, 25);
+    assert!(
+        bottom[0] > 210 && bottom[2] < 80,
+        "bottom of pillar near baseY=0 is strongly fogged toward red: {bottom:?}"
+    );
+    assert!(top[2] > 170 && top[0] < 95, "top of pillar high above baseY=0 stays blue and clear: {top:?}");
+    assert!(
+        bottom[0] > top[0] + 100 && top[2] > bottom[2] + 100,
+        "strong vertical fog gradient: {bottom:?} vs {top:?}"
+    );
+
+    let (_, none) =
+        still_in("height_fog.tsx", Some("height-fog"), Some(json!({ "mode": "none" })), 0).expect("baseline");
+    let (_, zero) = still_in("height_fog.tsx", Some("height-fog"), Some(json!({ "mode": "zero-density" })), 0)
+        .expect("zero density");
+    assert_eq!(zero, none, "density = 0 height fog must match baseline bit-identically");
+
+    let (_, high) = still_in("height_fog.tsx", Some("height-fog"), Some(json!({ "mode": "high" })), 0).expect("high");
+    let high_center = pixel_at(width, &high, 120, 90);
+    assert!(high_center[2] > 190 && high_center[0] < 25, "high camera and surface stay clear: {high_center:?}");
+
+    match still_with_renderer("height_fog.tsx", Renderer::Gpu) {
+        Ok((_, gpu)) => {
+            let db = psnr(&cpu, &gpu);
+            assert!(db >= 50.0, "TSX height fog GPU matches CPU: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    }
+
+    let one_cpu = video_hashes_with_renderer("height_fog.tsx", "height-fog-spin", 1, Renderer::Cpu);
+    assert_eq!(one_cpu.lines().count(), 4);
+    assert_eq!(
+        one_cpu,
+        video_hashes_with_renderer("height_fog.tsx", "height-fog-spin", 4, Renderer::Cpu),
+        "height fog CPU video is 1T == 4T"
+    );
+    let one_gpu = video_hashes_with_renderer("height_fog.tsx", "height-fog-spin", 1, Renderer::Gpu);
+    assert_eq!(
+        one_gpu,
+        video_hashes_with_renderer("height_fog.tsx", "height-fog-spin", 4, Renderer::Gpu),
+        "height fog GPU video is 1T == 4T"
+    );
+}
+
+#[test]
+fn invalid_height_fog_in_tsx_fails_naming_fog() {
+    for mode in ["bad-density", "bad-falloff", "bad-falloff-neg", "nan-basey", "nan-density", "nan-falloff"] {
+        let err = still_in("height_fog.tsx", Some("height-fog"), Some(json!({ "mode": mode })), 0)
+            .expect_err("invalid height fog should fail");
+        let msg = err.to_string();
+        assert!(msg.contains("fog") && msg.contains("Scene3D"), "expected Scene3D/fog error for {mode}, got: {msg}");
+    }
+}

@@ -716,6 +716,7 @@ pub enum ToneMapping {
 pub enum Fog {
     Linear { near: f32, far: f32, color: Vec3 },
     Exp2 { density: f32, color: Vec3 },
+    Height { density: f32, base_y: f32, falloff: f32, color: Vec3 },
 }
 
 impl Fog {
@@ -726,13 +727,82 @@ impl Fog {
                 let depth = density * distance;
                 1.0 - (-depth * depth).exp()
             }
+            Fog::Height { density, .. } => {
+                if density <= 0.0 || distance <= 0.0 {
+                    0.0
+                } else {
+                    (1.0 - (-density * distance).exp()).clamp(0.0, 1.0)
+                }
+            }
+        }
+    }
+
+    pub fn amount_at(&self, eye: Vec3, world: Vec3) -> f32 {
+        match *self {
+            Fog::Linear { .. } | Fog::Exp2 { .. } => self.amount(world.distance(eye)),
+            Fog::Height { density, base_y, falloff, .. } => {
+                let d = (world - eye).length();
+                if density <= 0.0 || d <= 0.0 {
+                    return 0.0;
+                }
+                let min_h = (falloff * (eye.y.min(world.y) - base_y)).clamp(-60.0, 60.0);
+                let abs_k = falloff * (world.y - eye.y).abs();
+                let factor = if abs_k < 1e-4 { 1.0 - 0.5 * abs_k } else { (1.0 - (-abs_k.min(60.0)).exp()) / abs_k };
+                let optical = (density * d * (-min_h).exp() * factor).max(0.0);
+                (1.0 - (-optical).exp()).clamp(0.0, 1.0)
+            }
         }
     }
 
     pub fn color(&self) -> Vec3 {
         match *self {
-            Fog::Linear { color, .. } | Fog::Exp2 { color, .. } => color,
+            Fog::Linear { color, .. } | Fog::Exp2 { color, .. } | Fog::Height { color, .. } => color,
         }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        !matches!(*self, Fog::Height { density, .. } if density == 0.0)
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        match *self {
+            Fog::Linear { near, far, color } => {
+                if !(near.is_finite() && near >= 0.0) {
+                    return Err(Error::new(format!("Scene3D: fog near must be finite and 0 or more, not {near}")));
+                }
+                if !(far.is_finite() && far > near) {
+                    return Err(Error::new(format!("Scene3D: fog far {far} must be past its near {near}")));
+                }
+                if !color.is_finite() {
+                    return Err(Error::new("Scene3D: fog color must be finite"));
+                }
+            }
+            Fog::Exp2 { density, color } => {
+                if !(density.is_finite() && density > 0.0) {
+                    return Err(Error::new(format!("Scene3D: fog density must be finite and above 0, not {density}")));
+                }
+                if !color.is_finite() {
+                    return Err(Error::new("Scene3D: fog color must be finite"));
+                }
+            }
+            Fog::Height { density, base_y, falloff, color } => {
+                if !(density.is_finite() && density >= 0.0) {
+                    return Err(Error::new(format!(
+                        "Scene3D: fog density must be finite and 0 or more, not {density}"
+                    )));
+                }
+                if !base_y.is_finite() {
+                    return Err(Error::new(format!("Scene3D: fog baseY must be finite, not {base_y}")));
+                }
+                if !(falloff.is_finite() && falloff > 0.0) {
+                    return Err(Error::new(format!("Scene3D: fog falloff must be finite and above 0, not {falloff}")));
+                }
+                if !color.is_finite() {
+                    return Err(Error::new("Scene3D: fog color must be finite"));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

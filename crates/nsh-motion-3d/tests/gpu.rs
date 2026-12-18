@@ -5,8 +5,8 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::gpu::{GpuRenderer, render_gpu};
 use nsh_motion_3d::{
-    AlphaMode, Blending, Bloom, Dof, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object,
-    PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh,
+    AlphaMode, Blending, Bloom, Dof, Environment, Fog, FontBook, Image, Instance, Light, LightKind, Material, Mesh,
+    Object, PostFx, Result, Scene, Ssao, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh,
     primitive, render, srgb_color, text_mesh,
 };
 
@@ -1766,5 +1766,77 @@ fn sheen_and_toon_match_cpu_and_stay_deterministic() -> Result<()> {
         let bad_scene = make_scene(vec![mesh("sphere", &[0.5], Mat4::IDENTITY, bad)?], Environment::None);
         assert!(renderer.encode_and_submit(&bad_scene, 32, 32).is_err(), "GPU rejects invalid sheen/toon");
     }
+    Ok(())
+}
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_height_fog_and_is_deterministic() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut wall_mat = Material::default();
+    wall_mat.color = Vec4::new(0.0, 0.0, 0.0, 1.0);
+    wall_mat.emissive = srgb_color(0.07, 0.2, 0.8);
+    wall_mat.roughness = 1.0;
+
+    let mut base_scene = Scene::default();
+    base_scene.environment = Environment::None;
+    base_scene.tone_mapping = ToneMapping::Linear;
+    base_scene.antialias = 1;
+    base_scene.background = Some(Vec4::new(0.01, 0.01, 0.02, 1.0));
+    base_scene.camera.position = Vec3::new(0.0, 3.0, 10.0);
+    base_scene.camera.target = Vec3::new(0.0, 3.0, 0.0);
+    base_scene.objects = vec![
+        mesh("box", &[2.2, 8.0, 0.6], Mat4::from_translation(Vec3::new(0.0, 3.5, 0.0)), wall_mat.clone())?,
+        mesh(
+            "plane",
+            &[16.0, 16.0],
+            Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)) * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            wall_mat,
+        )?,
+    ];
+
+    let mut fog_scene = base_scene.clone();
+    fog_scene.fog = Some(Fog::Height { density: 0.45, base_y: 0.0, falloff: 1.2, color: srgb_color(1.0, 0.13, 0.13) });
+
+    let cpu = render(&fog_scene, 240, 180, 1)?;
+    let cpu_4t = render(&fog_scene, 240, 180, 4)?;
+    assert_eq!(cpu.rgba, cpu_4t.rgba, "CPU height fog is 1T == 4T");
+
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let gpu = renderer.encode_and_submit(&fog_scene, 240, 180)?.read(&device, &queue)?;
+    let db = psnr(&cpu.rgba, &gpu.rgba);
+    eprintln!("height fog CPU/GPU parity: {db:.2} dB");
+    assert!(db >= 50.0, "height fog CPU/GPU parity {db:.2} dB < 50 dB");
+
+    let mut zero_scene = base_scene.clone();
+    zero_scene.fog = Some(Fog::Height { density: 0.0, base_y: 0.0, falloff: 1.2, color: srgb_color(1.0, 0.13, 0.13) });
+    let off_gpu = renderer.encode_and_submit(&base_scene, 120, 90)?.read(&device, &queue)?;
+    let zero_gpu = renderer.encode_and_submit(&zero_scene, 120, 90)?.read(&device, &queue)?;
+    assert_eq!(off_gpu.rgba, zero_gpu.rgba, "GPU height fog density=0 matches None bit-identically");
+
+    let shared_scene = Arc::new(fog_scene);
+    let paint_hash = |renderer: &GpuRenderer, scene: &Scene| {
+        blake3::hash(
+            &renderer.encode_and_submit(scene, 120, 90).expect("encodes").read(&device, &queue).expect("read").rgba,
+        )
+    };
+    let one_hash = paint_hash(&renderer, &shared_scene);
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (renderer, scene) = (renderer.clone(), shared_scene.clone());
+                let paint_hash = &paint_hash;
+                scope.spawn(move || paint_hash(&renderer, &scene))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("thread")).collect()
+    });
+    assert!(hashes.iter().all(|h| *h == one_hash), "GPU height fog 1T == 4T deterministic");
+
+    let mut invalid = base_scene;
+    invalid.fog = Some(Fog::Height { density: 0.4, base_y: 0.0, falloff: 0.0, color: Vec3::ONE });
+    let err = renderer.encode_and_submit(&invalid, 32, 32).expect_err("GPU rejects invalid height fog");
+    assert!(err.message().contains("fog") && err.message().contains("Scene3D"), "{}", err.message());
     Ok(())
 }

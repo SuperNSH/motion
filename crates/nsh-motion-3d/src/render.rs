@@ -10,7 +10,7 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Light, LightKind, Material, Object, PostFx, Scene, Ssao, Texture,
+    AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, LightKind, Material, Object, PostFx, Scene, Ssao, Texture,
     ToneMapping, check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
@@ -62,6 +62,9 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     if let Some(post) = scene.post {
         post.check()?;
     }
+    if let Some(fog) = scene.fog {
+        fog.check()?;
+    }
     let active_ssao = scene.ssao.filter(|ssao| ssao.intensity > 0.0);
     let active_dof = scene.dof.filter(Dof::is_active);
     let active_post = scene.post.filter(PostFx::is_active);
@@ -94,7 +97,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         lighting: &lighting,
         eye: camera.position,
         samples: scene.antialias,
-        fog: scene.fog,
+        fog: scene.fog.filter(Fog::is_active),
     };
     let capture_depth = active_ssao.is_some() || active_dof.is_some();
     let (tiles, depth_tiles) = paint(&drawing, &bins, (width, height), tiles_x, threads, capture_depth);

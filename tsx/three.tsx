@@ -173,8 +173,9 @@ export type Environment3D = "studio" | "sunset" | "night" | "none" | { src: stri
 export type ToneMapping3D = "aces" | "neutral" | "linear";
 
 export type Fog3D =
-  | { type: "linear"; near: number; far: number; color?: string }
-  | { type: "exp2"; density: number; color?: string };
+  | { type: "linear"; near: number; far: number; color?: ColorInput3D }
+  | { type: "exp2"; density: number; color?: ColorInput3D }
+  | { type: "height"; density: number; baseY?: number; falloff?: number; color?: ColorInput3D };
 
 export type Bloom3D = { threshold?: number; intensity?: number; radius?: number };
 
@@ -203,7 +204,7 @@ export type Scene3DProps = {
   antialias?: 1 | 2 | 4;
   toneMapping?: ToneMapping3D;
   exposure?: number;
-  fog?: Fog3D;
+  fog?: Fog3D | null;
   bloom?: Bloom3D;
   ssao?: Value<Ssao3D | boolean | null>;
   dof?: Value<Dof3D | null>;
@@ -951,14 +952,25 @@ function shadowFlags(component: string, props: ShadowFlags3D): { castShadow: boo
   return { castShadow: props.castShadow ?? true, receiveShadow: props.receiveShadow ?? true };
 }
 
-function fogJson(component: string, fog: Fog3D | undefined): Record<string, unknown> | null {
-  if (fog === undefined) return null;
-  const color = colorJson(component, fog.color ?? "#ffffff").slice(0, 3);
+function fogJson(component: string, fog: Fog3D | null | undefined): Record<string, unknown> | null {
+  if (fog === undefined || fog === null) return null;
+  if (typeof fog !== "object" || Array.isArray(fog)) {
+    throw new Error(`${component}: fog must be an object`);
+  }
+  const color = colorInputJson(component, fog.color ?? "#ffffff").slice(0, 3);
   if (fog.type === "linear") {
     return { type: "linear", near: finite(component, "fog near", fog.near), far: finite(component, "fog far", fog.far), color };
   }
   if (fog.type === "exp2") return { type: "exp2", density: finite(component, "fog density", fog.density), color };
-  throw new Error(`${component}: fog type must be "linear" or "exp2", got ${String((fog as { type?: unknown }).type)}`);
+  if (fog.type === "height") {
+    const density = finite(component, "fog density", fog.density);
+    if (density < 0) throw new Error(`${component}: fog density must be 0 or more, got ${density}`);
+    const baseY = optionalFinite(component, "fog baseY", fog.baseY) ?? 0;
+    const falloff = optionalFinite(component, "fog falloff", fog.falloff) ?? 1;
+    if (falloff <= 0) throw new Error(`${component}: fog falloff must be above 0, got ${falloff}`);
+    return { type: "height", density, baseY, falloff, color };
+  }
+  throw new Error(`${component}: fog type must be "linear", "exp2" or "height", got ${String((fog as { type?: unknown }).type)}`);
 }
 
 function bloomJson(component: string, bloom: Bloom3D | undefined): Record<string, unknown> | null {
