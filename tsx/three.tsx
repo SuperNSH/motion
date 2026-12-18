@@ -74,6 +74,7 @@ export type LightDesc3D = {
   shadowSoftness?: number;
   shadowStrength?: number;
   shadowBounds?: number;
+  castShadow?: boolean;
 };
 
 export type ObjectDesc3D = ShadowFlags3D & {
@@ -280,6 +281,7 @@ export type LightProps = {
   shadowSoftness?: number;
   shadowStrength?: number;
   shadowBounds?: number;
+  castShadow?: boolean;
 };
 
 export type Surface3DProps = ShadowFlags3D & {
@@ -369,6 +371,11 @@ function finite(component: string, prop: string, value: number): number {
 
 function integer(component: string, prop: string, value: number): number {
   if (!Number.isInteger(value)) throw new Error(`${component}: ${prop} must be a whole number of pixels, got ${value}`);
+  return value;
+}
+
+function boolean(component: string, prop: string, value: unknown): boolean {
+  if (typeof value !== "boolean") throw new Error(`${component}: ${prop} must be true or false, got ${String(value)}`);
   return value;
 }
 
@@ -668,6 +675,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (l.shadowSoftness !== undefined) out.shadowSoftness = finite("Light", "shadowSoftness", l.shadowSoftness);
     if (l.shadowStrength !== undefined) out.shadowStrength = finite("Light", "shadowStrength", l.shadowStrength);
     if (l.shadowBounds !== undefined) out.shadowBounds = finite("Light", "shadowBounds", l.shadowBounds);
+    if (l.castShadow !== undefined) out.castShadow = boolean("Light", "castShadow", l.castShadow);
     return out;
   });
   const objects = (desc.objects ?? []).map((obj) => {
@@ -785,12 +793,11 @@ function materialJson(component: string, material: Material3D | null | undefined
 }
 
 function shadowFlags(component: string, props: ShadowFlags3D): { castShadow: boolean; receiveShadow: boolean } {
+  const flags = { castShadow: true, receiveShadow: true };
   for (const key of ["castShadow", "receiveShadow"] as const) {
-    if (props[key] !== undefined && typeof props[key] !== "boolean") {
-      throw new Error(`${component}: ${key} must be true or false, got ${String(props[key])}`);
-    }
+    if (props[key] !== undefined) flags[key] = boolean(component, key, props[key]);
   }
-  return { castShadow: props.castShadow ?? true, receiveShadow: props.receiveShadow ?? true };
+  return flags;
 }
 
 function fogJson(component: string, fog: Fog3D | undefined): Record<string, unknown> | null {
@@ -1173,8 +1180,9 @@ export function Light(props: LightProps): null {
       const shadowSoftness = optionalFinite(component, "shadowSoftness", props.shadowSoftness);
       const shadowStrength = optionalFinite(component, "shadowStrength", props.shadowStrength);
       const shadowBounds = optionalFinite(component, "shadowBounds", props.shadowBounds);
+      const castShadow = props.castShadow === undefined ? null : boolean(component, "castShadow", props.castShadow);
       staticPrefix = `{"type":${JSON.stringify(props.type)},"color":${JSON.stringify(color)},"groundColor":${JSON.stringify(groundColor)},"intensity":${intensity},"position":`;
-      staticSuffix = `,"cone":${cone},"shadowMapSize":${JSON.stringify(shadowMapSize)},"shadowSoftness":${JSON.stringify(shadowSoftness)},"shadowStrength":${JSON.stringify(shadowStrength)},"shadowBounds":${JSON.stringify(shadowBounds)}}`;
+      staticSuffix = `,"cone":${cone},"shadowMapSize":${JSON.stringify(shadowMapSize)},"shadowSoftness":${JSON.stringify(shadowSoftness)},"shadowStrength":${JSON.stringify(shadowStrength)},"shadowBounds":${JSON.stringify(shadowBounds)},"castShadow":${JSON.stringify(castShadow)}}`;
       const defaultPos: Vec3 = props.type === "hemisphere" ? [0, 1, 0] : [0, 5, 0];
       if (!dynamicPosition) staticPos = props.position === undefined ? defaultPos : vec3(component, "position", props.position);
       if (!dynamicTarget) staticTarget = props.target === undefined ? [0, 0, 0] : vec3(component, "target", props.target);
