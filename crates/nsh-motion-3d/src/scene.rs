@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
+use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -175,7 +176,7 @@ pub struct Texture {
     pub(crate) raw_rgba8: Option<Vec<u8>>,
 }
 
-fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
+pub(crate) fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
     static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
     LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
 }
@@ -251,12 +252,12 @@ impl Texture {
     }
 
     pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
-        let (width, height, rgba) = decode_encoded(bytes)?;
+        let (width, height, rgba) = decode_encoded(bytes, "a texture")?;
         Self::from_srgb_rgba8(width, height, &rgba)
     }
 
     pub fn from_encoded_linear(bytes: &[u8]) -> Result<Self> {
-        let (width, height, rgba) = decode_encoded(bytes)?;
+        let (width, height, rgba) = decode_encoded(bytes, "a texture")?;
         Self::from_linear_rgba8(width, height, &rgba)
     }
 
@@ -316,23 +317,27 @@ impl Texture {
     }
 }
 
-fn decode_encoded(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+pub(crate) fn decode_encoded(bytes: &[u8], what: &str) -> Result<(u32, u32, Vec<u8>)> {
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return decode_webp(bytes);
+        return decode_webp(bytes, what);
     }
     let decoded = image::load_from_memory(bytes)
-        .map_err(|error| Error::new(format!("a texture is not a readable PNG, JPEG or WebP: {error}")))?;
+        .map_err(|error| Error::new(format!("{what} is not a readable PNG, JPEG or WebP: {error}")))?;
     let rgba = decoded.to_rgba8();
     Ok((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
-fn decode_webp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+fn decode_webp(bytes: &[u8], what: &str) -> Result<(u32, u32, Vec<u8>)> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes))
-        .map_err(|error| Error::new(format!("a WebP texture is not readable: {error}")))?;
+        .map_err(|error| Error::new(format!("{what} is not a readable WebP: {error}")))?;
     let (width, height) = decoder.dimensions();
-    let size = decoder.output_buffer_size().ok_or_else(|| Error::new("a WebP texture exceeds address space"))?;
+    let size = decoder
+        .output_buffer_size()
+        .ok_or_else(|| Error::new(format!("{what} is a WebP that exceeds address space")))?;
     let mut buffer = vec![0u8; size];
-    decoder.read_image(&mut buffer).map_err(|error| Error::new(format!("a WebP texture could not decode: {error}")))?;
+    decoder
+        .read_image(&mut buffer)
+        .map_err(|error| Error::new(format!("{what} is a WebP that could not decode: {error}")))?;
     let rgba: Vec<u8> = if decoder.has_alpha() {
         buffer
     } else {
@@ -508,6 +513,8 @@ pub struct Scene {
     pub camera: Camera,
     pub background: Option<Vec4>,
     pub environment: Environment,
+    pub env_map: Option<Arc<EnvMap>>,
+    pub background_environment: bool,
     pub env_intensity: f32,
     pub env_rotation: f32,
     pub lights: Vec<Light>,
@@ -526,6 +533,8 @@ impl Default for Scene {
             camera: Camera::default(),
             background: None,
             environment: Environment::Studio,
+            env_map: None,
+            background_environment: false,
             env_intensity: 1.0,
             env_rotation: 0.0,
             lights: Vec::new(),

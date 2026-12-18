@@ -9,7 +9,8 @@ use base64::Engine as _;
 use glam::Vec2;
 use nsh_media::{Frame, FrameSize, encode_png};
 use nsh_motion_3d::{
-    Assets, ClipSelector, Mesh, MeshCache, MeshKey, ModelAsset, ModelPart, Scene, SvgEmbed, Texture, gpu::GpuRenderer,
+    Assets, ClipSelector, EnvMap, Mesh, MeshCache, MeshKey, ModelAsset, ModelPart, Scene, SvgEmbed, Texture,
+    gpu::GpuRenderer,
 };
 use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg};
 use nsh_scene::{
@@ -270,6 +271,7 @@ struct SceneAssets {
     models: RwLock<HashMap<String, Arc<Vec<ModelPart>>>>,
     animated_models: RwLock<HashMap<String, Arc<ModelAsset>>>,
     textures: RwLock<HashMap<String, Arc<Texture>>>,
+    env_maps: RwLock<HashMap<String, Arc<EnvMap>>>,
     svg_textures: Mutex<TextureCache>,
     scene_textures: Mutex<TextureCache>,
 }
@@ -285,6 +287,7 @@ impl SceneAssets {
             models: RwLock::default(),
             animated_models: RwLock::default(),
             textures: RwLock::default(),
+            env_maps: RwLock::default(),
             svg_textures: Mutex::new(TextureCache::new(MAX_SVG_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
             scene_textures: Mutex::new(TextureCache::new(MAX_SCENE_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
         }
@@ -666,6 +669,21 @@ impl Assets for SharedLoader<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .entry(src.to_owned())
             .or_insert(texture)
+            .clone())
+    }
+
+    fn env_map(&mut self, src: &str) -> nsh_motion_3d::Result<Arc<EnvMap>> {
+        if let Some(map) = self.assets.env_maps.read().unwrap_or_else(PoisonError::into_inner).get(src) {
+            return Ok(map.clone());
+        }
+        let map = Arc::new(EnvMap::load(&read(&self.assets.assets, src)?)?);
+        Ok(self
+            .assets
+            .env_maps
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(src.to_owned())
+            .or_insert(map)
             .clone())
     }
 
@@ -1094,6 +1112,48 @@ mod tests {
             let again = loader.texture(name).expect("reuses cached texture");
             assert!(Arc::ptr_eq(&loaded, &again));
         }
+    }
+
+    #[test]
+    fn loader_decodes_and_caches_hdr_and_png_environment_maps_and_names_a_missing_one() {
+        use nsh_media::{Frame, FrameSize, encode_png};
+        use nsh_motion_3d::Assets as _;
+
+        let (dir, _scenes) = scenes();
+        let header = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n";
+        let hdr: Vec<u8> = header.iter().copied().chain([255, 128, 0, 129, 0, 0, 255, 128]).collect();
+        std::fs::write(dir.path().join("studio.hdr"), hdr).unwrap();
+        let frame = Frame::filled(FrameSize::new(3, 2), [10, 200, 230, 255]);
+        std::fs::write(dir.path().join("sky.png"), encode_png(&frame).expect("png")).unwrap();
+
+        let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("resolver"));
+        let scene_assets = super::SceneAssets::new(assets);
+        let mut loader = super::SharedLoader { assets: &scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+        let hdr = loader.env_map("studio.hdr").expect("decodes the Radiance map");
+        assert_eq!((hdr.width, hdr.height), (2, 1));
+        let fixture = nsh_motion_3d::EnvMap::from_radiance(include_bytes!("../tests/fixtures/three/studio.hdr"))
+            .expect("the RLE fixture with literal and repeated runs decodes");
+        assert_eq!((fixture.width, fixture.height), (128, 64));
+        let (sun_row, sun_column) = (
+            (0.399f32.acos() / std::f32::consts::PI * 64.0) as usize,
+            (0.769f32.atan2(-0.499) / std::f32::consts::TAU * 128.0) as usize,
+        );
+        assert!(fixture.texels[sun_row * 128 + sun_column].x > 20.0, "the fixture's sun is bright");
+        assert!(
+            fixture.texels[60 * 128].x < 0.1 && fixture.texels[0].x > 0.15,
+            "the fixture's floor is dim and its zenith bright"
+        );
+        assert_eq!(hdr.texels[0], glam::Vec3::new(255.0, 128.0, 0.0) / 128.0);
+        assert!(Arc::ptr_eq(&hdr, &loader.env_map("studio.hdr").expect("cached")), "the same map is reused");
+        let png = loader.env_map("sky.png").expect("decodes the PNG map");
+        assert_eq!((png.width, png.height), (3, 2));
+        assert_eq!(png.texels[0].y, nsh_motion_3d::srgb_to_linear(200.0 / 255.0), "an LDR map decodes from sRGB");
+        let missing = loader.env_map("missing.hdr").err().map(|error| error.message().to_owned()).unwrap_or_default();
+        assert!(missing.contains("missing.hdr"), "{missing}");
+        std::fs::write(dir.path().join("broken.hdr"), b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n\0\0\0\0")
+            .unwrap();
+        let error = loader.env_map("broken.hdr").err().map(|error| error.message().to_owned()).unwrap_or_default();
+        assert!(error.contains("ends before"), "a truncated map names its cause: {error}");
     }
 
     #[test]

@@ -40,6 +40,8 @@ struct Draw {
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var env_map: texture_2d<f32>;
+@group(0) @binding(4) var env_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(1) var albedo_map: texture_2d<f32>;
 @group(1) @binding(2) var albedo_sampler: sampler;
@@ -334,7 +336,25 @@ struct SkyPair {
     coat: vec3f,
 }
 
+fn env_sample(direction: vec3f, roughness: f32) -> vec3f {
+    let uv = vec2f(
+        atan2(direction.z, direction.x) * (1.0 / (2.0 * PI)) + 0.5,
+        acos(clamp(direction.y, -1.0, 1.0)) * (1.0 / PI),
+    );
+    return textureSampleLevel(env_map, env_sampler, uv, roughness * f32(frame.info.w)).xyz;
+}
+
+fn env_radiance(direction: vec3f, roughness: f32) -> vec3f {
+    if frame.info.y == 4u {
+        return env_sample(direction, roughness);
+    }
+    return sky(direction, roughness);
+}
+
 fn sky_pair(direction: vec3f, roughness: f32, coat_roughness: f32) -> SkyPair {
+    if frame.info.y == 4u {
+        return SkyPair(env_sample(direction, roughness), env_sample(direction, coat_roughness));
+    }
     if frame.info.y == 0u {
         let up = clamp(direction.y, -1.0, 1.0);
         let floor_c = vec3f(0.018, 0.019, 0.024);
@@ -580,7 +600,7 @@ fn shade(
             env_spec = pair.base * env_scale;
             coat_env = pair.coat * env_scale;
         } else {
-            env_spec = sky(env_reflected, roughness) * env_scale;
+            env_spec = env_radiance(env_reflected, roughness) * env_scale;
         }
         let prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
         let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
@@ -718,7 +738,7 @@ fn shade_no_coat(
         let reflected = normalize_or(2.0 * nv * normal - view, normal);
         let env_reflected = rotate_env(reflected);
         let env_blur = max(irradiance_div_pi(env_reflected), vec3f(0.0)) * env_scale;
-        let env_spec = sky(env_reflected, roughness) * env_scale;
+        let env_spec = env_radiance(env_reflected, roughness) * env_scale;
         let prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
         let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
         let diffuse_ibl = max(vec3f(1.0) - fss_ess - fms * ems, vec3f(0.0)) * diffuse_albedo * diffuse_light;

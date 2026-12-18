@@ -1,4 +1,5 @@
 mod cache;
+mod env_map;
 mod error;
 mod extrude;
 mod geometry;
@@ -14,6 +15,7 @@ mod shadow;
 mod text3d;
 
 pub use cache::{MeshCache, MeshKey, contours_key};
+pub use env_map::EnvMap;
 pub use error::{Error, Result};
 pub use extrude::{extrusion, extrusion_beveled};
 pub use geometry::{lathe_mesh, polygon, primitive, ring, surface, tube};

@@ -6,6 +6,7 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use serde_json::{Map, Value};
 
 use crate::cache::MeshKey;
+use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::extrude;
 use crate::geometry;
@@ -41,6 +42,11 @@ pub trait Assets {
         Ok((*self.model(src)?).clone())
     }
     fn texture(&mut self, src: &str) -> Result<Arc<Texture>>;
+    fn env_map(&mut self, src: &str) -> Result<Arc<EnvMap>> {
+        let bytes =
+            std::fs::read(src).map_err(|error| Error::new(format!("reading environment map {src}: {error}")))?;
+        EnvMap::load(&bytes).map(Arc::new)
+    }
     fn font(&mut self, src: &str) -> Result<Vec<u8>> {
         std::fs::read(src).map_err(|error| Error::new(format!("reading font {src}: {error}")))
     }
@@ -68,10 +74,18 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
     let root: Value =
         serde_json::from_str(json).map_err(|error| Error::new(format!("a scene is not JSON: {error}")))?;
     let root = object(&root, "scene").map_err(scene_error)?;
+    let camera = field(root, "camera", "scene").and_then(camera).map_err(scene_error)?;
+    let background = background(root.get("background")).map_err(scene_error)?;
+    let (environment, env_map) = environment(root.get("environment"), assets).map_err(scene_error)?;
+    if background.environment && env_map.is_none() {
+        return Err(scene_error(Error::new("background \"environment\" needs environment: { src }")));
+    }
     let mut scene = Scene {
-        camera: field(root, "camera", "scene").and_then(camera).map_err(scene_error)?,
-        background: background(root.get("background")).map_err(scene_error)?,
-        environment: environment(root.get("environment")).map_err(scene_error)?,
+        camera,
+        background: background.color,
+        environment,
+        env_map,
+        background_environment: background.environment,
         env_intensity: match root.get("envIntensity") {
             None | Some(Value::Null) => 1.0,
             value => positive_or_zero(value, "envIntensity").map_err(scene_error)?,
@@ -912,20 +926,41 @@ fn text_options(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<
     Ok((options, book))
 }
 
-fn background(value: Option<&Value>) -> Result<Option<Vec4>> {
+struct Background {
+    color: Option<Vec4>,
+    environment: bool,
+}
+
+fn background(value: Option<&Value>) -> Result<Background> {
     match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(_) => color4(value, "background").map(Some),
+        None | Some(Value::Null) => Ok(Background { color: None, environment: false }),
+        Some(Value::String(text)) if text == "environment" => Ok(Background { color: None, environment: true }),
+        Some(_) => Ok(Background { color: Some(color4(value, "background")?), environment: false }),
     }
 }
 
-fn environment(value: Option<&Value>) -> Result<Environment> {
-    match value.and_then(Value::as_str).unwrap_or("studio") {
-        "studio" => Ok(Environment::Studio),
-        "sunset" => Ok(Environment::Sunset),
-        "night" => Ok(Environment::Night),
-        "none" => Ok(Environment::None),
-        other => Err(Error::new(format!("environment must be studio, sunset, night or none, not \"{other}\""))),
+fn environment(value: Option<&Value>, assets: &mut dyn Assets) -> Result<(Environment, Option<Arc<EnvMap>>)> {
+    match value.filter(|value| !value.is_null()) {
+        None => Ok((Environment::Studio, None)),
+        Some(Value::String(name)) => match name.as_str() {
+            "studio" => Ok((Environment::Studio, None)),
+            "sunset" => Ok((Environment::Sunset, None)),
+            "night" => Ok((Environment::Night, None)),
+            "none" => Ok((Environment::None, None)),
+            other => Err(Error::new(format!(
+                "environment must be studio, sunset, night, none or {{ src }}, not \"{other}\""
+            ))),
+        },
+        Some(Value::Object(fields)) => {
+            let src = text(fields.get("src"), "environment src")?;
+            let map = if src.starts_with("data:") {
+                Arc::new(EnvMap::load(&gltf_model::decode_data_uri(src)?)?)
+            } else {
+                assets.env_map(src)?
+            };
+            Ok((Environment::Studio, Some(map)))
+        }
+        Some(_) => Err(Error::new("environment must be a preset name or { src }")),
     }
 }
 
@@ -1314,6 +1349,72 @@ mod tests {
         assert!(material.metalness_from_roughness);
         assert!(material.ao_map.as_ref().unwrap().linear);
         assert_eq!(scene.objects.len(), 6);
+        Ok(())
+    }
+
+    struct MapAssets {
+        srcs: Vec<String>,
+    }
+
+    impl Assets for MapAssets {
+        fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
+            Err(Error::new(format!("no model {src}")))
+        }
+
+        fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+            Err(Error::new(format!("no texture {src}")))
+        }
+
+        fn env_map(&mut self, src: &str) -> Result<Arc<EnvMap>> {
+            self.srcs.push(src.to_owned());
+            let mut texels = vec![Vec3::splat(0.02); 8 * 4];
+            texels[2] = Vec3::splat(40.0);
+            Ok(Arc::new(EnvMap::from_texels(8, 4, texels)?))
+        }
+    }
+
+    fn hdri_json(environment: &str, background: &str) -> String {
+        format!(
+            r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100}},"environment":{environment},"background":{background},"toneMapping":"linear","antialias":1,"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","matrix":{IDENTITY_M},"material":{{"metalness":1,"roughness":0.1}}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn environment_src_loads_a_map_and_background_environment_needs_one() -> Result<()> {
+        let mut assets = MapAssets { srcs: Vec::new() };
+        let scene = parse_scene(&hdri_json(r#"{"src":"assets/studio.hdr"}"#, r#""environment""#), &mut assets)?;
+        assert_eq!(assets.srcs, ["assets/studio.hdr"]);
+        assert_eq!((scene.env_map.as_ref().expect("a map").width, scene.background_environment), (8, true));
+        assert_eq!(scene.background, None, "the backdrop is the map, not a colour");
+        let with_sky = render::render(&scene, 32, 32, 1)?;
+        assert_eq!(with_sky.rgba[3], 255, "the map fills the frame behind the sphere");
+        let mut mut_scene = scene.clone();
+        mut_scene.background_environment = false;
+        assert_eq!(render::render(&mut_scene, 32, 32, 1)?.rgba[3], 0, "without the backdrop flag the frame is clear");
+
+        let mut assets = MapAssets { srcs: Vec::new() };
+        let header = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\xff\x80\x40\x81";
+        let uri =
+            format!("data:image/vnd.radiance;base64,{}", base64::engine::general_purpose::STANDARD.encode(header));
+        let scene = parse_scene(&hdri_json(&format!(r#"{{"src":"{uri}"}}"#), "null"), &mut assets)?;
+        assert!(assets.srcs.is_empty(), "a data URI decodes without the asset loader");
+        assert_eq!(scene.env_map.as_ref().expect("a map").texels, [Vec3::new(255.0, 128.0, 64.0) / 128.0]);
+
+        let preset = parse_scene(&hdri_json(r#""sunset""#, r#""environment""#), &mut assets);
+        let message = preset.err().map(|error| error.message().to_owned()).unwrap_or_default();
+        assert!(message.contains("needs environment: { src }"), "{message}");
+        for (environment, cause) in [
+            (r#""hdris""#, "studio, sunset, night, none or { src }"),
+            (r#"{"src":7}"#, "environment src must be a string"),
+            (r#"{"path":"a.hdr"}"#, "environment src must be a string"),
+            ("7", "environment must be a preset name or { src }"),
+        ] {
+            let message = parse_scene(&hdri_json(environment, "null"), &mut assets)
+                .err()
+                .map(|error| error.message().to_owned())
+                .unwrap_or_default();
+            assert!(message.contains(cause) && message.starts_with("Scene3D:"), "{cause:?} in {message:?}");
+        }
         Ok(())
     }
 

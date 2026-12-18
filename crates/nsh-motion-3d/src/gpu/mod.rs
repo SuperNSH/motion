@@ -9,8 +9,11 @@ use rustc_hash::FxHashMap;
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
+use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
-use crate::render::{BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_up, face_normal, line_vertex, polyline_sides};
+use crate::render::{
+    BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, face_normal, line_vertex, polyline_sides,
+};
 use crate::scene::{
     AlphaMode, Blending, Environment, Fog, Instance, LightKind, Material, Mesh, Object, Scene, Texture, TextureFilter,
     TextureWrap, ToneMapping, check_transform, linear_to_srgb,
@@ -29,7 +32,7 @@ const DRAW_BYTES: u64 = 240;
 const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 5 + 80 * MAX_LIGHTS;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
-const TONE_BYTES: usize = 48;
+const TONE_BYTES: usize = 48 + 16 * 4;
 const MAX_TARGETS: usize = 8;
 const MAX_LANES: usize = 16;
 const MAX_POOLED_OUTPUTS: usize = 16;
@@ -119,6 +122,7 @@ pub struct GpuRenderer {
     shadow_frame_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
     tone_layout: wgpu::BindGroupLayout,
+    tone_env_layout: wgpu::BindGroupLayout,
     bloom_layout: wgpu::BindGroupLayout,
     down_bright: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
     glow_format: wgpu::TextureFormat,
@@ -131,10 +135,13 @@ pub struct GpuRenderer {
     tone_pipeline: wgpu::RenderPipeline,
     shadow_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
+    env_sampler: wgpu::Sampler,
     white: wgpu::TextureView,
     flat_normal: wgpu::TextureView,
     unshadowed: wgpu::TextureView,
     no_glow: wgpu::TextureView,
+    env_dummy: wgpu::TextureView,
+    env_dummy_group: wgpu::BindGroup,
     cache: RwLock<Cache>,
     encoding: Mutex<()>,
     lanes: Mutex<VecDeque<Lane>>,
@@ -185,11 +192,19 @@ struct Cache {
     meshes: FxHashMap<(usize, Shape), (Weak<Mesh>, Arc<Geometry>)>,
     bounds: FxHashMap<usize, (Weak<Mesh>, Option<[Vec3; 2]>)>,
     textures: FxHashMap<usize, (Weak<Texture>, wgpu::TextureView)>,
+    env_maps: FxHashMap<usize, (Weak<EnvMap>, GpuEnv)>,
     samplers: FxHashMap<SamplerKey, wgpu::Sampler>,
     pipelines: FxHashMap<(u32, PipelineKind), wgpu::RenderPipeline>,
     prune_meshes_at: usize,
     prune_bounds_at: usize,
     prune_textures_at: usize,
+    prune_env_maps_at: usize,
+}
+
+#[derive(Clone)]
+struct GpuEnv {
+    view: wgpu::TextureView,
+    tone_group: wgpu::BindGroup,
 }
 
 #[derive(Default)]
@@ -201,8 +216,8 @@ struct Lane {
     bright_storages: FxHashMap<(u32, u32), wgpu::TextureView>,
     frame_buffer: Option<wgpu::Buffer>,
     shadow_frame_group: Option<wgpu::BindGroup>,
-    frame_group_shadowed: Option<wgpu::BindGroup>,
-    frame_group_unshadowed: Option<wgpu::BindGroup>,
+    frame_group_shadowed: Option<(Option<wgpu::TextureView>, wgpu::BindGroup)>,
+    frame_group_unshadowed: Option<(Option<wgpu::TextureView>, wgpu::BindGroup)>,
     draw_buffer: Option<(wgpu::Buffer, u64)>,
     default_draw_group: Option<wgpu::BindGroup>,
     draw_groups: FxHashMap<DrawGroupKey, DrawGroupEntry>,
@@ -283,6 +298,7 @@ struct PreparedFrame {
     frame_bytes: [u8; FRAME_BYTES],
     frame_write_len: usize,
     shadow_size: Option<u32>,
+    env: Option<GpuEnv>,
     bloom: Option<PreparedBloom>,
     tone_bytes: [u8; TONE_BYTES],
     pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
@@ -326,6 +342,12 @@ impl GpuRenderer {
         };
         let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let fragment = wgpu::ShaderStages::FRAGMENT;
+        let filtered = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let filtering_sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nsh-motion-3d frame"),
             entries: &[
@@ -340,18 +362,14 @@ impl GpuRenderer {
                     },
                 ),
                 entry(2, fragment, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
+                entry(3, fragment, filtered),
+                entry(4, fragment, filtering_sampler),
             ],
         });
         let shadow_frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nsh-motion-3d shadow frame"),
             entries: &[entry(0, wgpu::ShaderStages::VERTEX, uniform(false))],
         });
-        let filtered = wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        };
-        let filtering_sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nsh-motion-3d draw"),
             entries: &[
@@ -376,6 +394,10 @@ impl GpuRenderer {
                 entry(2, fragment, filtered),
                 entry(3, fragment, filtering_sampler),
             ],
+        });
+        let tone_env_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nsh-motion-3d tone environment"),
+            entries: &[entry(0, fragment, filtered), entry(1, fragment, filtering_sampler)],
         });
         let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nsh-motion-3d bloom"),
@@ -412,7 +434,7 @@ impl GpuRenderer {
         };
         let scene_layout = layout(&[&frame_layout, &draw_layout]);
         let shadow_layout = layout(&[&shadow_frame_layout, &draw_layout]);
-        let tone_pipeline_layout = layout(&[&tone_layout]);
+        let tone_pipeline_layout = layout(&[&tone_layout, &tone_env_layout]);
         let bloom_pipeline_layout = layout(&[&bloom_layout]);
         let down_bright = (device.limits().max_storage_textures_per_shader_stage >= 2).then(|| {
             let compute = wgpu::ShaderStages::COMPUTE;
@@ -549,6 +571,15 @@ impl GpuRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nsh-motion-3d environment"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         let white = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
@@ -594,6 +625,26 @@ impl GpuRenderer {
             wgpu::util::TextureDataOrder::LayerMajor,
             &[0; 8],
         );
+        let env_dummy = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("nsh-motion-3d no environment"),
+                size: extent(1, 1),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let env_dummy_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nsh-motion-3d tone environment"),
+            layout: &tone_env_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&env_dummy) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&env_sampler) },
+            ],
+        });
         Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -601,6 +652,7 @@ impl GpuRenderer {
             shadow_frame_layout,
             draw_layout,
             tone_layout,
+            tone_env_layout,
             bloom_layout,
             down_bright,
             glow_format,
@@ -613,10 +665,13 @@ impl GpuRenderer {
             tone_pipeline,
             shadow_sampler,
             linear_sampler,
+            env_sampler,
             white: white.create_view(&Default::default()),
             flat_normal: flat_normal.create_view(&Default::default()),
             unshadowed: depth_target(device, "nsh-motion-3d unshadowed", 1, 1, 1, true),
             no_glow: no_glow.create_view(&Default::default()),
+            env_dummy,
+            env_dummy_group,
             cache: RwLock::new(Cache::default()),
             encoding: Mutex::new(()),
             lanes: Mutex::new(VecDeque::new()),
@@ -871,6 +926,13 @@ impl GpuRenderer {
                 }
             }
         }
+        let mut env = None;
+        if cache_hit_all && let Some(map) = &scene.env_map {
+            match self.cache_read().get_env_map(map) {
+                Some(gpu) => env = Some(gpu),
+                None => cache_hit_all = false,
+            }
+        }
         if !cache_hit_all {
             draws.clear();
             draw_bytes.clear();
@@ -879,6 +941,9 @@ impl GpuRenderer {
             has_casters = false;
             let mut cache = self.cache_write();
             cache.maybe_prune();
+            if let Some(map) = &scene.env_map {
+                env = Some(cache.env_map(self, map));
+            }
             for object in &scene.objects {
                 match object {
                     Object::Mesh { mesh, matrix, material } => {
@@ -1144,7 +1209,7 @@ impl GpuRenderer {
             PreparedBloom { glow_size, glow_scale, bytes, down_bright_bytes }
         });
         let tone_factor = if bloom.as_ref().is_some_and(|b| b.down_bright_bytes.is_some()) { 1 } else { factor };
-        let tone_bytes = tone_uniform(scene, tone_factor, scene.bloom.map(|bloom| bloom.intensity));
+        let tone_bytes = tone_uniform(scene, tone_factor, scene.bloom.map(|bloom| bloom.intensity), (width, height));
         Ok(PreparedFrame {
             draws,
             world_floats,
@@ -1153,6 +1218,7 @@ impl GpuRenderer {
             frame_bytes,
             frame_write_len,
             shadow_size,
+            env,
             bloom,
             tone_bytes,
             pipelines,
@@ -1213,7 +1279,8 @@ impl GpuRenderer {
             None => self.unshadowed.clone(),
         };
         let shadow_group = lane.shadow_frame_group(self);
-        let frame_group = lane.frame_group(self, has_shadow, &shadow_view);
+        let env_view = prepared.env.as_ref().map(|env| &env.view);
+        let frame_group = lane.frame_group(self, has_shadow, &shadow_view, env_view);
 
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh-motion-3d") });
@@ -1404,6 +1471,7 @@ impl GpuRenderer {
                 None => (None, self.no_glow.clone()),
             };
             let tone_group = lane.tone_group(self, target_key, glow_key, downsampled, &tone_radiance, &glow_view);
+            let tone_env = prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nsh-motion-3d tone"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1423,6 +1491,7 @@ impl GpuRenderer {
             });
             pass.set_pipeline(&self.tone_pipeline);
             pass.set_bind_group(0, &tone_group, &[]);
+            pass.set_bind_group(1, tone_env, &[]);
             pass.draw(0..3, 0..1);
         }
         let _ = bloom_scale_used(prepared.bloom.as_ref());
@@ -1785,9 +1854,12 @@ impl Lane {
         renderer: &GpuRenderer,
         has_shadow: bool,
         shadow_view: &wgpu::TextureView,
+        env: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
-        let slot = if has_shadow { &mut self.frame_group_shadowed } else { &mut self.frame_group_unshadowed };
-        if let Some(group) = slot {
+        let held = if has_shadow { &self.frame_group_shadowed } else { &self.frame_group_unshadowed };
+        if let Some((held, group)) = held
+            && held.as_ref() == env
+        {
             return group.clone();
         }
         let buffer = self.frame_buffer(&renderer.device).clone();
@@ -1798,10 +1870,15 @@ impl Lane {
                 wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(shadow_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.shadow_sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(env.unwrap_or(&renderer.env_dummy)),
+                },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&renderer.env_sampler) },
             ],
         });
         let slot = if has_shadow { &mut self.frame_group_shadowed } else { &mut self.frame_group_unshadowed };
-        *slot = Some(group.clone());
+        *slot = Some((env.cloned(), group.clone()));
         group
     }
 
@@ -2027,6 +2104,10 @@ impl Cache {
             self.textures.retain(|_, (texture, _)| texture.strong_count() > 0);
             self.prune_textures_at = (self.textures.len() * 2).max(FIRST_PRUNE);
         }
+        if self.env_maps.len() >= self.prune_env_maps_at.max(FIRST_PRUNE) {
+            self.env_maps.retain(|_, (map, _)| map.strong_count() > 0);
+            self.prune_env_maps_at = (self.env_maps.len() * 2).max(FIRST_PRUNE);
+        }
     }
 
     fn get_bounds(&self, mesh: &Arc<Mesh>) -> Option<Option<[Vec3; 2]>> {
@@ -2072,6 +2153,29 @@ impl Cache {
         let view = upload_texture(device, queue, texture);
         self.textures.insert(Arc::as_ptr(texture) as usize, (Arc::downgrade(texture), view.clone()));
         view
+    }
+
+    fn get_env_map(&self, map: &Arc<EnvMap>) -> Option<GpuEnv> {
+        let (held, env) = self.env_maps.get(&(Arc::as_ptr(map) as usize))?;
+        held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, map)).then(|| env.clone())
+    }
+
+    fn env_map(&mut self, renderer: &GpuRenderer, map: &Arc<EnvMap>) -> GpuEnv {
+        if let Some(existing) = self.get_env_map(map) {
+            return existing;
+        }
+        let view = upload_env(&renderer.device, &renderer.queue, map);
+        let tone_group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nsh-motion-3d tone environment"),
+            layout: &renderer.tone_env_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&renderer.env_sampler) },
+            ],
+        });
+        let env = GpuEnv { view: view.clone(), tone_group };
+        self.env_maps.insert(Arc::as_ptr(map) as usize, (Arc::downgrade(map), env.clone()));
+        env
     }
 
     fn sampler_by_key(&mut self, device: &wgpu::Device, key: SamplerKey) -> wgpu::Sampler {
@@ -2187,6 +2291,58 @@ fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &Texture)
         bytes,
     );
     uploaded.create_view(&Default::default())
+}
+
+fn upload_env(device: &wgpu::Device, queue: &wgpu::Queue, map: &EnvMap) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nsh-motion-3d environment map"),
+        size: extent(map.width, map.height),
+        mip_level_count: map.mips.len() as u32 + 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, (width, height, texels)) in map.levels().enumerate() {
+        let half: Vec<u16> =
+            texels.iter().flat_map(|texel| [to_f16(texel.x), to_f16(texel.y), to_f16(texel.z), 0x3c00]).collect();
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&half),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 8), rows_per_image: Some(height) },
+            extent(width, height),
+        );
+    }
+    texture.create_view(&Default::default())
+}
+
+fn to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 112;
+    let mantissa = bits & 0x7f_ffff;
+    if exponent >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if exponent <= 0 {
+        if exponent < -10 {
+            return sign;
+        }
+        let mantissa = mantissa | 0x80_0000;
+        let shift = 14 - exponent;
+        let kept = mantissa >> shift;
+        let dropped = mantissa & ((1 << shift) - 1);
+        let up = dropped > 1 << (shift - 1) || dropped == 1 << (shift - 1) && kept & 1 == 1;
+        return sign | (kept + u32::from(up)) as u16;
+    }
+    let kept = (mantissa + 0x0fff + ((mantissa >> 13) & 1)) >> 13;
+    sign | ((exponent as u32) << 10 | kept) as u16
 }
 
 fn sampler_key(texture: Option<&Texture>) -> SamplerKey {
@@ -3048,7 +3204,7 @@ fn frame_uniform(
     frame.mat4(&shadow.map_or(Mat4::IDENTITY, |s| s.view_projection));
     frame.vec4(scene.camera.position.extend(shadow.map_or(1.0, |s| s.strength)));
     frame.vec4(ambient.extend(scene.env_intensity.max(0.0)));
-    let sh = project(scene.environment);
+    let sh = scene.env_map.as_ref().map_or_else(|| project(scene.environment), |map| map.sh);
     let inv_pi = 1.0 / std::f32::consts::PI;
     let c1 = 0.429_043 * inv_pi;
     let c2 = 0.511_664 * inv_pi;
@@ -3075,13 +3231,19 @@ fn frame_uniform(
         };
         frame.vec4(coefficient.extend(w));
     }
-    let environment = match scene.environment {
-        Environment::Studio => 0,
-        Environment::Sunset => 1,
-        Environment::Night => 2,
-        Environment::None => 3,
+    let (environment, env_level) = match &scene.env_map {
+        Some(map) => (4, map.max_level() as u32),
+        None => (
+            match scene.environment {
+                Environment::Studio => 0,
+                Environment::Sunset => 1,
+                Environment::Night => 2,
+                Environment::None => 3,
+            },
+            0,
+        ),
     };
-    frame.u32s(&[count, environment, shadow_index, 0]);
+    frame.u32s(&[count, environment, shadow_index, env_level]);
     let (texel, shadow_size, shadow_softness, shadow_bounds) = match shadow {
         Some(s) => (s.texel, s.size as f32, s.softness, s.bounds),
         None => (0.0, SHADOW_SIZE as f32, 1.0, [0.0, 0.0, SHADOW_SIZE as f32, SHADOW_SIZE as f32]),
@@ -3099,7 +3261,7 @@ fn frame_uniform(
     Ok((out, write_len))
 }
 
-fn tone_uniform(scene: &Scene, factor: u32, bloom: Option<f32>) -> [u8; TONE_BYTES] {
+fn tone_uniform(scene: &Scene, factor: u32, bloom: Option<f32>, size: (u32, u32)) -> [u8; TONE_BYTES] {
     let mut out = [0u8; TONE_BYTES];
     let mut tone = SliceBytes::new(&mut out);
     tone.vec4(scene.background.unwrap_or(Vec4::ZERO));
@@ -3108,8 +3270,17 @@ fn tone_uniform(scene: &Scene, factor: u32, bloom: Option<f32>) -> [u8; TONE_BYT
         ToneMapping::Neutral => 1,
         ToneMapping::Linear => 2,
     };
-    tone.u32s(&[u32::from(scene.background.is_some()), factor, mode, u32::from(bloom.is_some())]);
+    let sky = scene.background_environment && scene.env_map.is_some();
+    let backdrop = if sky { 2 } else { u32::from(scene.background.is_some()) };
+    tone.u32s(&[backdrop, factor, mode, u32::from(bloom.is_some())]);
     tone.f32s(&[scene.exposure, bloom.unwrap_or(0.0), 0.0, 0.0]);
+    let (forward, right, up) = camera_basis(&scene.camera);
+    let half_tangent = (scene.camera.fov_y_degrees.to_radians() * 0.5).tan();
+    tone.vec4(forward.extend(half_tangent * size.0 as f32 / size.1 as f32));
+    tone.vec4(right.extend(half_tangent));
+    tone.vec4(up.extend(if scene.camera.ortho_height.is_some() { 1.0 } else { 0.0 }));
+    let (env_sin, env_cos) = scene.env_rotation.sin_cos();
+    tone.vec4(Vec4::new(env_cos, env_sin, scene.env_intensity.max(0.0), 0.0));
     out
 }
 
@@ -3515,6 +3686,28 @@ mod tests {
             / cpu.rgba.len() as f64;
         let psnr = if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
         assert!(psnr >= 45.0, "merged single-sided clearcoat glass matches CPU: {psnr:.2} dB");
+    }
+
+    #[test]
+    fn half_float_conversion_rounds_to_nearest_even_and_saturates() {
+        let half = super::to_f16;
+        assert_eq!(half(0.0), 0x0000);
+        assert_eq!(half(-0.0), 0x8000);
+        assert_eq!(half(1.0), 0x3c00);
+        assert_eq!(half(-2.0), 0xc000);
+        assert_eq!(half(65504.0), 0x7bff);
+        assert_eq!(half(65520.0), 0x7c00, "the rounding boundary above the largest half float is infinity");
+        assert_eq!(half(1.0 + 2.0f32.powi(-12)), 0x3c00, "below half an ulp stays");
+        assert_eq!(half(1.0 + 2.0f32.powi(-11)), 0x3c00, "a tie rounds to the even mantissa");
+        assert_eq!(half(1.0 + 2.0f32.powi(-11) + 2.0f32.powi(-20)), 0x3c01, "above the tie rounds up");
+        assert_eq!(half(2.0f32.powi(-14)), 0x0400, "the smallest normal");
+        assert_eq!(half(2.0f32.powi(-24)), 0x0001, "the smallest subnormal");
+        assert_eq!(half(2.0f32.powi(-25)), 0x0000, "half the smallest subnormal is a tie to zero");
+        assert_eq!(half(5.0 * 2.0f32.powi(-26)), 0x0001);
+        assert_eq!(half(3.0 * 2.0f32.powi(-25)), 0x0002, "1.5 subnormals tie to the even one");
+        assert_eq!(half(65519.0), 0x7bff, "below 65520 it stays the largest finite");
+        assert_eq!(half(65521.0), 0x7c00, "above 65520 it is infinity");
+        assert_eq!(half(2.0f32.powi(-14) - 2.0f32.powi(-26)), 0x0400, "a subnormal carry becomes the smallest normal");
     }
 
     #[test]
