@@ -20,6 +20,9 @@ All child props are read when the scene paints, so reactive expressions (`rotati
 | `torus` | `[R, tube]` (`1, 0.35`) | **Lies FLAT in horizontal XZ plane!** | Flat: `plinthTop + tube` · **Upright (`rotation={[90, 0, 0]}`): `plinthTop + R + tube`** |
 | `plane` | `[w, h]` (`1, 1`) | **Vertical in XY plane, normal `+Z`!** | Floor: `rotation={[-90, 0, 0]}`, `position={[0, plinthTop, 0]}` |
 | `icosahedron` | `[r, detail]` (`1, 0`; detail `0..4`) | Centered | `plinthTop + r` |
+| `tetrahedron` | `[r, detail]` (`1, 0`; detail `0..4`) | Centered | `plinthTop + r / Math.sqrt(3)` (detail `0`; `plinthTop + r` subdivided) |
+| `octahedron` | `[r, detail]` (`1, 0`; detail `0..4`) | Centered | `plinthTop + r` |
+| `dodecahedron` | `[r, detail]` (`1, 0`; detail `0..4`) | Centered | `plinthTop + r * ((1 + Math.sqrt(5)) / (2 * Math.sqrt(3)))` (detail `0`; `plinthTop + r` subdivided) |
 | `torusKnot` | `[R, minor, p, q, tube]` (`1, 0.4, 2, 3, 0.12`) | Centered in XY (`p, q` in `1..512`) | `plinthTop + R + minor + tube` |
 | `ring` | `[inner, outer, segments]` (`0.5, 1, 32`) | Flat in XY plane, normal `+Z` | Flat (`rotation={[-90, 0, 0]}`): `plinthTop` |
 
@@ -79,6 +82,8 @@ Format callouts as crisp 2-line spec badges (`TITLE` uppercase mono + `MATERIAL 
 | `sceneTexture` | `(scene, width, height, { repeat? }?) => TextureSource3D` | Builds a nested 3D scene texture spec (rendered on GPU when GPU renderer is active, CPU otherwise; max depth 6). |
 | `orbit` | `(frame, { radius, height, speed, start?, target? }) => Camera3D` | Orbits `target` at `speed` radians/frame from `start` (default `0`). |
 | `turntable` | `(frame, durationInFrames, { radius?, height? }) => Camera3D` | One full `2π` turn over `durationInFrames`. |
+| `catmullRom3` | `(points, { segments?, closed?, tension? }?) => Vec3[]` | Deterministic centripetal Catmull-Rom spline sampler (`tension` default `0.5` in `0..1`, `0` uniform, `1` chordal; `segments` default `16`, capped at 65,536 points). |
+| `fitCamera` | `({ min, max }, { fov?, aspect?, direction?, padding? }?) => Camera3D` | Frames an axis-aligned `{ min, max }` box along `direction` (default `[0.6, 0.4, 1]`) with `padding` (default `1.2`, `fov` `45`, `aspect` `16/9`). |
 | `materials` | `Record<"chrome" \| "gold" \| "plastic" \| "matte" \| "glass", Material3D>` | Built-in PBR presets. |
 
 Types: `Vec2`, `Vec3`, `ColorInput3D`, `Blending3D`, `Camera3D` (`position`, `target`, `up?`, `fov?`, `near?`, `far?`), `Material3D` (`color`, `metalness`, `roughness`, `clearcoat`, `clearcoatRoughness`, `emissive`, `emissiveIntensity`, `opacity`, `wireframe`, `flatShading`, `doubleSided`, `unlit`, `blending`, `map`, `emissiveMap`, `normalMap`, `roughnessMap`, `metalRoughMap`, `aoMap`, `shadowCatcher`), `TextureSource3D`, `SvgEmbed3D`, `Instances3D`, `Scene3DDesc`, `LightDesc3D`, `ObjectDesc3D`, `Geometry`, `Environment3D` (`"studio" | "sunset" | "night" | "none" | { src: string }`), `ToneMapping3D` (`"aces" | "neutral" | "linear"`), `Fog3D`, `Bloom3D`, `ShadowFlags3D`, `ScreenPoint`.

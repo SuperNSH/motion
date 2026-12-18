@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `nsh-motion-3d` & `nsh-motion`: added `"tetrahedron"`, `"octahedron"`, and `"dodecahedron"` Platonic solid primitives (`args = [radius, detail]`, matching `icosahedron` with sphere subdivision and outward winding) in `geometry.rs` and `tsx/three.tsx`, plus `catmullRom3` (deterministic centripetal Catmull-Rom spline sampler) and `fitCamera` (bounding-box perspective framing helper) exported from `tsx/three.tsx`.
+
 - `nsh-motion`: `preview --exact` (the web studio) is marked legacy and deprecated and is no longer maintained; native `nsh-motion preview` is the only maintained studio. `preview --exact` prints a deprecation warning to stderr on startup and marks `--exact` legacy and deprecated in `--help`.
 - Dependencies: NSH crates are bumped from 0.10.0 to 0.10.1 from crates.io (`Cargo.toml` and `examples/rust-badge/native/Cargo.toml`); `nsh-webgpu` remains at `SuperNSH/webgpu` `0d21e254`, whose `nsh-core 0.10.0` requirement accepts 0.10.1, so one copy of `nsh-core` links with no `[patch.crates-io]` and no `wgpu@29`.
 

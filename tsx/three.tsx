@@ -21,6 +21,9 @@ export type Geometry =
   | "cone"
   | "capsule"
   | "icosahedron"
+  | "tetrahedron"
+  | "octahedron"
+  | "dodecahedron"
   | "torusKnot"
   | "roundedBox"
   | "ring";
@@ -346,6 +349,9 @@ const GEOMETRIES: readonly Geometry[] = [
   "cone",
   "capsule",
   "icosahedron",
+  "tetrahedron",
+  "octahedron",
+  "dodecahedron",
   "torusKnot",
   "roundedBox",
   "ring",
@@ -1489,6 +1495,142 @@ export function turntable(frame: number, durationInFrames: number, options: { ra
     height: options.height ?? 1.2,
     speed: (2 * Math.PI) / durationInFrames,
   });
+}
+
+const MAX_SPLINE_POINTS = 65536;
+
+export function catmullRom3(
+  points: Vec3[],
+  options: { segments?: number; closed?: boolean; tension?: number } = {},
+): Vec3[] {
+  const component = "catmullRom3";
+  if (!Array.isArray(points) || points.length < 2) {
+    throw new Error(`${component}: points must have at least 2 entries`);
+  }
+  const pts = points.map((p) => vec3(component, "points", p));
+  const closed = options.closed ?? false;
+  if (typeof closed !== "boolean") {
+    throw new Error(`${component}: closed must be true or false, got ${String(closed)}`);
+  }
+  const segments = options.segments ?? 16;
+  if (!Number.isInteger(segments) || segments < 1) {
+    throw new Error(`${component}: segments must be a positive integer, got ${segments}`);
+  }
+  const tension = options.tension === undefined ? 0.5 : finite(component, "tension", options.tension);
+  if (tension < 0 || tension > 1) {
+    throw new Error(`${component}: tension must be between 0 and 1, got ${tension}`);
+  }
+  const n = pts.length;
+  const spans = closed ? n : n - 1;
+  const total = spans * segments + 1;
+  if (total > MAX_SPLINE_POINTS) {
+    throw new Error(`${component}: total sampled points (${total}) exceeds limit ${MAX_SPLINE_POINTS}`);
+  }
+  const out: Vec3[] = [];
+  for (let i = 0; i < spans; i++) {
+    const p0: Vec3 = closed
+      ? pts[(i - 1 + n) % n]
+      : i === 0
+        ? [2 * pts[0][0] - pts[1][0], 2 * pts[0][1] - pts[1][1], 2 * pts[0][2] - pts[1][2]]
+        : pts[i - 1];
+    const p1 = pts[i];
+    const p2 = closed ? pts[(i + 1) % n] : pts[i + 1];
+    const p3: Vec3 = closed
+      ? pts[(i + 2) % n]
+      : i + 2 < n
+        ? pts[i + 2]
+        : [2 * pts[n - 1][0] - pts[n - 2][0], 2 * pts[n - 1][1] - pts[n - 2][1], 2 * pts[n - 1][2] - pts[n - 2][2]];
+    const t0 = 0;
+    const t1 = t0 + knotStep(p0, p1, tension);
+    const t2 = t1 + knotStep(p1, p2, tension);
+    const t3 = t2 + knotStep(p2, p3, tension);
+    for (let j = 0; j < segments; j++) {
+      if (j === 0) {
+        out.push([p1[0], p1[1], p1[2]]);
+        continue;
+      }
+      const t = t1 + (j / segments) * (t2 - t1);
+      const a1 = lerpVec3(p0, p1, (t - t0) / (t1 - t0));
+      const a2 = lerpVec3(p1, p2, (t - t1) / (t2 - t1));
+      const a3 = lerpVec3(p2, p3, (t - t2) / (t3 - t2));
+      const b1 = lerpVec3(a1, a2, (t - t0) / (t2 - t0));
+      const b2 = lerpVec3(a2, a3, (t - t1) / (t3 - t1));
+      out.push(lerpVec3(b1, b2, (t - t1) / (t2 - t1)));
+    }
+  }
+  const end = closed ? pts[0] : pts[n - 1];
+  out.push([end[0], end[1], end[2]]);
+  return out;
+}
+
+export function fitCamera(
+  bounds: { min: Vec3; max: Vec3 },
+  options: { fov?: number; aspect?: number; direction?: Vec3; padding?: number } = {},
+): Camera3D {
+  const component = "fitCamera";
+  if (typeof bounds !== "object" || bounds === null) {
+    throw new Error(`${component}: bounds must be { min, max }`);
+  }
+  const min = vec3(component, "bounds.min", bounds.min);
+  const max = vec3(component, "bounds.max", bounds.max);
+  for (let i = 0; i < 3; i++) {
+    if (min[i] > max[i]) {
+      throw new Error(`${component}: bounds.min[${i}] (${min[i]}) must not exceed bounds.max[${i}] (${max[i]})`);
+    }
+  }
+  const fov = options.fov === undefined ? 45 : finite(component, "fov", options.fov);
+  if (!(fov > 0 && fov < 180)) {
+    throw new Error(`${component}: fov must be between 0 and 180, got ${fov}`);
+  }
+  const aspect = positive(component, "aspect", options.aspect ?? 16 / 9);
+  const padding = positive(component, "padding", options.padding ?? 1.2);
+  const requestedDir = options.direction === undefined ? ([0.6, 0.4, 1] as Vec3) : vec3(component, "direction", options.direction);
+  const dir = normalize(requestedDir, `${component}: direction must not be zero`);
+  const forward: Vec3 = [-dir[0], -dir[1], -dir[2]];
+  const up = cameraUp(forward, [0, 1, 0]);
+  const right = normalize(cross(forward, up), `${component}: direction must not be zero`);
+  const upward = cross(right, forward);
+  const target: Vec3 = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5];
+  const hx = (max[0] - min[0]) * 0.5;
+  const hy = (max[1] - min[1]) * 0.5;
+  const hz = (max[2] - min[2]) * 0.5;
+  const focal = 1 / Math.tan((fov * Math.PI) / 360);
+  let maxNeed = 0;
+  let maxFront = 0;
+  for (const sx of [-1, 1]) {
+    for (const sy of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const corner: Vec3 = [sx * hx, sy * hy, sz * hz];
+        const x = dot(corner, right);
+        const y = dot(corner, upward);
+        const z = dot(corner, forward);
+        maxFront = Math.max(maxFront, -z);
+        maxNeed = Math.max(maxNeed, (padding * Math.abs(x) * focal) / aspect - z, padding * Math.abs(y) * focal - z);
+      }
+    }
+  }
+  const degenerate = hx === 0 && hy === 0 && hz === 0;
+  const distance = degenerate ? padding : Math.max(maxNeed, maxFront + Math.max(maxFront * 0.05, 1e-3));
+  const near = Math.max(1e-4, Math.min(0.1, (distance - maxFront) * 0.5));
+  const far = Math.max(100, (distance + maxFront) * 4);
+  return {
+    position: [target[0] + dir[0] * distance, target[1] + dir[1] * distance, target[2] + dir[2] * distance],
+    target,
+    up,
+    fov,
+    near,
+    far,
+  };
+}
+
+function knotStep(a: Vec3, b: Vec3, tension: number): number {
+  if (tension === 0) return 1;
+  const d = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+  return Math.max(d ** tension, 1e-6);
+}
+
+function lerpVec3(a: Vec3, b: Vec3, t: number): Vec3 {
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 }
 
 export const materials: Record<"chrome" | "gold" | "plastic" | "matte" | "glass", Material3D> = {
