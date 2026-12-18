@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
@@ -12,9 +13,9 @@ use crate::extrude;
 use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
-    Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR, MIN_IOR, Material, Mesh,
-    Object, PostFx, Scene, Ssao, Texture, ToneMapping, check_clip_plane, check_points, check_reflector, check_sprite,
-    check_transform, rect_area_basis, srgb_color,
+    Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR, MAX_SHADER_UNIFORMS, MIN_IOR,
+    Material, Mesh, Object, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, ToneMapping,
+    check_clip_plane, check_points, check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -910,7 +911,81 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
         material.roughness_map = texture_field(fields.get("roughnessMap"), "material roughnessMap", true, assets)?;
     }
     material.ao_map = texture_field(fields.get("aoMap"), "material aoMap", true, assets)?;
+    material.shader = shader_field(fields.get("shader"))?;
     Ok(material)
+}
+
+fn shader_field(value: Option<&Value>) -> Result<Option<ShaderMaterial>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let fields = object(value, "material shader")?;
+    let wgsl = text(fields.get("wgsl"), "material shader wgsl")?;
+    let mut shader = ShaderMaterial::new(wgsl);
+    shader.time = match fields.get("time").filter(|v| !v.is_null()) {
+        Some(v) => number(Some(v), "material shader time")?,
+        None => 0.0,
+    };
+    shader.transparent = flag(fields.get("transparent"), "material shader transparent", false)?;
+    match fields.get("uniforms").filter(|v| !v.is_null()) {
+        None => {}
+        Some(Value::Array(items)) => {
+            if items.len() > MAX_SHADER_UNIFORMS {
+                return Err(Error::new(format!(
+                    "material shader accepts at most {MAX_SHADER_UNIFORMS} uniforms, not {}",
+                    items.len()
+                )));
+            }
+            for (index, item) in items.iter().enumerate() {
+                let (vec, _) = shader_uniform_value(item, &format!("material shader uniform[{index}]"))?;
+                shader.uniforms[index] = vec;
+            }
+        }
+        Some(Value::Object(map)) => {
+            if map.len() > MAX_SHADER_UNIFORMS {
+                return Err(Error::new(format!(
+                    "material shader accepts at most {MAX_SHADER_UNIFORMS} uniforms, not {}",
+                    map.len()
+                )));
+            }
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for (index, (name, item)) in sorted.into_iter().enumerate() {
+                let (vec, kind) = shader_uniform_value(item, &format!("material shader uniform \"{name}\""))?;
+                shader.uniforms[index] = vec;
+                shader.uniform_layout.push((name.to_owned(), kind));
+            }
+        }
+        Some(_) => return Err(Error::new("material shader uniforms must be an object or array")),
+    }
+    shader.check()?;
+    Ok(Some(shader))
+}
+
+fn shader_uniform_value(value: &Value, what: &str) -> Result<(Vec4, ShaderUniformKind)> {
+    match value {
+        Value::Number(_) => Ok((Vec4::new(number(Some(value), what)?, 0.0, 0.0, 0.0), ShaderUniformKind::Float)),
+        Value::Object(map) if map.len() == 1 && map.contains_key("color") => {
+            Ok((color4(map.get("color"), what)?, ShaderUniformKind::Vec4))
+        }
+        Value::Array(items) => match items.as_slice() {
+            [x, y] => Ok((Vec4::new(number(Some(x), what)?, number(Some(y), what)?, 0.0, 0.0), ShaderUniformKind::Vec2)),
+            [x, y, z] => Ok((
+                Vec4::new(number(Some(x), what)?, number(Some(y), what)?, number(Some(z), what)?, 0.0),
+                ShaderUniformKind::Vec3,
+            )),
+            [x, y, z, w] => Ok((
+                Vec4::new(
+                    number(Some(x), what)?,
+                    number(Some(y), what)?,
+                    number(Some(z), what)?,
+                    number(Some(w), what)?,
+                ),
+                ShaderUniformKind::Vec4,
+            )),
+            _ => Err(Error::new(format!("{what} array must have 2, 3 or 4 numbers, not {}", items.len()))),
+        },
+        _ => Err(Error::new(format!("{what} must be a finite number, color, or 2-4 element array"))),
+    }
 }
 
 fn texture_field(

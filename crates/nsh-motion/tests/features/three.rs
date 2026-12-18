@@ -1859,3 +1859,45 @@ fn reactive_reflector_renders_with_cpu_gpu_parity_and_determinism() {
         assert!(err.to_string().contains("Reflector3D"), "error names Reflector3D for {mode}: {err}");
     }
 }
+
+#[test]
+fn reactive_shader_material_renders_validates_and_is_deterministic() {
+    let still_shader = |mode: &str, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("shader.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/shader_material.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some("shader".to_owned());
+        job.props = Some(json!({ "mode": mode }));
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let cpu_err = still_shader("anim", 0, Renderer::Cpu).expect_err("CPU renderer rejects shader material");
+    let cpu_msg = cpu_err.to_string();
+    assert!(
+        cpu_msg.contains("shader") && cpu_msg.contains("--renderer gpu"),
+        "unexpected CPU error: {cpu_msg}"
+    );
+
+    if cfg!(target_os = "macos") {
+        let (_, f0) = still_shader("anim", 0, Renderer::Gpu).expect("GPU shader frame 0");
+        let (_, f2) = still_shader("anim", 2, Renderer::Gpu).expect("GPU shader frame 2");
+        assert_ne!(f0, f2, "reactive time uniform animates shader material");
+
+        let bad_err = still_shader("bad", 0, Renderer::Gpu).expect_err("invalid WGSL must fail");
+        assert!(
+            bad_err.to_string().to_ascii_lowercase().contains("shader"),
+            "invalid WGSL error must name shader: {bad_err}"
+        );
+
+        let gpu_one = video_hashes_with_renderer("shader_material.tsx", "shader", 1, Renderer::Gpu);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(
+            gpu_one,
+            video_hashes_with_renderer("shader_material.tsx", "shader", 4, Renderer::Gpu),
+            "TSX shader material GPU 1T == 4T"
+        );
+    }
+}

@@ -51,6 +51,10 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     let mut reflector_specs = Vec::new();
     for object in &scene.objects {
         check_material(object)?;
+        if matches!(object, Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } if material.shader.is_some())
+        {
+            return Err(Error::new("Material: custom WGSL shader material requires the GPU renderer (--renderer gpu)"));
+        }
         if let Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } = *object {
             if reflectivity > 0.0 {
                 reflector_specs.push((width, depth, matrix, color, reflectivity, fresnel, roughness));
