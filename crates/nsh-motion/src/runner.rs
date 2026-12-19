@@ -505,21 +505,27 @@ mod tests {
     #[test]
     fn the_runner_patches_crates_io_nsh_crates_to_the_commits_the_checkout_pins() {
         let workspace = "[workspace.dependencies]\n\
-            nsh-core = { git = \"https://github.com/longbridge/nsh\", rev = \"abc\", features = [\"svg\"] }\n\
-            nsh-gpu = { git = \"https://github.com/longbridge/nsh\", rev = \"abc\" }\n\
-            nsh-webgpu = { git = \"https://github.com/SuperNSH/webgpu\", rev = \"0cf9b5a\" }\n\
-            nsh-scene = { path = \"crates/nsh-scene\" }\n\
-            serde = { git = \"https://example.com/serde\" }\n\
-            nsh-old = \"=0.9.0\"\n\n\
+            nsh-engine = { git = \"https://github.com/longbridge/nsh\", rev = \"abc\", features = [\"svg\"] }\n\
+            nsh-webgpu = { git = \"https://github.com/SuperNSH/webgpu\", rev = \"0cf9b5a\", default-features = false }\n\
+            nsh-scene = { version = \"=0.10.0\" }\n\
+            serde = { git = \"https://example.com/serde\" }\n\n\
             [patch.crates-io]\n\
-            nsh-macros = { git = \"https://github.com/longbridge/nsh\", rev = \"abc\" }\n";
+            nsh-core = { git = \"https://github.com/longbridge/nsh\", rev = \"abc\" }\n";
         let patches = nsh_patches(workspace);
         let manifest: toml::Table =
             toml::from_str(&cargo_toml(&[], "../motion", &patches)).expect("the manifest parses");
+        assert_eq!(manifest["patch"].as_table().expect("the patch section").keys().collect::<Vec<_>>(), ["crates-io"]);
         let patched = manifest["patch"]["crates-io"].as_table().expect("a crates.io patch");
-        assert_eq!(patched.keys().collect::<Vec<_>>(), ["nsh-core", "nsh-gpu", "nsh-macros"], "no nsh-webgpu");
-        assert_eq!(patched["nsh-core"].as_table().expect("a table").len(), 2, "git and rev, no features");
-        assert_eq!(patched["nsh-gpu"]["rev"].as_str(), Some("abc"));
+        assert_eq!(
+            patched.keys().collect::<Vec<_>>(),
+            ["nsh-core", "nsh-engine"],
+            "the two longbridge pins and nothing else: no nsh-webgpu, no crates.io version, no other git"
+        );
+        assert_eq!(patched["nsh-engine"].as_table().expect("a table").len(), 2, "git and rev, no features");
+        assert_eq!(patched["nsh-engine"]["git"].as_str(), Some(NSH_GIT));
+        assert_eq!(patched["nsh-engine"]["rev"].as_str(), Some("abc"));
+        assert_eq!(patched["nsh-core"]["git"].as_str(), Some(NSH_GIT));
+        assert_eq!(patched["nsh-core"]["rev"].as_str(), Some("abc"));
         assert_eq!(nsh_patches("[workspace]\n"), "", "a checkout with no git pins patches nothing");
     }
 

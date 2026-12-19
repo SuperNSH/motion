@@ -27,7 +27,6 @@ fn note_skip(test: &str) {
     eprintln!("note: skipping {test}: ffmpeg or ffprobe is not on PATH");
 }
 
-/// A moving gradient; different bytes every frame so the encoder has real work.
 fn synthetic_frame(size: FrameSize, index: usize) -> Frame {
     let mut data = Vec::with_capacity(size.rgba_len());
     for y in 0..size.height {
@@ -128,7 +127,7 @@ fn muxes_shorter_audio_without_truncating_the_video() {
     let info = probe(&output).unwrap();
     assert_eq!(info.frames, 30);
     assert!(info.has_audio);
-    // -shortest would end the file at the 0.5 s audio; -t must keep the full second of video.
+    // why: ffmpeg's -shortest would end the file at the 0.5 s audio.
     assert!((info.duration - 1.0).abs() < 0.05, "duration {}", info.duration);
 }
 
@@ -221,8 +220,6 @@ fn ordered_writer_rejects_a_duplicate_index_after_it_was_flushed() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("out.mp4");
     let size = FrameSize::new(64, 64);
-    // Capacity 1 makes the order deterministic: the third send completes only after the writer
-    // has taken frame 1, so frame 0 is flushed and cannot be caught by the pending buffer.
     let writer = OrderedWriter::new(FfmpegEncoder::spawn(h264_config(&output, size, 2)).unwrap(), 1).unwrap();
     let sender = writer.sender();
     sender.send(0, synthetic_frame(size, 0)).unwrap();
@@ -269,7 +266,6 @@ fn ordered_writer_reports_missing_frames_at_finish() {
     sender.send(2, synthetic_frame(size, 2)).unwrap();
     drop(sender);
 
-    // Frame 1 never arrives, so frame 2 stays in the reorder buffer and ffmpeg sees one frame.
     let error = writer.finish().unwrap_err();
     assert_eq!(error.code(), nsh_media::code::WRITER);
     assert!(error.to_string().contains("of 3 frames"), "{error}");
@@ -340,7 +336,6 @@ fn aborted_writer_stops_ffmpeg_and_reports_the_missing_frames() {
     sender.send(0, synthetic_frame(size, 0)).unwrap();
     drop(sender);
 
-    // The stream ends after one of three frames; ffmpeg gets its stdin closed and exits on its own.
     let error = writer.abort(Duration::from_secs(60)).unwrap_err();
     assert_eq!(error.code(), nsh_media::code::WRITER);
     assert!(error.to_string().contains("received 1 of 3 frames"), "{error}");
@@ -356,4 +351,41 @@ fn image_sequence_writes_zero_padded_files() {
     assert_eq!(first.file_name().unwrap(), "frame-00000.png");
     assert_eq!(second.file_name().unwrap(), "frame-00001.png");
     assert!(first.is_file() && second.is_file());
+}
+
+fn loud_sine(path: &Path) -> bool {
+    Command::new(nsh_media::ffmpeg_binary())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("aevalsrc=0.9*sin(2*PI*440*t):s=48000:d=1")
+        .arg(path)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn decoded_peak(path: &Path) -> f32 {
+    let output = Command::new(nsh_media::ffmpeg_binary())
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-f", "f32le", "-ac", "2", "-ar", "48000", "-"])
+        .output()
+        .unwrap();
+    output.stdout.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn overlapping_loud_clips_leave_ffmpeg_under_minus_one_dbfs() {
+    if !ffmpeg_available() {
+        note_skip("overlapping_loud_clips_leave_ffmpeg_under_minus_one_dbfs");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sine = dir.path().join("sine.wav");
+    assert!(loud_sine(&sine));
+    let output = dir.path().join("mix.wav");
+    let clips = [AudioInput::new(&sine), AudioInput::new(&sine)];
+    nsh_media::encode_audio(&output, &clips, 1.0, None, None, || false).unwrap();
+    let peak = decoded_peak(&output);
+    let ceiling = 10f32.powf(-1.0 / 20.0);
+    assert!(peak <= ceiling + 1.0 / 32_768.0, "peak {peak}");
+    assert!(peak > ceiling * 0.95, "the limiter holds the peak near the ceiling, got {peak}");
 }

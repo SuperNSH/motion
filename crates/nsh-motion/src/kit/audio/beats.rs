@@ -15,10 +15,32 @@ const REFINE_WINDOW: usize = 256;
 const REFINE_HOP: usize = 64;
 const REFINE_BEFORE_SECONDS: f64 = 0.06;
 const REFINE_AFTER_SECONDS: f64 = 0.06;
+const ONSET_THRESHOLD: f32 = 0.1;
+const ONSET_WINDOW: usize = 8;
+const ONSET_MIN_GAP_SECONDS: f64 = 0.05;
 
 pub(super) struct Beats {
     pub(super) bpm: f64,
     pub(super) times: Vec<f64>,
+}
+
+pub(crate) fn onsets(samples: &[f32], rate: u32) -> Vec<f64> {
+    let envelope = onset_envelope(samples, rate);
+    let flux = &envelope.flux;
+    let min_gap = (ONSET_MIN_GAP_SECONDS * f64::from(rate) / HOP as f64).ceil() as usize;
+    let mut frames: Vec<usize> = Vec::new();
+    for (frame, &value) in flux.iter().enumerate() {
+        let before = frame.checked_sub(1).map_or(0.0, |earlier| flux[earlier]);
+        let after = flux.get(frame + 1).copied().unwrap_or(0.0);
+        let around = &flux[frame.saturating_sub(ONSET_WINDOW)..(frame + ONSET_WINDOW + 1).min(flux.len())];
+        let local = around.iter().sum::<f32>() / around.len() as f32;
+        let peak = value >= before && value >= after && value > ONSET_THRESHOLD && value > local + ONSET_THRESHOLD;
+        if envelope.audible[frame] && peak && frames.last().is_none_or(|&last| frame - last >= min_gap) {
+            frames.push(frame);
+        }
+    }
+    let times: Vec<f64> = frames.iter().map(|&frame| frame as f64 * HOP as f64 / f64::from(rate)).collect();
+    refine(samples, rate, &times)
 }
 
 pub(super) fn track(samples: &[f32], rate: u32) -> Beats {
@@ -125,6 +147,12 @@ fn track_beats(onsets: &Onsets, period: f64) -> Vec<usize> {
     let count = onsets.flux.len();
     let min_gap = (period / 2.0).ceil() as usize;
     let max_gap = (2.0 * period).floor() as usize;
+    let penalty: Vec<f64> = (min_gap..=max_gap)
+        .map(|gap| {
+            let deviation = (gap as f64 / period).ln();
+            TRACKING_WEIGHT * deviation * deviation
+        })
+        .collect();
     let mut score = vec![f64::NEG_INFINITY; count];
     let mut previous = vec![NONE; count];
     for frame in 0..count {
@@ -132,10 +160,9 @@ fn track_beats(onsets: &Onsets, period: f64) -> Vec<usize> {
             continue;
         }
         let mut best = (0f64, NONE);
-        for gap in min_gap..=max_gap {
+        for (gap, cost) in (min_gap..=max_gap).zip(&penalty) {
             let Some(earlier) = frame.checked_sub(gap) else { break };
-            let deviation = (gap as f64 / period).ln();
-            let candidate = score[earlier] - TRACKING_WEIGHT * deviation * deviation;
+            let candidate = score[earlier] - cost;
             if candidate > best.0 {
                 best = (candidate, earlier);
             }
@@ -163,13 +190,16 @@ fn refine(samples: &[f32], rate: u32, times: &[f64]) -> Vec<f64> {
         return times.to_vec();
     };
     let last = (last_window / REFINE_HOP) as f64;
-    let decibels = |index: usize| {
-        let start = index * REFINE_HOP;
-        let power =
-            samples[start..start + REFINE_WINDOW].iter().map(|&s| f64::from(s * s)).sum::<f64>() / REFINE_WINDOW as f64;
-        10.0 * (power + 1e-12).log10()
+    let mut levels = vec![None; last_window / REFINE_HOP + 1];
+    let mut decibels = |index: usize| {
+        *levels[index].get_or_insert_with(|| {
+            let start = index * REFINE_HOP;
+            let power = samples[start..start + REFINE_WINDOW].iter().map(|&s| f64::from(s * s)).sum::<f64>()
+                / REFINE_WINDOW as f64;
+            10.0 * (power + 1e-12).log10()
+        })
     };
-    let gain = |index: usize| decibels(index) - decibels(index - 1);
+    let mut gain = |index: usize| decibels(index) - decibels(index - 1);
     let window_end = |index: usize| (index * REFINE_HOP + REFINE_WINDOW) as f64 / rate;
     times
         .iter()
@@ -244,6 +274,16 @@ mod tests {
         let beats = track(&samples, RATE);
         assert!(!beats.times.is_empty());
         assert!(beats.times.iter().all(|&time| time < 4.0), "{:?}", beats.times);
+    }
+
+    #[test]
+    fn every_click_is_one_onset_at_its_start() {
+        let found = onsets(&clicks(120.0, 4.0), RATE);
+        assert_eq!(found.len(), 8, "{found:?}");
+        for (onset, click) in found.iter().zip((0..8).map(|k| f64::from(k) * 0.5)) {
+            assert!((onset - click).abs() < 0.015, "{onset} for the click at {click}");
+        }
+        assert!(onsets(&vec![0f32; RATE as usize], RATE).is_empty());
     }
 
     #[test]

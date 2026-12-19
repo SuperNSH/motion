@@ -5,5 +5,16 @@
       "nsh-motion": "./.nsh-motion/nsh-motion/index.tsx",
       "nsh-motion/player": "./.nsh-motion/nsh-motion/player.tsx"
     }
+  },
+  "capabilities": {
+    "clipboard": true,
+    "audio": true,
+    "fs": {
+      "read": ["."],
+      "write": ["."]
+    },
+    "process": {
+      "execute": ["nsh-motion"]
+    }
   }
 }

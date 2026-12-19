@@ -1,14 +1,17 @@
 import { mount, View } from "nsh";
-import { AbsoluteFill, Animate, Composition, RaceChart, Schema, interpolate, useCurrentFrame, useVideoConfig } from "nsh-motion";
+import { AbsoluteFill, Animate, Composition, RaceChart, Schema, interpolate, useCurrentFrame, useVideoConfig, stylePresets, ThemeProvider, type StyleId } from "nsh-motion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 300;
+
+const STYLE: StyleId = "risograph-cobalt";
+const S = stylePresets[STYLE];
 const CHART_SCALE = 1.3;
 const PUSH_TO = 1.06;
 
-const PAPER = "#fafaf9";
+const PAPER = S.palette.ground;
 const TITLE = "Renders by feature, per year";
 const SUBTITLE = "Frames rendered, in millions";
 const PERIODS = ["2022", "2023", "2024", "2025", "2026"];
@@ -43,7 +46,6 @@ function Video(props: Props) {
             periods={PERIODS}
             top={props.top}
             stepFrames={60}
-            theme="light"
             title={TITLE}
             subtitle={SUBTITLE}
             width={chartWidth}
@@ -55,6 +57,14 @@ function Video(props: Props) {
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={barRaceSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={barRaceSchema} component={Styled} />
 ));

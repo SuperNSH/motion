@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nsh_scene::display::Pixels;
 use skia_safe::{
-    AlphaType, ColorType, Image, ImageInfo, Surface,
+    AlphaType, ColorType, Image, ImageInfo, PixelGeometry, Surface, SurfaceProps, SurfacePropsFlags,
     gpu::{self, BackendTexture, Budgeted, DirectContext, FlushInfo, Mipmapped, SurfaceOrigin},
 };
 
@@ -11,6 +11,7 @@ use crate::{
     gpu::SHARED_TEXTURE_USAGES,
     gpu_blend::{self, Batch, BlendBuffers},
     gpu_context::SharedGpuContext,
+    gpu_filter::{self, FilterAtlas, FilterTile},
     gpu_yuv::{self, YuvBuffers},
 };
 
@@ -28,6 +29,7 @@ pub(crate) struct GpuLane {
     pooled: Vec<wgpu::Texture>,
     yuv: Option<YuvBuffers>,
     blend: Option<BlendBuffers>,
+    filter_atlas: Option<FilterAtlas>,
     pub(crate) unflushed: usize,
 }
 
@@ -62,6 +64,7 @@ impl GpuLane {
             pooled: Vec::new(),
             yuv: None,
             blend: None,
+            filter_atlas: None,
             unflushed: 0,
         })
     }
@@ -72,13 +75,14 @@ impl GpuLane {
 
     pub(crate) fn surface(&mut self, size: (i32, i32)) -> Option<Surface> {
         let info = ImageInfo::new_n32_premul(size, None);
+        let props = surface_props();
         gpu::surfaces::render_target(
             &mut self.context,
             Budgeted::Yes,
             &info,
             None,
             SurfaceOrigin::TopLeft,
-            None,
+            Some(&props),
             false,
             None,
         )
@@ -108,13 +112,14 @@ impl GpuLane {
         // SAFETY: the texture is live for the surface's use; Skia retains its own reference.
         let info = unsafe { mtl::TextureInfo::new(objc2::rc::Retained::as_ptr(&texture).cast()) };
         let target = backend_render_targets::make_mtl((width, height), &info);
+        let props = surface_props();
         let surface = gpu::surfaces::wrap_backend_render_target(
             &mut self.context,
             &target,
             SurfaceOrigin::TopLeft,
             ColorType::BGRA8888,
             color_space,
-            None,
+            Some(&props),
         )?;
         Some((surface, texture))
     }
@@ -178,6 +183,7 @@ impl GpuLane {
 
     pub(crate) fn texture_surface(&mut self, texture: &wgpu::Texture) -> Option<Surface> {
         let backend = backend_texture(self.shared, texture)?;
+        let props = surface_props();
         let surface = gpu::surfaces::wrap_backend_texture(
             &mut self.context,
             &backend,
@@ -185,7 +191,7 @@ impl GpuLane {
             None,
             ColorType::RGBA8888,
             None,
-            None,
+            Some(&props),
         )?;
         self.held.push(texture.clone());
         self.unflushed += 1;
@@ -313,6 +319,26 @@ impl GpuLane {
     pub(crate) fn blend_target(&self) -> Option<wgpu::Texture> {
         self.blend.as_ref().map(|buffers| buffers.target.clone())
     }
+
+    pub(crate) fn max_filter_atlas_side(&self) -> u32 {
+        gpu_filter::max_atlas_side(self.shared.device())
+    }
+
+    pub(crate) fn prepare_filter_atlas(&mut self, size: (u32, u32)) -> wgpu::Texture {
+        let atlas = gpu_filter::prepare_atlas(self.shared, &mut self.filter_atlas, size);
+        let src = atlas.src_texture().clone();
+        self.recycle(&src);
+        src
+    }
+
+    pub(crate) fn run_filter_atlas(&mut self, tiles: &[FilterTile]) -> Option<wgpu::Texture> {
+        let atlas = self.filter_atlas.as_mut()?;
+        Some(gpu_filter::run(self.shared, atlas, tiles))
+    }
+}
+
+fn surface_props() -> SurfaceProps {
+    SurfaceProps::new(SurfacePropsFlags::default(), PixelGeometry::Unknown)
 }
 
 #[cfg(target_os = "macos")]

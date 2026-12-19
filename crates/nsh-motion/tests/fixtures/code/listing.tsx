@@ -8,6 +8,9 @@ type Props = {
   lang?: string;
   theme?: CodeTheme;
   highlight?: string;
+  activeLine?: number;
+  activeLineSpan?: number;
+  accentColor?: string;
   focus?: boolean;
   lineNumbers?: boolean;
   diff?: boolean;
@@ -21,6 +24,9 @@ function Scene(props: Props) {
         lang={props.lang ?? "ts"}
         theme={props.theme ?? "dark"}
         highlight={props.highlight}
+        activeLine={props.activeLine}
+        activeLineSpan={props.activeLineSpan}
+        accentColor={props.accentColor}
         focus={props.focus ?? false}
         lineNumbers={props.lineNumbers ?? false}
         diff={props.diff ?? false}

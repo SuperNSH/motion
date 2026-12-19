@@ -7,7 +7,9 @@
 //! canvas's own device matrix and the transform starts at the pixel ratio.
 
 use std::{
+    borrow::Cow,
     f32::consts::{FRAC_PI_2, PI, TAU},
+    io::Read,
     sync::Arc,
 };
 
@@ -21,13 +23,13 @@ use nsh_core::{
 };
 use nsh_scene::display::{CanvasItem, CanvasValue, GradientStop, Rgba};
 use skia_safe::{
-    BlendMode, BlurStyle, Canvas, ClipOp, Color as SkColor, Color4f, FilterMode, ImageFilter, MaskFilter, Matrix,
-    MipmapMode, Paint, PaintCap, PaintJoin, PaintStyle as SkPaintStyle, Path, PathBuilder, PathEffect, PathFillType,
-    Point as SkPoint, Rect as SkRect, SamplingOptions, TileMode,
+    BlendMode, BlurStyle, Canvas, ClipOp, Color as SkColor, Color4f, FilterMode, FontMgr, ImageFilter, MaskFilter,
+    Matrix, MipmapMode, Paint, PaintCap, PaintJoin, PaintStyle as SkPaintStyle, Path, PathBuilder, PathEffect,
+    PathFillType, Point as SkPoint, Rect as SkRect, SamplingOptions, TileMode,
     canvas::{SaveLayerRec, SrcRectConstraint},
     color_filters,
     gradient::{Colors as GradientColors, Gradient, Interpolation, shaders},
-    image_filters,
+    image_filters, svg,
 };
 
 use crate::{
@@ -42,25 +44,382 @@ const NO_WRAP: f32 = 1.0e7;
 /// Opaque black: the default fill and stroke, and the color of gradient text's alpha mask.
 const BLACK: u32 = 0x0000_00ff;
 
-/// An SVG image: its drawing, with `currentColor` black, and its size in points.
+pub(crate) enum SvgContent {
+    Drawing(Drawing),
+    SkiaDom(Arc<[u8]>),
+}
+
 pub(crate) struct SvgImage {
-    pub(crate) drawing: Drawing,
+    pub(crate) content: SvgContent,
     pub(crate) width: f32,
     pub(crate) height: f32,
     pub(crate) encoded: usize,
 }
 
-/// Parses SVG bytes into a drawing an image is painted with.
-pub(crate) fn svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        return Err("gzip-compressed SVG (.svgz) is not supported".to_string());
+const MAX_SVGZ_BYTES: usize = 32 << 20;
+
+pub(crate) fn decompress_svgz(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoder = flate2::read::GzDecoder::new(bytes).take(MAX_SVGZ_BYTES as u64 + 1);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).map_err(|error| format!("invalid gzip-compressed SVG (.svgz): {error}"))?;
+    if out.len() > MAX_SVGZ_BYTES {
+        return Err(format!("gzip-compressed SVG (.svgz) exceeds the {MAX_SVGZ_BYTES} byte limit"));
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| "an SVG is not UTF-8 text".to_string())?;
-    let drawing = nsh_core::svg::drawing(text).map_err(|error| error.to_string())?;
-    let natural = drawing.fit().ok_or_else(|| "an SVG without a size".to_string())?.size;
-    // An image has no text color to inherit, so `currentColor` is black.
-    let drawing = drawing.painted(&PaintStyle::default(), Color::BLACK, Color::TRANSPARENT, &[], natural);
-    Ok(SvgImage { drawing, width: natural.width.0, height: natural.height.0, encoded: bytes.len() })
+    Ok(out)
+}
+
+pub(crate) fn svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
+    let bytes: Cow<'_, [u8]> =
+        if bytes.starts_with(&[0x1f, 0x8b]) { Cow::Owned(decompress_svgz(bytes)?) } else { Cow::Borrowed(bytes) };
+    let text = std::str::from_utf8(&bytes).map_err(|_| "an SVG is not UTF-8 text".to_string())?;
+    if !needs_skia_svg(text)
+        && let Ok(drawing) = nsh_core::svg::drawing(text)
+        && let Some(fit) = drawing.fit()
+    {
+        let natural = fit.size;
+        let drawing = drawing.painted(&PaintStyle::default(), Color::BLACK, Color::TRANSPARENT, &[], natural);
+        return Ok(SvgImage {
+            content: SvgContent::Drawing(drawing),
+            width: natural.width.0,
+            height: natural.height.0,
+            encoded: bytes.len(),
+        });
+    }
+    skia_svg_image(&bytes)
+}
+
+fn needs_skia_svg(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if bytes.get(i..i + 4) == Some(b"<!--") {
+                i += 4;
+                while i + 2 < bytes.len() && &bytes[i..i + 3] != b"-->" {
+                    i += 1;
+                }
+                i += 3;
+                continue;
+            }
+            i += 1;
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b':' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            let tag = &text[start..i];
+            let local = tag.rsplit_once(':').map_or(tag, |(_, name)| name);
+            if matches!(bytes.get(i), Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'))
+                && (local.eq_ignore_ascii_case("filter")
+                    || local.eq_ignore_ascii_case("mask")
+                    || local.eq_ignore_ascii_case("pattern")
+                    || local.eq_ignore_ascii_case("text")
+                    || local.eq_ignore_ascii_case("image"))
+            {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn skia_svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
+    let dom = svg::Dom::from_bytes(bytes, FontMgr::empty()).map_err(|_| "invalid SVG document".to_string())?;
+    let root = dom.root();
+    let intrinsic = root.intrinsic_size();
+    let (width, height) = if intrinsic.width.is_finite()
+        && intrinsic.height.is_finite()
+        && intrinsic.width > 0.0
+        && intrinsic.height > 0.0
+    {
+        (intrinsic.width, intrinsic.height)
+    } else if let Some(vb) = root.view_box()
+        && vb.width().is_finite()
+        && vb.height().is_finite()
+        && vb.width() > 0.0
+        && vb.height() > 0.0
+    {
+        (vb.width(), vb.height())
+    } else {
+        return Err("an SVG without a size".to_string());
+    };
+    Ok(SvgImage { content: SvgContent::SkiaDom(Arc::from(bytes)), width, height, encoded: bytes.len() })
+}
+
+pub(crate) fn draw_svg_content(
+    painter: &mut Painter,
+    canvas: &Canvas,
+    svg: &SvgImage,
+    root: Matrix,
+    base: Matrix,
+    pixel_ratio: f32,
+) {
+    match &svg.content {
+        SvgContent::Drawing(drawing) => replay(painter, canvas, drawing, &[], root, base, pixel_ratio, false),
+        SvgContent::SkiaDom(bytes) => {
+            if let Some(dom) = painter.svg_dom(bytes, svg.width, svg.height) {
+                canvas.save();
+                canvas.reset_matrix();
+                canvas.concat(&Matrix::concat(&root, &base));
+                dom.render(canvas);
+                canvas.restore();
+            }
+        }
+    }
+}
+
+type SvgImageResolver = Box<dyn Fn(&str) -> Option<Vec<u8>>>;
+
+struct SvgResourceProvider {
+    font_mgr: FontMgr,
+    resolve_image: SvgImageResolver,
+}
+
+impl skia_safe::resources::ResourceProvider for SvgResourceProvider {
+    fn load(&self, resource_path: &str, resource_name: &str) -> Option<skia_safe::Data> {
+        let href = if resource_path.is_empty() {
+            resource_name.to_owned()
+        } else if resource_path.ends_with('/') {
+            format!("{resource_path}{resource_name}")
+        } else {
+            format!("{resource_path}/{resource_name}")
+        };
+        if let Some(bytes) = (self.resolve_image)(&href) {
+            return Some(skia_safe::Data::new_copy(&bytes));
+        }
+        match skia_safe::resources::helpers::identify_resource_kind(resource_path, resource_name) {
+            skia_safe::resources::helpers::ResourceKind::Base64(data) if !data.is_empty() => Some(data),
+            _ => None,
+        }
+    }
+
+    fn load_typeface(&self, name: &str, url: &str) -> Option<skia_safe::Typeface> {
+        skia_safe::resources::helpers::load_typeface(self, &self.font_mgr, name, url)
+    }
+
+    fn font_mgr(&self) -> FontMgr {
+        self.font_mgr.clone()
+    }
+}
+
+const MAX_SVG_RASTER_SIDE: u32 = 8192;
+
+fn normalize_svg_image_hrefs(svg: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let Ok(text) = std::str::from_utf8(svg) else {
+        return std::borrow::Cow::Borrowed(svg);
+    };
+    if !text.contains("<image") && !text.contains("<IMAGE") {
+        return std::borrow::Cow::Borrowed(svg);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut i = 0;
+    let mut changed = false;
+    let mut root_svg_insert: Option<usize> = None;
+    let mut root_has_xmlns_xlink = false;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<!--") {
+            let end = text[i + 4..].find("-->").map_or(bytes.len(), |pos| i + 4 + pos + 3);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            let end = text[i + 9..].find("]]>").map_or(bytes.len(), |pos| i + 9 + pos + 3);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            let end = text[i + 2..].find("?>").map_or(bytes.len(), |pos| i + 2 + pos + 2);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'<'
+            && root_svg_insert.is_none()
+            && i + 4 < bytes.len()
+            && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"svg")
+            && matches!(bytes[i + 4], b' ' | b'\t' | b'\n' | b'\r' | b'>')
+        {
+            let tag_end = find_tag_end(bytes, i + 4);
+            let tag = &text[i..tag_end];
+            root_svg_insert = Some(out.len() + 4);
+            root_has_xmlns_xlink = tag_has_attr(tag, b"xmlns:xlink");
+            out.push_str(tag);
+            i = tag_end;
+            continue;
+        }
+        if bytes[i] == b'<'
+            && i + 6 < bytes.len()
+            && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"image")
+            && matches!(bytes[i + 6], b' ' | b'\t' | b'\n' | b'\r' | b'/')
+        {
+            let tag_end = find_tag_end(bytes, i + 6);
+            let tag = &text[i..tag_end];
+            if tag_has_attr(tag, b"xlink:href") {
+                out.push_str(tag);
+            } else {
+                let rewritten = rewrite_image_tag_href(tag);
+                if rewritten != tag {
+                    changed = true;
+                }
+                out.push_str(&rewritten);
+            }
+            i = tag_end;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(svg);
+    }
+    if !root_has_xmlns_xlink && let Some(pos) = root_svg_insert {
+        out.insert_str(pos, r#" xmlns:xlink="http://www.w3.org/1999/xlink""#);
+    }
+    std::borrow::Cow::Owned(out.into_bytes())
+}
+
+fn find_tag_end(bytes: &[u8], start: usize) -> usize {
+    let mut j = start;
+    let mut quote: Option<u8> = None;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return j + 1;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+fn tag_has_attr(tag: &str, name: &[u8]) -> bool {
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if i > 0 && matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r') && bytes[i..].starts_with(name) {
+            let mut k = i + name.len();
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\n' | b'\r') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'=' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn rewrite_image_tag_href(tag: &str) -> String {
+    let bytes = tag.as_bytes();
+    let mut out = String::with_capacity(tag.len() + 6);
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = tag[i..].chars().next().unwrap();
+            out.push(ch);
+            if b == q {
+                quote = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if i > 0 && matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r') && bytes[i..].starts_with(b"href") {
+            let mut k = i + 4;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\n' | b'\r') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'=' {
+                out.push_str("xlink:href");
+                i += 4;
+                continue;
+            }
+        }
+        let ch = tag[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn rasterize_svg(
+    svg: &[u8],
+    width: u32,
+    height: u32,
+    fonts: &crate::fonts::FontRegistry,
+    resolve_image: impl Fn(&str) -> Option<Vec<u8>> + 'static,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || width > MAX_SVG_RASTER_SIDE || height > MAX_SVG_RASTER_SIDE {
+        return Err(format!("SVG texture dimensions must be from 1 to {MAX_SVG_RASTER_SIDE}, not {width}x{height}"));
+    }
+    // why: Skia's SkSVGDOM parses xlink:href on <image> and ignores SVG 2 bare href.
+    let normalized = normalize_svg_image_hrefs(svg);
+    let provider = SvgResourceProvider {
+        font_mgr: fonts.svg_font_mgr_for(normalized.as_ref()),
+        resolve_image: Box::new(resolve_image),
+    };
+    let mut dom = svg::Dom::from_bytes(normalized.as_ref(), provider)
+        .map_err(|_| "SVG texture is not a valid SVG document".to_owned())?;
+    let intrinsic = dom.root().intrinsic_size();
+    let info = skia_safe::ImageInfo::new(
+        (width as i32, height as i32),
+        skia_safe::ColorType::RGBA8888,
+        skia_safe::AlphaType::Premul,
+        None,
+    );
+    let mut surface = skia_safe::surfaces::raster(&info, None, None)
+        .ok_or_else(|| "could not allocate surface for SVG texture".to_owned())?;
+    let canvas = surface.canvas();
+    canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+    if intrinsic.width.is_finite() && intrinsic.height.is_finite() && intrinsic.width > 0.0 && intrinsic.height > 0.0 {
+        canvas.scale((width as f32 / intrinsic.width, height as f32 / intrinsic.height));
+    } else {
+        dom.set_container_size((width as f32, height as f32));
+    }
+    dom.render(canvas);
+    let unpremul = skia_safe::ImageInfo::new(
+        (width as i32, height as i32),
+        skia_safe::ColorType::RGBA8888,
+        skia_safe::AlphaType::Unpremul,
+        None,
+    );
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    surface.read_pixels(&unpremul, &mut rgba, width as usize * 4, (0, 0));
+    Ok(rgba)
 }
 
 /// Paints a canvas item: its drawing, clipped to its box, at its pixel ratio.
@@ -690,13 +1049,13 @@ impl<'a> Replay<'a> {
                 // The layer is opened before the clip, so the blur is not cut at the clip's edge.
                 self.canvas.save_layer(&SaveLayerRec::default().paint(&layer));
                 self.svg_clip(clip, &shifted);
-                replay(self.painter, self.canvas, &svg.drawing, &[], self.root, shifted, self.pixel_ratio, false);
+                draw_svg_content(self.painter, self.canvas, svg, self.root, shifted, self.pixel_ratio);
                 self.canvas.restore();
                 self.canvas.restore();
             }
             self.canvas.save();
             self.svg_clip(clip, &base);
-            replay(self.painter, self.canvas, &svg.drawing, &[], self.root, base, self.pixel_ratio, false);
+            draw_svg_content(self.painter, self.canvas, svg, self.root, base, self.pixel_ratio);
             self.canvas.restore();
             if layered {
                 self.canvas.restore();
@@ -1303,5 +1662,85 @@ fn path_op(sub: &mut Sub, t: &Matrix, op: &PathOp, n: impl Fn(Num) -> f32) {
                 sub.last = Some(sub.start);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fonts::FontRegistry;
+
+    #[test]
+    fn rasterize_svg_resolves_embedded_images_and_custom_fonts() {
+        let info =
+            skia_safe::ImageInfo::new((4, 4), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Unpremul, None);
+        let mut raw = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            raw.extend_from_slice(&[20, 230, 40, 255]);
+        }
+        let img = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&raw), 16).unwrap();
+        let png = skia_safe::png_encoder::encode_image(None, &img, &Default::default()).unwrap().as_bytes().to_vec();
+
+        let fonts = FontRegistry::new(false);
+        fonts
+            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .expect("registers custom font");
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" fill="#000000"/><image href="embed:box" x="4" y="4" width="24" height="24"/><image href="box.png" x="36" y="4" width="24" height="24"/><text x="8" y="56" font-family="Custom" font-size="22" fill="#ffffff">HI</text></svg>"##;
+        let png_clone = png.clone();
+        let rgba = rasterize_svg(svg, 64, 64, &fonts, move |href| {
+            (href == "embed:box" || href == "box.png").then(|| png_clone.clone())
+        })
+        .expect("rasterizes");
+        let left = &rgba[(16 * 64 + 16) * 4..(16 * 64 + 16) * 4 + 4];
+        let right = &rgba[(16 * 64 + 48) * 4..(16 * 64 + 48) * 4 + 4];
+        let white_hits = rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200).count();
+        assert!(left[1] > 180, "embed:box painted green: {left:?}");
+        assert!(right[1] > 180, "box.png painted green: {right:?}");
+        assert!(white_hits > 10, "custom font text painted white: {white_hits}");
+    }
+
+    #[test]
+    fn normalize_svg_skips_comments_cdata_pis_and_duplicate_xlink_href() {
+        let input = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<!-- <svg> <image href="ignored.png"/> -->"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">"#,
+            r#"<style><![CDATA[<image href="cdata.png"/>]]></style>"#,
+            r#"<image href="dup.png" xlink:href="keep.png"/>"#,
+            r#"<image href="real.png"/>"#,
+            r#"</svg>"#,
+        );
+        let out = normalize_svg_image_hrefs(input.as_bytes());
+        let text = std::str::from_utf8(out.as_ref()).expect("utf8");
+        assert!(text.contains(r#"<!-- <svg> <image href="ignored.png"/> -->"#), "comment untouched: {text}");
+        assert!(text.contains(r#"<![CDATA[<image href="cdata.png"/>]]>"#), "CDATA untouched: {text}");
+        assert!(
+            text.contains(r#"<image href="dup.png" xlink:href="keep.png"/>"#),
+            "duplicate xlink:href skipped: {text}"
+        );
+        assert!(text.contains(r#"<image xlink:href="real.png"/>"#), "real image rewritten: {text}");
+        assert!(
+            text.contains(r#"<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg""#),
+            "xmlns:xlink inserted on real <svg> root, not inside comment: {text}"
+        );
+
+        let fake_prefix = r#"<svg_meta><svg><image href="x.png"/></svg></svg_meta>"#;
+        let out2 = normalize_svg_image_hrefs(fake_prefix.as_bytes());
+        let text2 = std::str::from_utf8(out2.as_ref()).expect("utf8");
+        assert!(text2.starts_with("<svg_meta>"), "did not corrupt <svg_meta>: {text2}");
+        assert!(
+            text2.contains(r#"<svg xmlns:xlink="http://www.w3.org/1999/xlink">"#),
+            "inserted xmlns:xlink on <svg>: {text2}"
+        );
+    }
+
+    #[test]
+    fn rasterize_svg_rejects_oversized_dimensions() {
+        let fonts = FontRegistry::new(false);
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#;
+        let wide = rasterize_svg(svg, 8193, 16, &fonts, |_| None).expect_err("width > 8192 rejected");
+        let tall = rasterize_svg(svg, 16, 8193, &fonts, |_| None).expect_err("height > 8192 rejected");
+        assert!(wide.contains("8192"), "wide error names limit: {wide}");
+        assert!(tall.contains("8192"), "tall error names limit: {tall}");
     }
 }

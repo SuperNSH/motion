@@ -11,12 +11,18 @@ import {
   spring,
   useCurrentFrame,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 360;
+
+const STYLE: StyleId = "swiss-precision";
+const S = stylePresets[STYLE];
 
 const DATA = [
   { label: "Jan", value: 42 },
@@ -39,7 +45,7 @@ function Bars() {
     <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 28 * unit, height: plot }}>
       {DATA.map((point, index) => (
         <View style={{ width: barWidth, alignItems: "center", gap: 14 * unit, justifyContent: "flex-end" }}>
-          <Text style={{ color: "#e2e8f0", fontSize: 26 * unit, fontWeight: 600, opacity: spring({ frame: frame() - 12 - index * 5, fps }) }}>
+          <Text style={{ color: S.palette.ink, fontSize: 26 * unit, fontWeight: 600, opacity: spring({ frame: frame() - 12 - index * 5, fps }) }}>
             {String(point.value)}
           </Text>
           <View
@@ -47,10 +53,10 @@ function Bars() {
               width: barWidth,
               height: plot * 0.8 * (point.value / PEAK) * spring({ frame: frame() - 8 - index * 5, fps, config: { stiffness: 120, damping: 18 } }),
               borderRadius: 12 * unit,
-              backgroundColor: index === DATA.length - 1 ? "#38bdf8" : "#1e3a5f",
+              backgroundColor: index === DATA.length - 1 ? S.palette.accent : S.palette.surfaceAlt,
             }}
           />
-          <Text style={{ color: "#64748b", fontSize: 22 * unit }}>{point.label}</Text>
+          <Text style={{ color: S.palette.inkMuted, fontSize: 22 * unit }}>{point.label}</Text>
         </View>
       ))}
     </View>
@@ -61,7 +67,7 @@ function Video() {
   const { width, height } = useVideoConfig();
   const unit = Math.min(width, height) / 1080;
   return (
-    <AbsoluteFill style={{ backgroundColor: "#0b1220" }}>
+    <AbsoluteFill style={{ backgroundColor: S.palette.ground }}>
       <Sequence from={0} durationInFrames={90}>
         <AbsoluteFill style={{ justifyContent: "center", padding: 120 * unit }}>
           <TitleCard title="Monthly renders" subtitle="Frames rendered, in thousands" eyebrow="CHART" durationInFrames={90} />
@@ -84,6 +90,14 @@ function Video() {
   );
 }
 
+function Styled() {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Styled} />
 ));

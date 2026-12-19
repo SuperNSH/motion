@@ -1,7 +1,3 @@
-//! The driver's contract: compositions register, frames step on a manual
-//! clock, sequences rebase and unmount, waits gate deterministically, and
-//! separate drivers see the same batches.
-
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -62,7 +58,6 @@ fn stream(driver: &mut Driver<ApproxTextEngine>, frames: u32) -> Vec<String> {
     (0..frames).map(|frame| format!("{:?}", driver.step(frame).expect("steps").batches)).collect()
 }
 
-/// The prelude's first `Math.random()` draw for `seed`, by the same xorshift32.
 fn first_draw(seed: u64) -> f64 {
     let mut state = if seed == 0 { 0x9e37_79b9 } else { seed as u32 };
     let mut next = || {
@@ -148,7 +143,6 @@ fn a_sequence_rebases_component_children_but_not_inline_expressions() {
         let mut texts = step_texts(&mut driver, frame);
         texts.sort();
         let mut expected = if (20..30).contains(&frame) {
-            // Only a component that calls the hook in its own body sees the local frame.
             vec![format!("root {frame}"), format!("child {}", frame - 20), format!("inline {frame}")]
         } else {
             vec![format!("root {frame}")]
@@ -182,8 +176,6 @@ fn math_helpers_are_pure_functions_of_the_frame() {
         }
         let text = texts.iter().find(|text| text.starts_with("spring ")).expect("a spring").clone();
         spring = text.trim_start_matches("spring ").parse().expect("a number");
-        // Overshoot clamping holds it at exactly 1, which emits no new Text
-        // item once the text stops changing.
         if let Some(text) = texts.iter().find(|text| text.starts_with("springd ")) {
             stretched = text.trim_start_matches("springd ").parse().expect("a number");
             clamped |= stretched == 1.0;
@@ -191,7 +183,6 @@ fn math_helpers_are_pure_functions_of_the_frame() {
     }
     assert!(spring > 0.99 && spring < 1.01, "settled spring: {spring}");
     assert!(clamped, "overshoot clamping holds the peak at 1");
-    // `durationInFrames` is exact at its end, not within the settle tolerance.
     assert_eq!(stretched, 1.0, "a stretched spring reaches the target");
 }
 
@@ -233,7 +224,6 @@ fn separate_drivers_produce_identical_batch_streams() {
     let right = stream(&mut second, 40);
 
     assert_eq!(left, right, "two drivers diverged");
-    // Math.random is seeded, so the stream is not the constant one.
     assert!(left[0].contains("r 0."), "seeded draw: {}", left[0]);
 }
 
@@ -252,8 +242,6 @@ fn a_throwing_component_reports_its_app_source_line() {
         Ok(_) => driver.step(0).expect_err("the scene throws"),
         Err(error) => error,
     };
-    // The source map follows the prelude: the frame is the app's line, not
-    // one shifted by the prelude's ten.
     let message = error.to_string();
     assert!(message.contains("throw.tsx:5:"), "{message}");
 }
@@ -261,9 +249,7 @@ fn a_throwing_component_reports_its_app_source_line() {
 #[test]
 fn delay_render_holds_the_frame_until_continue_render() {
     let mut driver = start("delay.tsx");
-    // Registered at mount and still open: starting does not gate frames.
     assert_eq!(driver.pending_delays(), ["test-load"]);
-    // Selecting gates until the timeout releases the handle.
     driver.select(None).expect("selects");
     assert!(driver.pending_delays().is_empty());
 
@@ -319,11 +305,8 @@ fn a_delay_render_gate_shifts_the_clock_once_and_frames_stay_even() {
     let started = Instant::now();
     driver.select(None).expect("selects");
     assert!(started.elapsed() < Duration::from_secs(5), "the gate jumps to the release timer");
-    // The 1 s handle ran the app's 200 ms timer during the wait; the clock
-    // stands at the release when the frame renders.
     let texts = step_texts(&mut driver, 0);
     assert_eq!(texts.last().map(String::as_str), Some("t true f 0 p 200.000"), "{texts:?}");
-    // Frames are exactly one interval apart after the gate, not stuck on it.
     assert_eq!(step_texts(&mut driver, 1), ["t true f 1 p 1033.333"]);
     assert_eq!(step_texts(&mut driver, 2), ["t true f 2 p 1066.667"]);
 }
@@ -336,8 +319,6 @@ fn a_timer_fires_on_the_frame_whose_time_reaches_it() {
         let texts = step_texts(&mut driver, frame);
         assert!(texts[0].starts_with(&format!("t false f {frame} ")), "frame {frame}: {texts:?}");
     }
-    // The 200 ms timer fires while the clock moves to frame 6: its commit
-    // reads frame 5, then the frame message re-renders at frame 6.
     let texts = step_texts(&mut driver, 6);
     assert_eq!(texts.last().map(String::as_str), Some("t true f 6 p 200.000"), "{texts:?}");
     assert_eq!(step_texts(&mut driver, 7), ["t true f 7 p 233.333"]);
@@ -354,8 +335,6 @@ fn the_ready_hook_waits_in_real_time_without_moving_the_clock() {
         Instant::now() >= deadline
     });
     driver.select(None).expect("selects");
-    // The hook held selection for 20 ms of real time; the video clock did
-    // not move, so frame 0 is still at 0.
     assert_eq!(step_texts(&mut driver, 0), ["f 0 p 0.000"]);
     assert_eq!(step_texts(&mut driver, 1), ["f 1 p 33.333"]);
     assert_eq!(step_texts(&mut driver, 2), ["f 2 p 66.667"]);
@@ -372,8 +351,6 @@ fn more_than_eight_chained_animation_finishes_feed_back_in_one_tick() {
     for frame in 0..4 {
         texts = step_texts(&mut driver, frame);
     }
-    // Twelve zero-duration timings resolved at t = 0, so the 100 ms timing
-    // started at 0 and ended at 100 ms (frame 3), not a frame later.
     assert_eq!(texts.last().map(String::as_str), Some("done 13 f 3"), "{texts:?}");
 }
 
@@ -397,8 +374,6 @@ fn a_caller_animator_reports_finishes_with_animation_tracking_off() {
             last = text;
         }
     }
-    // With tracking off the caller's ticks resolve the promises one frame
-    // later, which the chain still completes in.
     assert!(last.starts_with("done 13 "), "the chain resolved: {last}");
 }
 
@@ -577,8 +552,6 @@ fn an_app_directory_resolves_its_entry_and_keeps_its_capabilities() {
     let host = config["capabilities"]["host"].as_array().expect("a host grant");
     assert!(host.iter().any(|name| name == "nsh-motion:*"), "{host:?}");
     assert_eq!(config["capabilities"]["network"]["hosts"], serde_json::json!(["example.com"]));
-    // Paths in the merged config resolve from the scratch app, so they name
-    // the user's files absolutely.
     let alias = config["resolve"]["alias"]["@lib"].as_str().expect("the alias");
     assert_eq!(
         Path::new(alias).canonicalize().expect("the aliased file"),
@@ -589,7 +562,6 @@ fn an_app_directory_resolves_its_entry_and_keeps_its_capabilities() {
         Path::new(theme).canonicalize().expect("the theme file"),
         dir.join("theme.json").canonicalize().expect("the theme file"),
     );
-    // The translations are read from the config's directory: they follow it.
     let locales = std::fs::read_to_string(bundle.scratch_dir().join("locales/en.json")).expect("the copied locale");
     assert_eq!(locales.trim(), r#"{ "greeting": "hello from locales" }"#);
 
@@ -620,7 +592,6 @@ fn view_styles(batches: &[MountBatch]) -> usize {
         .count()
 }
 
-/// The removals a frame's batches commit: nodes that left the tree.
 fn removals(batches: &[MountBatch]) -> usize {
     batches
         .iter()
@@ -651,7 +622,6 @@ fn a_sequence_takes_a_render_function_child() {
         let output = driver.step(frame).expect("steps");
         let mut committed = texts(&output.batches);
         committed.sort();
-        // A text is committed when it mounts or changes: the static one shows at its mount frame only.
         let mut expected = vec![format!("root {frame}")];
         if (20..25).contains(&frame) {
             expected.push(format!("local {}", frame - 20));
@@ -661,7 +631,6 @@ fn a_sequence_takes_a_render_function_child() {
         }
         expected.sort();
         assert_eq!(committed, expected, "frame {frame}");
-        // The sequences end at 13 (plain) and 25 (the function child): their nodes leave the tree then.
         let removed = removals(&output.batches);
         assert_eq!(removed > 0, frame == 13 || frame == 25, "removals at frame {frame}: {removed}");
     }
@@ -673,7 +642,6 @@ fn an_animated_frame_sets_no_styles_after_mount() {
     driver.select(None).expect("selects");
     let first = driver.step(0).expect("steps");
     assert!(view_styles(&first.batches) > 0, "the mount sets the box's style");
-    // Frames past the composition's end hold the value, and set nothing either.
     for frame in 1..=12 {
         let output = driver.step(frame).expect("steps");
         assert_eq!(view_styles(&output.batches), 0, "frame {frame} set a style");
@@ -711,11 +679,8 @@ fn freeze_holds_the_frame_its_children_see() {
         let output = driver.step(frame).expect("steps");
         let committed = texts(&output.batches);
         assert!(committed.contains(&format!("root {frame}")), "frame {frame}: {committed:?}");
-        // "frozen 7" mounts at frame 4 and never changes. Had it followed the frame, frames 5 and 6
-        // would commit "frozen 5" and "frozen 6" instead of nothing.
         let frozen = committed.iter().find(|text| text.starts_with("frozen ")).cloned();
         assert_eq!(frozen, (frame == 4).then(|| "frozen 7".to_owned()), "frame {frame}");
-        // The sequence ends at frame 7, so its children leave the tree then.
         let removed = removals(&output.batches);
         assert_eq!(removed > 0, frame == 7, "removals at frame {frame}: {removed}");
     }
@@ -777,13 +742,11 @@ fn the_composition_clock_reads_the_frame_and_holds_after_the_end() {
         animator.tick(output.time);
         let node = clock.expect("the composition creates its clock at mount");
         let value = f64::from(animator.value(node));
-        // Frame k reads k; the clock is 10 frames long, so it holds 10 after the end.
         let expected = f64::from(frame.min(10));
         assert!((value - expected).abs() < 1e-3, "frame {frame}: {value}");
     }
 }
 
-/// Steps `id` and checks the one `in N` text against `shown(frame)` at every frame.
 fn probe_locals(id: &str, frames: u32, shown: impl Fn(u32) -> Option<u32>) {
     let mut driver = start("loop-sequence.tsx");
     driver.select(Some(id)).expect("selects");
@@ -796,7 +759,6 @@ fn probe_locals(id: &str, frames: u32, shown: impl Fn(u32) -> Option<u32>) {
 
 #[test]
 fn a_sequence_inside_a_loop_wraps_with_the_loop() {
-    // Shown at 2..=4 of each 10-frame pass, with the local frame counted from 2.
     probe_locals("inner", 25, |frame| (2..=4).contains(&(frame % 10)).then(|| frame % 10 - 2));
 }
 
@@ -816,8 +778,6 @@ fn a_freeze_keeps_a_sequence_mounted() {
         let output = driver.step(frame).expect("steps");
         let committed = texts(&output.batches);
         assert!(committed.contains(&format!("root {frame}")), "frame {frame}: {committed:?}");
-        // The sequence starts at 4 and the freeze holds 5 inside it: shown at every frame, so the
-        // probe commits once, at the frame it mounts, and nothing leaves the tree.
         let probe = committed.iter().find(|text| text.starts_with("in ")).cloned();
         assert_eq!(probe, (frame == 0).then(|| "in 1".to_owned()), "frame {frame}");
         assert_eq!(removals(&output.batches), 0, "frame {frame}");
@@ -879,9 +839,7 @@ fn a_bad_background_or_motion_blur_fails_with_the_composition_code() {
 fn a_transition_series_overlaps_its_items_by_the_transition_length() {
     let mut driver = start("transitions-text.tsx");
     let meta = driver.select(Some("series")).expect("selects");
-    // Ten frames, then ten more entering over it for four, then ten more for four: 30 - 8 frames.
     assert_eq!(meta.duration_in_frames, 22);
-    // B mounts at frame 6 and A leaves at 10; C mounts at 12 and B leaves at 16.
     let mounts = [(0, "A"), (6, "B"), (12, "C")];
     let removes = [10, 16];
     for frame in 0..22 {
@@ -923,7 +881,6 @@ fn a_freeze_follows_a_frame_expression() {
     let mut driver = start("freeze-follow.tsx");
     driver.select(None).expect("selects");
     let mut animator = Animator::default();
-    // The clock is the first animated value the bundle creates; the Freeze's is the second.
     let mut created = Vec::new();
     let mut shown: Option<String> = None;
     for frame in 0..=10u32 {
@@ -953,7 +910,6 @@ fn a_function_child_that_reads_its_frame_outside_jsx_is_not_rebuilt() {
     driver.select(None).expect("selects");
     for frame in 0..=5 {
         let output = driver.step(frame).expect("steps");
-        // Frame 0 mounts the child. A rebuild on a later frame would remove and create it again.
         let structural = output
             .batches
             .iter()
@@ -1044,7 +1000,6 @@ fn plain_path(path: &Path) -> PathBuf {
     plain.unwrap_or(path)
 }
 
-/// A temporary app holding the render fixture as its entry, and nothing else.
 fn scratch_app(entry_fixture: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::Builder::new().prefix("nsh-motion-app-").tempdir().expect("a temp dir");
     let entry = dir.path().join("video.tsx");
@@ -1070,7 +1025,6 @@ fn the_preview_entry_compiles_in_place_with_an_imported_image() {
     assert!(prepared.entry.starts_with(root.join(".nsh-motion")), "{}", prepared.entry.display());
     assert!(prepared.notice.is_some(), "the config gained the aliases");
     assert!(!root.join(".nsh-motion").join("nsh.json").exists(), "no config under .nsh-motion");
-    // In place, as nsh run builds it: the image is inside the app, so the import resolves.
     let bundle = nsh_motion::bundle::compile_in_place(&prepared.entry).expect("the preview entry compiles");
     assert!(bundle.code().contains("Scrub the playhead"), "the preview window is in the bundle");
 }
@@ -1093,7 +1047,7 @@ fn the_preview_entry_imports_the_preview_module_before_the_entry() {
     let prepared = nsh_motion::preview::prepare(&entry).expect("prepares");
     let wrapper = std::fs::read_to_string(&prepared.entry).expect("the preview entry");
     let preview_at = wrapper.find("\"./nsh-motion/preview\"").expect("the preview import");
-    let entry_at = wrapper.find("video.tsx").expect("the entry import");
+    let entry_at = wrapper.rfind("video.tsx").expect("the entry import");
     assert!(preview_at < entry_at, "{wrapper}");
     assert!(prepared.entry.parent().unwrap().join("nsh-motion/index.tsx").is_file());
     assert!(prepared.entry.parent().unwrap().join("nsh-motion/player.tsx").is_file());
@@ -1144,7 +1098,6 @@ fn the_preview_window_shows_the_scene_and_its_controls() {
     std::fs::copy(fixture("preview-app/orb.png"), dir.path().join("orb.png")).unwrap();
     std::fs::write(dir.path().join("nsh.json"), "{\"capabilities\": {\"host\": [\"nsh-motion:*\"]}}\n").unwrap();
     let prepared = nsh_motion::preview::prepare(&entry).expect("prepares the preview");
-    // The preview registers nothing with the driver, so this test registers a composition for it.
     let name = prepared.entry.file_name().unwrap().to_string_lossy().into_owned();
     let test_entry = prepared.entry.with_file_name("test.tsx");
     let post = "{ id: \"test\", width: 640, height: 360, fps: 30, durationInFrames: 10, seed: null }";
@@ -1157,21 +1110,19 @@ fn the_preview_window_shows_the_scene_and_its_controls() {
         Driver::start(&bundle, Size::new(Points(1000.0), Points(800.0)), 1.0, ApproxTextEngine).expect("starts");
     driver.select(None).expect("selects");
     let shown = step_texts(&mut driver, 0);
-    for text in ["preview scene", "00:00.00 | 0 / 10", "Play"] {
+    for text in ["preview scene", "00:00.00 · f 0 / 10", "Play"] {
         assert!(shown.iter().any(|item| item == text), "{text}: {shown:?}");
     }
 }
 
 const PLAIN_CONFIG: &str = "{\n  \"nsh\": \">=0.9.0\"\n}\n";
 
-/// The bytes of `text` as UTF-16LE, with the byte order mark Windows editors write.
 fn utf16le_with_bom(text: &str) -> Vec<u8> {
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(text.encode_utf16().flat_map(|unit| unit.to_le_bytes()));
     bytes
 }
 
-/// Checks that `nsh.json` in `dir` was written back as plain UTF-8 with the preview aliases.
 fn assert_plain_config_with_aliases(dir: &Path) {
     let text = std::fs::read_to_string(dir.join("nsh.json")).expect("plain UTF-8, no byte order mark");
     assert!(!text.starts_with('\u{feff}'), "{text:?}");
@@ -1265,7 +1216,6 @@ fn an_invalid_config_is_named_and_left_as_it_was() {
     assert!(!dir.path().join(".nsh-motion").exists());
 }
 
-/// A UI set the way an app's crate registers one: a component that shows its \`label\` prop as text.
 mod native {
     use nsh_core::prelude::*;
 
@@ -1293,7 +1243,6 @@ fn a_ui_set_the_entry_imports_reaches_the_bundler_and_the_engine() {
     let bundle = compile_with(&fixture("native-import.tsx"), &options).expect("compiles with the set");
     let mut driver = Driver::start(&bundle, Size::new(Points(WIDTH), Points(HEIGHT)), 1.0, ApproxTextEngine)
         .expect("starts with the set");
-    // The text the component mounted with is the prop the entry passed it.
     assert!(step_texts(&mut driver, 0).contains(&"from the crate".to_owned()));
 }
 
@@ -1334,4 +1283,70 @@ fn importing_the_player_makes_the_app_live_but_not_a_preview() {
     let mut driver = start("live-check.tsx");
     driver.select(None).expect("selects");
     assert_eq!(step_texts(&mut driver, 0), ["ok"]);
+}
+
+#[test]
+fn a_premounted_sequence_mounts_early_on_its_first_frame_and_holds_its_last_until_it_unmounts() {
+    let mut driver = start("sequence-premount.tsx");
+    driver.select(None).expect("selects");
+    let mut seen = Vec::new();
+    let mut removed = Vec::new();
+    for frame in 0..14 {
+        let output = driver.step(frame).expect("steps");
+        seen.push(texts(&output.batches).into_iter().filter(|text| text.starts_with("pre ")).collect::<Vec<_>>());
+        removed.push(
+            output
+                .batches
+                .iter()
+                .flat_map(|batch| batch.items.iter())
+                .any(|item| matches!(item, MountItem::Remove { .. } | MountItem::Delete { .. })),
+        );
+    }
+    assert!(seen[0].is_empty() && seen[1].is_empty(), "{seen:?}");
+    assert_eq!(seen[2], ["pre 0"], "mounted 3 frames early on its first frame");
+    assert!(seen[3..=5].iter().all(Vec::is_empty), "{seen:?}");
+    assert_eq!(seen[6], ["pre 1"]);
+    assert_eq!(seen[9], ["pre 4"]);
+    assert!(seen[10..].iter().all(Vec::is_empty), "held on its last frame: {seen:?}");
+    assert!(!removed[10] && !removed[11], "still mounted while postmounted");
+    assert!(removed[12], "unmounted after postmountFor");
+}
+
+#[test]
+fn an_empty_premounted_sequence_never_mounts_and_a_short_one_never_sees_a_negative_frame() {
+    let mut driver = start("sequence-premount.tsx");
+    driver.select(None).expect("selects");
+    for frame in 0..14 {
+        let committed = texts(&driver.step(frame).expect("steps").batches);
+        assert!(!committed.iter().any(|text| text.starts_with("empty ")), "frame {frame}: {committed:?}");
+        let half: Vec<_> = committed.iter().filter(|text| text.starts_with("half ")).collect();
+        assert!(half.iter().all(|text| *text == "half 0"), "frame {frame}: {half:?}");
+    }
+}
+
+#[test]
+fn a_premounted_sequence_holds_its_animated_frame_in_its_range() {
+    let mut driver = start("sequence-premount.tsx");
+    driver.select(None).expect("selects");
+    let mut animator = Animator::default();
+    let mut probe = None;
+    for frame in 0..12 {
+        let output = driver.step(frame).expect("steps");
+        let mut created = None;
+        for batch in &output.batches {
+            for item in &batch.items {
+                if let MountItem::Animation(AnimationOp::CreateInterpolate { node, .. }) = item {
+                    created = Some(*node);
+                }
+                animator.apply(item);
+            }
+        }
+        animator.tick(output.time);
+        probe = probe.or(created);
+        let Some(node) = probe else { continue };
+        let value = f64::from(animator.value(node));
+        let expected = f64::from(frame.clamp(5, 9) - 5);
+        assert!((value - expected).abs() < 1e-3, "frame {frame}: {value}");
+    }
+    assert!(probe.is_some(), "the probe mounts");
 }

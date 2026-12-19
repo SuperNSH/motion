@@ -4,7 +4,7 @@ use nsh_media::ProbeInfo;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    CompositionMeta, FramesSummary, Progress, RenderSummary, StillSummary,
+    AudioSummary, CompositionMeta, FramesSummary, Progress, RenderSummary, StillSummary,
     batch::{Outcome, Status, Summary},
     doctor::Check,
 };
@@ -39,6 +39,17 @@ pub(crate) fn render(summary: &RenderSummary) -> Value {
         "fps": summary.fps,
         "leftOut": left_out(&summary.left_out),
         "audioLeftOut": summary.audio_left_out,
+    })
+}
+
+pub(crate) fn audio(summary: &AudioSummary) -> Value {
+    json!({
+        "type": "result",
+        "command": "render",
+        "output": summary.output.display().to_string(),
+        "frames": summary.frames,
+        "audioSeconds": summary.duration_s,
+        "seconds": summary.elapsed.as_secs_f64(),
     })
 }
 

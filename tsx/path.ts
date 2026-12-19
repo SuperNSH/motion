@@ -1227,3 +1227,106 @@ function readXml(source: string): XmlNode {
   if (stack.length > 0 || root === null) malformed();
   return root;
 }
+
+export function cutPath(path: PathInput, length: number): PathData {
+  if (!Number.isFinite(length)) throw new Error(`cutPath: length must be a finite number, got ${length}`);
+  const total = pathLength(path);
+  return subpath(path, 0, Math.min(total, Math.max(0, length)));
+}
+
+export function evolvePath(progress: number, path: PathInput): PathData {
+  if (!Number.isFinite(progress)) throw new Error(`evolvePath: progress must be a finite number, got ${progress}`);
+  return cutPath(path, pathLength(path) * Math.min(1, Math.max(0, progress)));
+}
+
+export function getSubpaths(path: PathInput): PathData[] {
+  return resolve(path).map((sub) => [sub]);
+}
+
+export function centerPath(path: PathInput, width: number, height: number): PathData {
+  if (!Number.isFinite(width) || !Number.isFinite(height)) {
+    throw new Error(`centerPath: width and height must be finite numbers, got ${width} and ${height}`);
+  }
+  const bounds = pathBounds(path);
+  const dx = (width - bounds.width) / 2 - bounds.x;
+  const dy = (height - bounds.height) / 2 - bounds.y;
+  return transformPath(path, [1, 0, 0, 1, dx, dy]);
+}
+
+export type WarpPoint = (point: PathPoint) => PathPoint;
+
+export type WarpOptions = { readonly step?: number };
+
+const WARP_PIECE_LIMIT = 256;
+
+function polygonLength(p: readonly number[]): number {
+  let length = 0;
+  for (let i = 0; i < 6; i += 2) length += Math.hypot(p[i + 2] - p[i], p[i + 3] - p[i + 1]);
+  return length;
+}
+
+export function warpPath(path: PathInput, warp: WarpPoint, options: WarpOptions = {}): PathData {
+  const step = options.step ?? 4;
+  if (!Number.isFinite(step) || step <= 0) throw new Error(`warpPath: step must be a positive number, got ${step}`);
+  const moved = (x: number, y: number): PathPoint => {
+    const point = warp({ x, y });
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+      throw new Error(`warpPath: the warp of (${x}, ${y}) is (${point.x}, ${point.y}), not a finite point`);
+    }
+    return point;
+  };
+  return resolve(path).map((sub): PathSubpath => {
+    const start = moved(sub.x, sub.y);
+    const curves: PathCurve[] = [];
+    let x = sub.x;
+    let y = sub.y;
+    for (const curve of sub.curves) {
+      const p = [x, y, ...curve];
+      const pieces = Math.min(WARP_PIECE_LIMIT, Math.max(1, Math.ceil(polygonLength(p) / step)));
+      for (let piece = 0; piece < pieces; piece++) {
+        const part = curveRange(p, piece / pieces, (piece + 1) / pieces);
+        const a = moved(part[2], part[3]);
+        const b = moved(part[4], part[5]);
+        const c = moved(part[6], part[7]);
+        curves.push([a.x, a.y, b.x, b.y, c.x, c.y]);
+      }
+      x = curve[4];
+      y = curve[5];
+    }
+    return { x: start.x, y: start.y, curves, closed: sub.closed };
+  });
+}
+
+const morphCache = new WeakMap<PathData, WeakMap<PathData, (progress: number) => PathData>>();
+
+function morphBetween(from: PathData, to: PathData): (progress: number) => PathData {
+  let targets = morphCache.get(from);
+  if (targets === undefined) {
+    targets = new WeakMap();
+    morphCache.set(from, targets);
+  }
+  let morph = targets.get(to);
+  if (morph === undefined) {
+    morph = morphPath(from, to);
+    targets.set(to, morph);
+  }
+  return morph;
+}
+
+export function interpolatePaths(input: number, inputRange: readonly number[], paths: readonly PathInput[]): PathData {
+  if (!Number.isFinite(input)) throw new Error(`interpolatePaths: input must be a finite number, got ${input}`);
+  if (inputRange.length < 2 || inputRange.length !== paths.length) {
+    throw new Error("interpolatePaths: inputRange and paths need the same length, at least two");
+  }
+  if (!inputRange.every(Number.isFinite)) throw new Error("interpolatePaths: inputRange values must be finite");
+  for (let i = 1; i < inputRange.length; i++) {
+    if (!(inputRange[i] > inputRange[i - 1])) throw new Error("interpolatePaths: inputRange must be strictly increasing");
+  }
+  const resolved = paths.map(resolve);
+  if (input <= inputRange[0]) return resolved[0];
+  if (input >= inputRange[inputRange.length - 1]) return resolved[resolved.length - 1];
+  let i = 0;
+  while (input >= inputRange[i + 1]) i++;
+  const progress = (input - inputRange[i]) / (inputRange[i + 1] - inputRange[i]);
+  return morphBetween(resolved[i], resolved[i + 1])(progress);
+}

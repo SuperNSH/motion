@@ -137,3 +137,15 @@ fn a_measured_width_is_the_width_the_text_paints() {
         "the measured bar ends at column {bar_right}, the text at {text_right}"
     );
 }
+
+#[test]
+fn number_wheel_rejects_pixel_like_digit_width() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("wheel.png");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/text/wheel-bad.tsx");
+    let mut job = StillJob::new(entry, &out);
+    job.props = Some(json!({ "digitWidth": 34 }));
+    let error = render_still(&job).expect_err("digitWidth 34 is rejected");
+    let message = error.to_string();
+    assert!(message.contains("em-multiplier") && message.contains("0.62") && message.contains("34"), "{message}");
+}

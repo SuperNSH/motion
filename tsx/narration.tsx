@@ -14,14 +14,14 @@ export type SceneWindow = { from: number; durationInFrames: number };
 export type SceneSlot = { id: string; durationInFrames: number; offset: number };
 
 export type NarrationProps = Omit<SoundProps, "playbackRate"> & {
-  timings: VoiceTimings;
+  timings?: VoiceTimings;
   src: string;
   children?: JSX.Element;
 };
 
 export type NarrationSceneProps = { id: string; children?: JSX.Element };
 
-type NarrationState = { timings: VoiceTimings; fps: number };
+type NarrationState = { timings: VoiceTimings | null; fps: number };
 
 const NarrationContext = context<NarrationState | null>(null);
 
@@ -32,7 +32,7 @@ export function Narration(props: NarrationProps) {
       "<Narration>: playbackRate is not supported: the scene windows are timed at 1x and would drift from the sound"
     );
   }
-  const timings = checkTimings(props.timings, "<Narration>");
+  const timings = props.timings === undefined ? null : checkTimings(props.timings, "<Narration>");
   if (typeof props.src !== "string" || props.src === "") {
     throw new Error(`<Narration>: src must be the path of the WAV from nsh-motion voice, got ${describe(props.src)}`);
   }
@@ -49,6 +49,11 @@ export function Narration(props: NarrationProps) {
           pitch={props.pitch}
           lowpass={props.lowpass}
           highpass={props.highpass}
+          preservePitch={props.preservePitch}
+          loopVolumeCurveBehavior={props.loopVolumeCurveBehavior}
+          audioStreamIndex={props.audioStreamIndex}
+          voice={props.voice ?? true}
+          duckUnderVoice={props.duckUnderVoice}
         />
         {props.children}
       </View>
@@ -59,6 +64,9 @@ export function Narration(props: NarrationProps) {
 export function NarrationScene(props: NarrationSceneProps) {
   const state = NarrationContext();
   if (state === null) throw new Error(`<NarrationScene id="${props.id}"> must be inside <Narration>`);
+  if (state.timings === null) {
+    throw new Error(`<NarrationScene id="${props.id}"> requires timings on its enclosing <Narration>`);
+  }
   const window = sceneWindow(findScene(state.timings, props.id, "<NarrationScene>"), state.fps);
   return (
     <Sequence from={window.from} durationInFrames={window.durationInFrames}>
@@ -70,6 +78,7 @@ export function NarrationScene(props: NarrationSceneProps) {
 export function useScene(id: string): SceneWindow {
   const state = NarrationContext();
   if (state === null) throw new Error(`useScene("${id}") must run inside <Narration>`);
+  if (state.timings === null) throw new Error(`useScene("${id}") requires timings on its enclosing <Narration>`);
   return sceneWindow(findScene(state.timings, id, "useScene"), state.fps);
 }
 

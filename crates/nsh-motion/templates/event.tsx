@@ -1,14 +1,19 @@
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Animate, Aurora, Composition, QrCode, Schema, useVideoConfig } from "nsh-motion";
+import { AbsoluteFill, Animate, Aurora, Composition, QrCode, Schema, useVideoConfig, stylePresets, ThemeProvider, type StyleId } from "nsh-motion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 360;
 
-const PLUM = "#26112e";
-const CORAL = "#ff7a59";
-const CREAM = "#fff4e6";
+const STYLE: StyleId = "broadside-poster";
+const S = stylePresets[STYLE];
+
+const PLUM = S.palette.ground;
+const CORAL = S.palette.accent;
+const CREAM = S.palette.ink;
+const CARD = S.palette.surface;
+const DISPLAY = S.typography.displayFamily;
 const KICKER = "YOU ARE INVITED";
 const WHEN = "WHEN";
 const WHERE = "WHERE";
@@ -27,8 +32,8 @@ function Detail(props: { label: string; value: string; delay: number; size: numb
   return (
     <Animate in="fade-up" inFrames={18} delay={props.delay}>
       <View style={{ gap: 8 }}>
-        <Text style={{ color: CORAL, fontSize: 26, fontWeight: 800, letterSpacing: 5 }}>{props.label}</Text>
-        <Text style={{ color: CREAM, fontSize: props.size, fontWeight: 600 }}>{props.value}</Text>
+        <Text style={{ color: CORAL, fontFamily: DISPLAY, fontSize: 26, fontWeight: 700, letterSpacing: 5 }}>{props.label}</Text>
+        <Text style={{ color: CREAM, fontFamily: S.typography.bodyFamily, fontSize: props.size, fontWeight: 600 }}>{props.value}</Text>
       </View>
     </Animate>
   );
@@ -47,14 +52,14 @@ function Video(props: Props) {
   const detailSize = stacked || square ? 40 : 50;
   return (
     <AbsoluteFill style={{ backgroundColor: PLUM }}>
-      <Aurora colors={[PLUM, "#5b2a6b", CORAL]} intensity={0.5} />
+      <Aurora colors={[S.palette.groundAlt, S.palette.surfaceAlt, CORAL]} background={PLUM} intensity={0.35} />
       <AbsoluteFill style={{ padding: pad, flexDirection: stacked ? "column" : "row", alignItems: "center", justifyContent: "center", gap }}>
         <View style={{ flexShrink: 1, gap: square ? 28 : 44, width: textWidth }}>
           <Animate in="fade-up" inFrames={18}>
-            <Text style={{ color: CORAL, fontSize: 30, fontWeight: 800, letterSpacing: 7 }}>{KICKER}</Text>
+            <Text style={{ color: CORAL, fontFamily: DISPLAY, fontSize: 30, fontWeight: 700, letterSpacing: 7 }}>{KICKER}</Text>
           </Animate>
           <Animate in="fade-up" inFrames={22} delay={6}>
-            <Text style={{ color: CREAM, fontSize: nameSize, fontWeight: 800, letterSpacing: -3 }}>{props.name}</Text>
+            <Text style={{ color: CREAM, fontFamily: DISPLAY, fontSize: nameSize, fontWeight: S.typography.displayWeight, letterSpacing: -1, textTransform: S.typography.displayCase === "uppercase" ? "uppercase" : "none" }}>{props.name}</Text>
           </Animate>
           <View style={{ gap: 30 }}>
             <Detail label={WHEN} value={props.date} delay={20} size={detailSize} />
@@ -62,9 +67,9 @@ function Video(props: Props) {
           </View>
         </View>
         <Animate in="zoom" inFrames={24} delay={40}>
-          <View style={{ alignItems: "center", gap: 24, padding: 28, borderRadius: 36, backgroundColor: CREAM }}>
-            <QrCode value={props.link} size={qr} foreground={PLUM} background={CREAM} quietZone={4} />
-            <Text style={{ color: PLUM, fontSize: 30, fontWeight: 700 }}>{RSVP}</Text>
+          <View style={{ alignItems: "center", gap: 24, padding: 28, borderRadius: S.surface.radiusLg, borderWidth: S.surface.borderWidth, borderColor: S.palette.border, backgroundColor: CARD }}>
+            <QrCode value={props.link} size={qr} foreground={CREAM} background={CARD} quietZone={4} />
+            <Text style={{ color: CREAM, fontFamily: DISPLAY, fontSize: 30, fontWeight: 700 }}>{RSVP}</Text>
           </View>
         </Animate>
       </AbsoluteFill>
@@ -72,6 +77,14 @@ function Video(props: Props) {
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={eventSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={eventSchema} component={Styled} />
 ));

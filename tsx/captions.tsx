@@ -1,7 +1,8 @@
-import { Text, View, type JSX, type ViewStyle } from "nsh";
+import { computed, Text, View, type JSX, type ViewStyle } from "nsh";
 
-import type { CaptionWord } from "./caption-io";
-import { ConfigContext, FrameContext } from "./host";
+import type { CaptionMetadata, CaptionWord } from "./caption-io";
+import { ConfigContext, FrameContext, isAudioPass } from "./host";
+import { ambientStyle, toCaptionTheme, type CaptionTheme, type StyleId, type StylePreset } from "./styles";
 
 export type CaptionPage = { startMs: number; endMs: number; words: CaptionWord[] };
 
@@ -9,7 +10,7 @@ type CaptionPageOptions = { maxWords?: number; maxGapMs?: number; maxEm?: number
 
 export type CaptionMode = "page" | "word" | "highlight" | "karaoke" | "reveal" | "pop" | "pill";
 
-export type CaptionPreset = "bold" | "clean" | "news" | "neon" | "tiktok";
+export type CaptionPreset = "bold" | "clean" | "news" | "neon" | "tiktok" | "glass";
 
 export type CaptionPlacement = "top" | "center" | "bottom";
 
@@ -19,6 +20,9 @@ export type CaptionWordState = {
   spoken: () => boolean;
   upcoming: () => boolean;
   progress: () => number;
+  elapsedMs: () => number;
+  speaker?: string;
+  metadata?: CaptionMetadata;
 };
 
 export type CaptionsProps = {
@@ -37,11 +41,12 @@ export type CaptionsProps = {
   spokenStyle?: ViewStyle;
   upcomingStyle?: ViewStyle;
   renderWord?: (word: CaptionWord, state: CaptionWordState) => JSX.Element;
+  stylePreset?: StyleId | StylePreset;
 };
 
 type Preset = {
   fontSize: number;
-  fontWeight: "bold" | 600 | 700 | 800 | 900;
+  fontWeight: "bold" | number;
   color: string;
   shadow: string;
   activeColor: string;
@@ -51,6 +56,12 @@ type Preset = {
   chip: string;
   uppercase: boolean;
   letterSpacing: number;
+  defaultMode?: CaptionMode;
+  cardBg?: string;
+  cardBorder?: string;
+  cardShadow?: string;
+  cardRadius?: number;
+  tintUpcoming?: boolean;
 };
 
 type WordSlot = { page: CaptionPage; index: number; word: CaptionWord };
@@ -123,10 +134,29 @@ const PRESETS: Record<CaptionPreset, Preset> = {
     uppercase: false,
     letterSpacing: 0,
   },
+  glass: {
+    fontSize: 52,
+    fontWeight: 600,
+    color: "#f8fafc",
+    shadow: "none",
+    activeColor: "#7dd3fc",
+    upcomingColor: "#cbd5e1",
+    accent: "rgba(56, 189, 248, 0.24)",
+    accentText: "#ffffff",
+    chip: "rgba(10, 15, 28, 0.84)",
+    uppercase: false,
+    letterSpacing: 0,
+    defaultMode: "highlight",
+    cardBg: "rgba(10, 15, 28, 0.84)",
+    cardBorder: "rgba(255, 255, 255, 0.14)",
+    cardShadow: "0 12px 32px rgba(0, 0, 0, 0.32)",
+    cardRadius: 18,
+    tintUpcoming: true,
+  },
 };
 
 const MODES: readonly CaptionMode[] = ["page", "word", "highlight", "karaoke", "reveal", "pop", "pill"];
-const PRESET_NAMES: readonly CaptionPreset[] = ["bold", "clean", "news", "neon", "tiktok"];
+const PRESET_NAMES: readonly CaptionPreset[] = ["bold", "clean", "news", "neon", "tiktok", "glass"];
 const PLACEMENTS: readonly CaptionPlacement[] = ["top", "center", "bottom"];
 const JUSTIFY: Record<CaptionPlacement, ViewStyle["justifyContent"]> = {
   top: "flex-start",
@@ -188,7 +218,7 @@ export function captionPages(words: CaptionWord[], options: CaptionPageOptions =
   let units = 0;
   for (const word of words) {
     const last = current[current.length - 1];
-    let joined = last !== undefined && joins(last.text, word.text);
+    let joined = last !== undefined && joins(last, word);
     if (
       last !== undefined &&
       ((!joined && units >= maxWords) ||
@@ -258,86 +288,14 @@ export function startsRightToLeft(words: CaptionWord[]): boolean {
 }
 
 export function Captions(props: CaptionsProps) {
-  const parent = FrameContext();
+  if (isAudioPass()) return null;
   const config = ConfigContext();
-  const mode = choose(props.mode, MODES, "page", "mode");
-  const preset = PRESETS[choose(props.preset, PRESET_NAMES, "bold", "preset")];
   const placement = choose(props.placement, PLACEMENTS, "bottom", "placement");
   const safeArea = props.safeArea ?? true;
   if (typeof safeArea !== "boolean") throw new Error(`Captions: safeArea must be true or false; got ${String(safeArea)}`);
-  const maxLines = props.maxLines ?? 2;
-  if (!Number.isInteger(maxLines) || maxLines < 1) {
-    throw new Error(`Captions: maxLines must be a whole number of at least 1; got ${maxLines}`);
-  }
-  const scale = Math.min(config.width, config.height);
-  const points = (value: number): number => Math.round((scale * value) / 1080);
-  const fontSize = points(preset.fontSize * (mode === "word" ? WORD_SCALE : 1));
+  const points = pointsOf(config);
   const sideMargin = points(safeArea ? 60 : 24);
   const verticalMargin = points(safeArea ? 90 : 24);
-  const offset = props.offsetMs ?? 0;
-  const boxed = mode === "highlight" || mode === "pill";
-  const boxPadding = boxed ? 2 * points(BOX_PADDING) : 0;
-  const pages = captionPages(props.words, {
-    maxWords: props.maxWords,
-    maxGapMs: props.maxGapMs,
-    maxEm: (maxLines * ((config.width - 2 * sideMargin) * LINE_FILL - boxPadding)) / fontSize,
-  });
-  const clusters = pages.map(clusterWords);
-  const clockMs = (): number => (parent.frame() * 1000) / config.fps - offset;
-  const shownIndex = (): number => captionPageAt(pages, clockMs());
-  const shownClusters = (): WordSlot[][] => {
-    const index = shownIndex();
-    return index < 0 ? [] : clusters[index];
-  };
-  const rightToLeft = (): boolean => {
-    const index = shownIndex();
-    return index >= 0 && startsRightToLeft(pages[index].words);
-  };
-
-  const caseStyle: ViewStyle = {
-    ...(preset.uppercase ? { textTransform: "uppercase" as const } : {}),
-    ...(preset.letterSpacing > 0 ? { letterSpacing: points(preset.letterSpacing) } : {}),
-  };
-  const resting: ViewStyle = {
-    color: mode === "karaoke" ? preset.upcomingColor : preset.color,
-    fontSize,
-    fontWeight: preset.fontWeight,
-    maxWidth: "100%",
-    textShadow: preset.shadow,
-    ...caseStyle,
-    ...props.wordStyle,
-  };
-  const activeWord: ViewStyle = {
-    ...resting,
-    color: boxed ? preset.accentText : preset.activeColor,
-    ...(boxed ? { textShadow: "none" } : {}),
-    ...props.activeStyle,
-  };
-  const spokenWord: ViewStyle = { ...resting, ...props.spokenStyle };
-  const upcomingWord: ViewStyle = { ...resting, ...props.upcomingStyle };
-  const box: ViewStyle = {
-    paddingHorizontal: points(BOX_PADDING),
-    paddingVertical: points(4),
-    borderRadius: points(16),
-    borderCurve: "continuous",
-  };
-  const chip: ViewStyle = mode === "pill" ? { backgroundColor: preset.chip } : {};
-  const joinedBox: ViewStyle = { ...box, paddingHorizontal: 0 };
-  const clusterBox: ViewStyle = { ...CLUSTER, ...box, ...chip };
-  const accentFill = (opacity: number): ViewStyle => ({
-    position: "absolute",
-    left: 0,
-    top: 0,
-    right: 0,
-    bottom: 0,
-    borderRadius: points(16),
-    borderCurve: "continuous",
-    backgroundColor: preset.accent,
-    opacity,
-  });
-  const row: ViewStyle = { ...ROW, columnGap: points(boxed ? 8 : 20), rowGap: points(8) };
-  const leftToRightRow: ViewStyle = { ...row, direction: "ltr" };
-  const rightToLeftRow: ViewStyle = { ...row, direction: "rtl" };
   const pageStyle: ViewStyle = {
     position: "absolute",
     left: 0,
@@ -352,6 +310,133 @@ export function Captions(props: CaptionsProps) {
     paddingBottom: placement === "bottom" ? verticalMargin : 0,
     ...props.style,
   };
+  const shape = computed(
+    () => [props.mode, props.preset, props.stylePreset, props.words, props.maxLines, props.maxWords, props.maxGapMs],
+    { equals: sameItems },
+  );
+  const page = (): JSX.Element => {
+    shape();
+    return <CaptionsPage captions={props} sideMargin={sideMargin} />;
+  };
+  return <View style={pageStyle}>{page()}</View>;
+}
+
+function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
+  const props = page.captions;
+  const sideMargin = page.sideMargin;
+  const parent = FrameContext();
+  const config = ConfigContext();
+  const style = props.preset === undefined ? captionThemeOf(props.stylePreset) : null;
+  const chosenPreset = style === null ? choose(props.preset, PRESET_NAMES, "bold", "preset") : null;
+  const preset =
+    style === null ? (chosenPreset === "glass" ? glassPresetFor(ambientStyle()) : PRESETS[chosenPreset!]) : presetOfStyle(style);
+  const mode = choose(props.mode ?? style?.mode ?? preset.defaultMode, MODES, "page", "mode");
+  const maxLines = props.maxLines ?? 2;
+  if (!Number.isInteger(maxLines) || maxLines < 1) {
+    throw new Error(`Captions: maxLines must be a whole number of at least 1; got ${maxLines}`);
+  }
+  const points = pointsOf(config);
+  const fontSize = points(preset.fontSize * (mode === "word" ? WORD_SCALE : 1));
+  const boxed = mode === "highlight" || mode === "pill";
+  const boxPadding = boxed ? 2 * points(BOX_PADDING) : 0;
+  const pages = captionPages(props.words, {
+    maxWords: props.maxWords,
+    maxGapMs: props.maxGapMs,
+    maxEm: (maxLines * ((config.width - 2 * sideMargin) * LINE_FILL - boxPadding)) / fontSize,
+  });
+  const clusters = pages.map(clusterWords);
+  const clockMs = (): number => (parent.frame() * 1000) / config.fps - (props.offsetMs ?? 0);
+  const shownIndex = (): number => captionPageAt(pages, clockMs());
+  const shownClusters = (): WordSlot[][] => {
+    const index = shownIndex();
+    return index < 0 ? [] : clusters[index];
+  };
+  const rightToLeft = (): boolean => {
+    const index = shownIndex();
+    return index >= 0 && startsRightToLeft(pages[index].words);
+  };
+
+  const caseStyle: ViewStyle = {
+    ...(preset.uppercase ? { textTransform: "uppercase" as const } : {}),
+    ...(style === null && preset.letterSpacing > 0 ? { letterSpacing: points(preset.letterSpacing) } : {}),
+    ...(style !== null && style.tracking !== 0 ? { letterSpacing: Math.round(style.tracking * fontSize * 100) / 100 } : {}),
+  };
+  const resting = (): ViewStyle => ({
+    color: mode === "karaoke" ? preset.upcomingColor : preset.color,
+    fontSize,
+    fontWeight: preset.fontWeight as ViewStyle["fontWeight"],
+    ...(style === null ? {} : { fontFamily: style.fontFamily }),
+    maxWidth: "100%",
+    textShadow: preset.shadow,
+    ...caseStyle,
+    ...props.wordStyle,
+  });
+  const activeWord = (): ViewStyle => ({
+    ...resting(),
+    color: boxed ? preset.accentText : preset.activeColor,
+    ...(boxed ? { textShadow: "none" } : {}),
+    ...(style !== null && !boxed && style.activeUnderlineColor !== ""
+      ? { textDecorationLine: "underline" as const, textDecorationColor: style.activeUnderlineColor }
+      : {}),
+    ...props.activeStyle,
+  });
+  const spokenWord = (): ViewStyle => ({ ...resting(), ...props.spokenStyle });
+  const upcomingWord = (): ViewStyle => ({
+    ...resting(),
+    ...(style !== null && mode !== "karaoke" ? { color: style.upcomingColor } : {}),
+    ...(style === null && preset.tintUpcoming && mode !== "karaoke" ? { color: preset.upcomingColor } : {}),
+    ...props.upcomingStyle,
+  });
+  const hasCard = style !== null || preset.cardBg !== undefined;
+  const radius = points(style !== null ? Math.min(style.cardRadius, 60) : (preset.cardRadius ?? 16));
+  const cardEdge: ViewStyle =
+    style !== null
+      ? {
+          backgroundColor: style.cardBg,
+          borderColor: style.cardBorder,
+          borderWidth: Math.max(1, points(2)),
+          ...(style.cardShadow === "none" ? {} : { boxShadow: style.cardShadow }),
+        }
+      : preset.cardBg !== undefined
+        ? {
+            backgroundColor: preset.cardBg,
+            borderColor: preset.cardBorder,
+            borderWidth: 1,
+            ...(preset.cardShadow !== undefined && preset.cardShadow !== "none" ? { boxShadow: preset.cardShadow } : {}),
+          }
+        : {};
+  const box: ViewStyle = {
+    paddingHorizontal: points(BOX_PADDING),
+    paddingVertical: points(4),
+    borderRadius: radius,
+    borderCurve: "continuous",
+  };
+  const chip: ViewStyle = mode === "pill" ? (hasCard ? cardEdge : { backgroundColor: preset.chip }) : {};
+  const card = (): ViewStyle => ({
+    ...cardEdge,
+    display: shownIndex() < 0 ? "none" : "flex",
+    maxWidth: "100%",
+    borderRadius: radius,
+    borderCurve: "continuous",
+    paddingHorizontal: points(28),
+    paddingVertical: points(16),
+  });
+  const joinedBox: ViewStyle = { ...box, paddingHorizontal: 0 };
+  const clusterBox: ViewStyle = { ...CLUSTER, ...box, ...chip };
+  const accentFill = (opacity: number): ViewStyle => ({
+    position: "absolute",
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+    borderRadius: radius,
+    borderCurve: "continuous",
+    backgroundColor: preset.accent,
+    opacity,
+  });
+  const row: ViewStyle = { ...ROW, columnGap: points(boxed ? 8 : 20), rowGap: points(8) };
+  const leftToRightRow: ViewStyle = { ...row, direction: "ltr" };
+  const rightToLeftRow: ViewStyle = { ...row, direction: "rtl" };
 
   const modeStyle = (current: WordFrame): ViewStyle => {
     if (mode === "word") {
@@ -380,21 +465,24 @@ export function Captions(props: CaptionsProps) {
         spoken: () => frame().spoken,
         upcoming: () => frame().upcoming,
         progress: () => frame().progress,
+        elapsedMs: () => frame().elapsedMs,
+        speaker: slot.word.speaker,
+        metadata: slot.word.metadata,
       });
     }
     const textStyle = (): ViewStyle => {
       const current = frame();
-      const emphasis = (boxed ? current.accent >= 0.5 : current.active) ? activeWord : current.spoken ? spokenWord : upcomingWord;
+      const emphasis = (boxed ? current.accent >= 0.5 : current.active) ? activeWord() : current.spoken ? spokenWord() : upcomingWord();
       return { ...emphasis, ...modeStyle(current) };
     };
     if (mode === "karaoke") {
       const direction = startsRightToLeft(slot.page.words) ? "270deg" : "90deg";
-      const baseStyle = (): ViewStyle => ({ ...resting, ...(frame().upcoming ? props.upcomingStyle : {}) });
+      const baseStyle = (): ViewStyle => ({ ...resting(), ...(frame().upcoming ? props.upcomingStyle : {}) });
       const fill = (): ViewStyle => {
         const current = frame();
         const percent = current.progress * 100;
         return {
-          ...resting,
+          ...resting(),
           color: preset.activeColor,
           ...props.activeStyle,
           ...(current.spoken ? props.spokenStyle : {}),
@@ -424,23 +512,64 @@ export function Captions(props: CaptionsProps) {
     return <Text style={textStyle()}>{slot.word.text}</Text>;
   };
 
-  return (
-    <View style={pageStyle}>
-      <View style={rightToLeft() ? rightToLeftRow : leftToRightRow}>
-        <Each of={shownClusters()}>
-          {(cluster) =>
-            cluster().length === 1 ? (
-              wordNode(cluster()[0], false)
-            ) : (
-              <View style={boxed ? clusterBox : CLUSTER}>
-                <Each of={cluster()}>{(slot) => wordNode(slot(), true)}</Each>
-              </View>
-            )
-          }
-        </Each>
-      </View>
+  const words = (
+    <View style={rightToLeft() ? rightToLeftRow : leftToRightRow}>
+      <Each of={shownClusters()}>
+        {(cluster) =>
+          cluster().length === 1 ? (
+            wordNode(cluster()[0], false)
+          ) : (
+            <View style={boxed ? clusterBox : CLUSTER}>
+              <Each of={cluster()}>{(slot) => wordNode(slot(), true)}</Each>
+            </View>
+          )
+        }
+      </Each>
     </View>
   );
+  return !hasCard || mode === "pill" ? words : <View style={card()}>{words}</View>;
+}
+
+function pointsOf(config: { width: number; height: number }): (value: number) => number {
+  const scale = Math.min(config.width, config.height);
+  return (value) => Math.round((scale * value) / 1080);
+}
+
+function sameItems(before: readonly unknown[] | undefined, after: readonly unknown[]): boolean {
+  return before !== undefined && before.length === after.length && before.every((item, index) => item === after[index]);
+}
+
+function captionThemeOf(given: StyleId | StylePreset | undefined): CaptionTheme | null {
+  if (given !== undefined) return toCaptionTheme(given);
+  const ambient = ambientStyle();
+  return ambient === null ? null : toCaptionTheme(ambient);
+}
+
+function glassPresetFor(ambient: StylePreset | null): Preset {
+  if (ambient === null) return PRESETS.glass;
+  const hex = ambient.palette.accent;
+  const r = Number.parseInt(hex.slice(1, 3), 16);
+  const g = Number.parseInt(hex.slice(3, 5), 16);
+  const b = Number.parseInt(hex.slice(5, 7), 16);
+  const luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  const alpha = luma > 0.45 ? 0.22 : 0.36;
+  return { ...PRESETS.glass, accent: `rgba(${r}, ${g}, ${b}, ${alpha})` };
+}
+
+function presetOfStyle(style: CaptionTheme): Preset {
+  return {
+    fontSize: style.fontSize,
+    fontWeight: style.fontWeight,
+    color: style.spokenColor,
+    shadow: "none",
+    activeColor: style.activeColor,
+    upcomingColor: style.upcomingColor,
+    accent: style.activeBg,
+    accentText: style.activeInk,
+    chip: style.cardBg,
+    uppercase: style.uppercase,
+    letterSpacing: 0,
+  };
 }
 
 function choose<T extends string>(value: T | undefined, options: readonly T[], fallback: T, prop: string): T {
@@ -456,7 +585,7 @@ function clusterWords(page: CaptionPage): WordSlot[][] {
   page.words.forEach((word, index) => {
     const slot: WordSlot = { page, index, word };
     const previous = page.words[index - 1];
-    if (previous !== undefined && joins(previous.text, word.text)) {
+    if (previous !== undefined && joins(previous, word)) {
       clusters[clusters.length - 1].push(slot);
     } else {
       clusters.push([slot]);
@@ -465,8 +594,9 @@ function clusterWords(page: CaptionPage): WordSlot[][] {
   return clusters;
 }
 
-function joins(before: string, after: string): boolean {
-  return JOINED_BEFORE.test(before) && JOINED_AFTER.test(after);
+function joins(before: CaptionWord, after: CaptionWord): boolean {
+  if (after.spaceBefore !== undefined) return !after.spaceBefore;
+  return JOINED_BEFORE.test(before.text) && JOINED_AFTER.test(after.text);
 }
 
 function wordFrame(page: CaptionPage, index: number, ms: number): WordFrame {

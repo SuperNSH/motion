@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 use nsh_motion::MotionBlur;
-use nsh_motion::{FramesJob, RenderJob, Renderer, render, render_frames};
+use nsh_motion::{EditDocument, FrameRange, FramesJob, RenderJob, Renderer, render, render_frames};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render").join(name)
@@ -208,6 +208,46 @@ fn a_3d_scene_on_the_gpu_matches_the_cpu_rasterizer_within_psnr_and_ssim() {
         eprintln!("3D frame {index}: {db:.2} dB, SSIM {similar:.5}");
         assert!(db >= 37.0 && similar >= 0.99, "frame {index}: {db:.2} dB, SSIM {similar:.5}");
     }
+}
+
+fn studio_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/studio").join(name)
+}
+
+fn studio_hashes(entry: &Path, renderer: Renderer, workers: usize, dir: &Path, studio: bool) -> Vec<String> {
+    let tag = format!("{}-{studio}-{renderer:?}-{workers}", entry.file_stem().unwrap().to_string_lossy());
+    let hashes = dir.join(format!("{tag}.txt"));
+    let mut job = RenderJob::new(entry, dir.join(format!("{tag}.mp4")));
+    job.renderer = renderer;
+    job.concurrency = Some(workers);
+    job.frames = Some(FrameRange::new(0, 39).expect("the range").into());
+    job.frame_hashes = Some(hashes.clone());
+    job.null_encoder = true;
+    job.encoding.muted = true;
+    if studio {
+        let sidecar = std::fs::read_to_string(studio_fixture("studio-sidecar.json")).expect("the shared sidecar");
+        let compositions = EditDocument::read_sidecar(&sidecar, |_| 30.0).expect("the sidecar parses");
+        job.studio = Some(("reel".to_owned(), compositions["reel"].clone()));
+    }
+    let summary = render(&job, |_| {}).expect("renders");
+    assert_eq!(summary.frames, 40);
+    std::fs::read_to_string(hashes).expect("the hash file").lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn a_studio_overlay_hashes_the_same_frames_for_any_painter_count_on_the_gpu() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("gpu-studio-workers");
+    let entry = studio_fixture("reel.tsx");
+    let one = studio_hashes(&entry, Renderer::Gpu, 1, dir.path(), true);
+    assert_eq!(one.len(), 40);
+    assert_eq!(one, studio_hashes(&entry, Renderer::Gpu, 4, dir.path(), true), "the GPU render");
+    let cpu = studio_hashes(&entry, Renderer::Cpu, 1, dir.path(), true);
+    assert_eq!(cpu, studio_hashes(&entry, Renderer::Cpu, 4, dir.path(), true), "the CPU render");
+    let plain = studio_hashes(&entry, Renderer::Cpu, 1, dir.path(), false);
+    assert_ne!(cpu[15], plain[15], "the overlay is painted at frame 15");
 }
 
 #[test]

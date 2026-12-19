@@ -235,6 +235,26 @@ fn a_playback_rate_function_advances_the_clip_by_its_whole_frames() {
 }
 
 #[test]
+fn a_playback_rate_function_in_a_trimmed_sequence_reads_the_rate_at_each_local_frame() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("rate-function-trim");
+    lossless_clip(dir.path(), "clip.mov", 30, 60);
+    let scene = format!(
+        "<Sequence trimBefore={{20}} durationInFrames={{20}}>{}</Sequence>",
+        video("muted playbackRate={(frame) => (frame < 30 ? 1 : 0.5)}")
+    );
+    let entry = entry(dir.path(), "clip.mov", 30, 20, &scene, "import { Sequence } from \"nsh-motion\";");
+    let shown = centre_pixels(&entry, &dir.path().join("frames"), 20);
+    for (frame, pixel) in shown.iter().enumerate() {
+        let local = 20 + frame as u32;
+        let expected = if local <= 30 { local } else { 30 + (local - 30) / 2 };
+        assert_eq!(clip_index(*pixel), expected, "composition frame {frame} is local frame {local}");
+    }
+}
+
+#[test]
 fn freeze_at_holds_the_clip_frame_of_that_frame() {
     if !have_ffmpeg() {
         return;

@@ -1,3 +1,5 @@
+use std::f32::consts::FRAC_PI_2;
+
 use glam::{Vec2, Vec3};
 
 use crate::error::{Error, Result};
@@ -6,8 +8,18 @@ use crate::scene::Mesh;
 const SMOOTH_COS: f32 = 0.82;
 
 pub fn extrusion(contours: &[Vec<Vec2>], depth: f32) -> Result<Mesh> {
+    extrusion_beveled(contours, depth, 0.0, 0)
+}
+
+pub fn extrusion_beveled(contours: &[Vec<Vec2>], depth: f32, bevel_size: f32, bevel_segments: u32) -> Result<Mesh> {
     if !(depth.is_finite() && depth > 0.0) {
         return Err(Error::new(format!("an extrusion needs a depth above 0, not {depth}")));
+    }
+    if !(bevel_size.is_finite() && bevel_size >= 0.0) {
+        return Err(Error::new(format!("an extrusion bevelSize must be 0 or more, not {bevel_size}")));
+    }
+    if bevel_segments > 32 {
+        return Err(Error::new(format!("an extrusion bevelSegments must be from 0 to 32, not {bevel_segments}")));
     }
     let mut loops: Vec<Vec<Vec2>> = Vec::new();
     for contour in contours {
@@ -46,29 +58,99 @@ pub fn extrusion(contours: &[Vec<Vec2>], depth: f32) -> Result<Mesh> {
         }
     }
     let mut mesh = Mesh::default();
-    for polygon in &loops {
-        let count = polygon.len();
-        for index in 0..count {
-            let a = polygon[index];
-            let b = polygon[(index + 1) % count];
-            let before = polygon[(index + count - 1) % count];
-            let after = polygon[(index + 2) % count];
-            let normal = edge_normal(a, b);
-            let at_a = blend_normal(normal, edge_normal(before, a));
-            let at_b = blend_normal(normal, edge_normal(b, after));
-            let corners = [a.extend(depth), b.extend(depth), b.extend(0.0), a.extend(0.0)];
-            let normals = [at_a.extend(0.0), at_b.extend(0.0), at_b.extend(0.0), at_a.extend(0.0)];
-            let facing = normal.extend(0.0);
-            triangle(&mut mesh, [corners[0], corners[1], corners[2]], [normals[0], normals[1], normals[2]], facing);
-            triangle(&mut mesh, [corners[0], corners[2], corners[3]], [normals[0], normals[2], normals[3]], facing);
+    let beveled = bevel_size > 0.0 && bevel_segments > 0;
+    if !beveled {
+        for polygon in &loops {
+            let count = polygon.len();
+            for index in 0..count {
+                let a = polygon[index];
+                let b = polygon[(index + 1) % count];
+                let before = polygon[(index + count - 1) % count];
+                let after = polygon[(index + 2) % count];
+                let normal = edge_normal(a, b);
+                let at_a = blend_normal(normal, edge_normal(before, a));
+                let at_b = blend_normal(normal, edge_normal(b, after));
+                let corners = [a.extend(depth), b.extend(depth), b.extend(0.0), a.extend(0.0)];
+                let normals = [at_a.extend(0.0), at_b.extend(0.0), at_b.extend(0.0), at_a.extend(0.0)];
+                let facing = normal.extend(0.0);
+                triangle(&mut mesh, [corners[0], corners[1], corners[2]], [normals[0], normals[1], normals[2]], facing);
+                triangle(&mut mesh, [corners[0], corners[2], corners[3]], [normals[0], normals[2], normals[3]], facing);
+            }
         }
-    }
-    for [a, b, c] in cover(&loops) {
-        triangle(&mut mesh, [a.extend(depth), b.extend(depth), c.extend(depth)], [Vec3::Z; 3], Vec3::Z);
-        triangle(&mut mesh, [a.extend(0.0), b.extend(0.0), c.extend(0.0)], [Vec3::NEG_Z; 3], Vec3::NEG_Z);
+        for [a, b, c] in cover(&loops) {
+            triangle(&mut mesh, [a.extend(depth), b.extend(depth), c.extend(depth)], [Vec3::Z; 3], Vec3::Z);
+            triangle(&mut mesh, [a.extend(0.0), b.extend(0.0), c.extend(0.0)], [Vec3::NEG_Z; 3], Vec3::NEG_Z);
+        }
+    } else {
+        let mut rings: Vec<(f32, f32, f32, f32)> = Vec::with_capacity((bevel_segments as usize + 1) * 2);
+        for s in 0..=bevel_segments {
+            let angle = s as f32 / bevel_segments as f32 * FRAC_PI_2;
+            let (sin, cos) = angle.sin_cos();
+            rings.push((bevel_size * sin, depth + bevel_size * cos, sin, cos));
+        }
+        for s in 0..=bevel_segments {
+            let angle = s as f32 / bevel_segments as f32 * FRAC_PI_2;
+            let (sin, cos) = angle.sin_cos();
+            rings.push((bevel_size * cos, -bevel_size * sin, cos, -sin));
+        }
+        for polygon in &loops {
+            let count = polygon.len();
+            let miters: Vec<Vec2> = (0..count)
+                .map(|index| {
+                    let prev = polygon[(index + count - 1) % count];
+                    let curr = polygon[index];
+                    let next = polygon[(index + 1) % count];
+                    miter_offset(edge_normal(prev, curr), edge_normal(curr, next))
+                })
+                .collect();
+            for index in 0..count {
+                let next_idx = (index + 1) % count;
+                let a = polygon[index];
+                let b = polygon[next_idx];
+                let before = polygon[(index + count - 1) % count];
+                let after = polygon[(index + 2) % count];
+                let normal = edge_normal(a, b);
+                let at_a = blend_normal(normal, edge_normal(before, a));
+                let at_b = blend_normal(normal, edge_normal(b, after));
+                let ma = miters[index];
+                let mb = miters[next_idx];
+                for pair in rings.windows(2) {
+                    let (off0, z0, nr0, nz0) = pair[0];
+                    let (off1, z1, nr1, nz1) = pair[1];
+                    let p00 = (a + ma * off0).extend(z0);
+                    let p10 = (b + mb * off0).extend(z0);
+                    let p11 = (b + mb * off1).extend(z1);
+                    let p01 = (a + ma * off1).extend(z1);
+                    let n00 = (at_a * nr0).extend(nz0).normalize_or(Vec3::Z);
+                    let n10 = (at_b * nr0).extend(nz0).normalize_or(Vec3::Z);
+                    let n11 = (at_b * nr1).extend(nz1).normalize_or(Vec3::Z);
+                    let n01 = (at_a * nr1).extend(nz1).normalize_or(Vec3::Z);
+                    let facing =
+                        (normal * ((nr0 + nr1) * 0.5)).extend((nz0 + nz1) * 0.5).normalize_or(normal.extend(0.0));
+                    triangle(&mut mesh, [p00, p10, p11], [n00, n10, n11], facing);
+                    triangle(&mut mesh, [p00, p11, p01], [n00, n11, n01], facing);
+                }
+            }
+        }
+        let z_front = depth + bevel_size;
+        let z_back = -bevel_size;
+        for [a, b, c] in cover(&loops) {
+            triangle(&mut mesh, [a.extend(z_front), b.extend(z_front), c.extend(z_front)], [Vec3::Z; 3], Vec3::Z);
+            triangle(&mut mesh, [a.extend(z_back), b.extend(z_back), c.extend(z_back)], [Vec3::NEG_Z; 3], Vec3::NEG_Z);
+        }
     }
     mesh.check()?;
     Ok(mesh)
+}
+
+fn miter_offset(n0: Vec2, n1: Vec2) -> Vec2 {
+    let bisector = n0 + n1;
+    if bisector.length_squared() > 1e-8 {
+        let dir = bisector.normalize();
+        dir / dir.dot(n0).max(0.5)
+    } else {
+        n0
+    }
 }
 
 fn triangle(mesh: &mut Mesh, corners: [Vec3; 3], normals: [Vec3; 3], facing: Vec3) {
@@ -226,5 +308,16 @@ mod tests {
         assert!(extrusion(&[square(0.0, 1.0)], 0.0).is_err());
         assert!(extrusion(&[], 1.0).is_err());
         assert!(extrusion(&[vec![Vec2::new(f32::NAN, 0.0), Vec2::X, Vec2::Y]], 1.0).is_err());
+    }
+
+    #[test]
+    fn beveled_extrusion_matches_plain_at_zero_and_adds_bevel_rings() {
+        let plain = extrusion(&[square(0.0, 1.0)], 0.5).expect("plain");
+        let zero_bevel = super::extrusion_beveled(&[square(0.0, 1.0)], 0.5, 0.0, 0).expect("zero bevel");
+        assert_eq!(plain, zero_bevel);
+        let beveled = super::extrusion_beveled(&[square(0.0, 1.0)], 0.5, 0.1, 3).expect("beveled");
+        assert!(beveled.triangle_count() > plain.triangle_count());
+        assert!((cap_area(&beveled, 0.6) - 1.0).abs() < 1e-4);
+        assert!((cap_area(&beveled, -0.1) - 1.0).abs() < 1e-4);
     }
 }

@@ -2,6 +2,7 @@ import { Canvas, Image, Path2D, Text, View, type CanvasRenderingContext2D, type 
 
 import { ConfigContext, FrameContext, rootFrame, type VideoConfig } from "./host";
 import { Easing, spring, type SpringConfig } from "./math";
+import { ambientStyle, toBlockTheme, useTheme } from "./styles";
 
 export type BlockTheme = {
   accent: string;
@@ -36,6 +37,8 @@ export type MilestoneItem = { label: string; detail?: string; time?: string };
 export type ChatMessage = { from: "me" | "them"; text: string };
 
 export type SafeAreaFormat = "reels" | "landscape" | "square";
+
+export type ChromeTheme = "auto" | "dark" | "light";
 
 const EXIT_FRAMES = 12;
 const CALM: SpringConfig = { stiffness: 170, damping: 26, overshootClamping: true };
@@ -111,17 +114,47 @@ function rgbaOf(component: string, prop: string, value: string): Rgba {
   return { r: channels[0], g: channels[1], b: channels[2], a: rgb[4] === undefined ? 1 : Number(rgb[4]) };
 }
 
+const CHROME_THEMES: readonly ChromeTheme[] = ["auto", "dark", "light"];
+
 function tint(color: string, opacity: number): string {
   const { r, g, b, a } = rgbaOf("theme", "color", color);
   return `rgba(${r}, ${g}, ${b}, ${Math.round(a * opacity * 10000) / 10000})`;
 }
 
+function luminanceOf(color: string): number {
+  const { r, g, b } = rgbaOf("theme", "color", color);
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+}
+
+function resolveChrome(
+  component: string,
+  themeProp: ChromeTheme | Partial<BlockTheme> | undefined,
+): { mode: "dark" | "light"; theme: BlockTheme } {
+  if (typeof themeProp === "string") {
+    if (!CHROME_THEMES.includes(themeProp)) {
+      fail(component, `theme must be "auto", "dark", "light", or a theme object; got ${describe(themeProp)}`);
+    }
+    const mode =
+      themeProp === "auto" ? (luminanceOf(useTheme().palette.ground) > 0.5 ? "light" : "dark") : themeProp;
+    return { mode, theme: resolveTheme(component, undefined) };
+  }
+  if (themeProp !== undefined) {
+    const resolved = resolveTheme(component, themeProp);
+    const mode = luminanceOf(resolved.background) > 0.5 ? "light" : "dark";
+    return { mode, theme: resolved };
+  }
+  const mode = luminanceOf(useTheme().palette.ground) > 0.5 ? "light" : "dark";
+  return { mode, theme: resolveTheme(component, undefined) };
+}
+
 function resolveTheme(component: string, theme: Partial<BlockTheme> | undefined): BlockTheme {
+  const ambient = ambientStyle();
+  const base = ambient === null ? DEFAULT_BLOCK_THEME : toBlockTheme(ambient);
   const merged: BlockTheme = {
-    accent: theme?.accent ?? DEFAULT_BLOCK_THEME.accent,
-    foreground: theme?.foreground ?? DEFAULT_BLOCK_THEME.foreground,
-    background: theme?.background ?? DEFAULT_BLOCK_THEME.background,
-    fontFamily: theme?.fontFamily ?? DEFAULT_BLOCK_THEME.fontFamily,
+    accent: theme?.accent ?? base.accent,
+    foreground: theme?.foreground ?? base.foreground,
+    background: theme?.background ?? base.background,
+    fontFamily: theme?.fontFamily ?? base.fontFamily,
   };
   rgbaOf(component, "theme.accent", merged.accent);
   rgbaOf(component, "theme.foreground", merged.foreground);
@@ -652,11 +685,12 @@ export function Icon(props: IconProps) {
   }
   const path = textOf("Icon", "path", props.path);
   const progress = () => (drawFrames > 0 ? ramp(parent.frame(), 0, drawFrames) : 1);
+  let iconShape: Path2D | null = null;
   return (
     <Canvas
       style={{ width: size, height: size, opacity: leave(parent.frame(), duration), ...props.style }}
       draw={(context, canvas) => {
-        const shape = new Path2D(path);
+        const shape = (iconShape ??= new Path2D(path));
         context.save();
         context.scale(canvas.width / 24, canvas.height / 24);
         context.strokeStyle = color;
@@ -1118,20 +1152,46 @@ export function ProgressBar(props: ProgressBarProps) {
   );
 }
 
-export type BrowserFrameProps = BlockBase & { url?: string; children?: JSX.Element };
+export type BrowserFrameProps = Omit<BlockBase, "theme"> & {
+  theme?: ChromeTheme | Partial<BlockTheme>;
+  url?: string;
+  children?: JSX.Element;
+};
 
 export function BrowserFrame(props: BrowserFrameProps) {
   const parent = FrameContext();
   const config = ConfigContext();
   const px = unitOf(config);
-  const theme = resolveTheme("BrowserFrame", props.theme);
+  const { mode, theme } = resolveChrome("BrowserFrame", props.theme);
+  const dark = mode === "dark";
+  const ambient = ambientStyle();
   const url = props.url === undefined ? "" : textOf("BrowserFrame", "url", props.url);
   const duration = durationOf("BrowserFrame", props.durationInFrames);
   const radius = px(22);
+  const shellBg = dark ? "#0f172a" : "#f8fafc";
+  const titlebarBg = dark ? "#0f172a" : "#f1f5f9";
+  const dividerColor = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
+  const borderColor = dark ? "rgba(255, 255, 255, 0.09)" : "rgba(15, 23, 42, 0.12)";
+  const pillBg = dark ? "#1e293b" : "#ffffff";
+  const pillBorder = dark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.08)";
+  const lockColor = dark ? "rgba(226, 232, 240, 0.55)" : "rgba(15, 23, 42, 0.48)";
+  const urlColor = dark ? "rgba(226, 232, 240, 0.8)" : "rgba(15, 23, 42, 0.72)";
+  const viewportBg = dark
+    ? "#0b1120"
+    : ambient !== null && luminanceOf(ambient.palette.surface) > 0.5
+      ? ambient.palette.surface
+      : "#ffffff";
+  const shadow = dark
+    ? `0 ${px(32)}px ${px(72)}px rgba(0, 0, 0, 0.55)`
+    : `0 ${px(24)}px ${px(56)}px rgba(15, 23, 42, 0.16)`;
   return (
     <View
       style={{
-        ...surface(theme, radius, px(36)),
+        backgroundColor: shellBg,
+        borderRadius: radius,
+        borderWidth: 1,
+        borderColor,
+        boxShadow: shadow,
         width: "100%",
         height: "100%",
         opacity: presence(parent.frame(), duration),
@@ -1147,7 +1207,7 @@ export function BrowserFrame(props: BrowserFrameProps) {
             alignItems: "center",
             gap: px(18),
             paddingHorizontal: px(24),
-            backgroundColor: tint(theme.foreground, 0.07),
+            backgroundColor: titlebarBg,
           }}
         >
           <View style={{ flexDirection: "row", gap: px(10), width: px(80) }}>
@@ -1160,36 +1220,55 @@ export function BrowserFrame(props: BrowserFrameProps) {
               flexGrow: 1,
               height: px(40),
               borderRadius: px(20),
+              borderWidth: 1,
+              borderColor: pillBorder,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "center",
               gap: px(12),
-              backgroundColor: tint(theme.background, 0.9),
+              backgroundColor: pillBg,
             }}
           >
-            <Icon path={PATH_LOCK} size={24} color={tint(theme.foreground, 0.6)} strokeWidth={2} />
-            <Text style={textStyle(theme, px(24), 500, tint(theme.foreground, 0.78))}>{url}</Text>
+            <Icon path={PATH_LOCK} size={24} color={lockColor} strokeWidth={2} />
+            <Text style={textStyle(theme, px(24), 500, urlColor)}>{url}</Text>
           </View>
           <View style={{ width: px(80) }} />
         </View>
-        <View style={{ flexGrow: 1, backgroundColor: theme.background, overflow: "hidden" }}>{props.children}</View>
+        <View style={{ height: 1, backgroundColor: dividerColor }} />
+        <View style={{ flexGrow: 1, backgroundColor: viewportBg, overflow: "hidden" }}>{props.children}</View>
       </View>
     </View>
   );
 }
 
-export type PhoneFrameProps = BlockBase & { children?: JSX.Element };
+export type PhoneFrameProps = Omit<BlockBase, "theme"> & {
+  theme?: ChromeTheme | Partial<BlockTheme>;
+  children?: JSX.Element;
+};
 
 export function PhoneFrame(props: PhoneFrameProps) {
   const parent = FrameContext();
   const config = ConfigContext();
-  const theme = resolveTheme("PhoneFrame", props.theme);
+  const { mode } = resolveChrome("PhoneFrame", props.theme);
+  const dark = mode === "dark";
+  const ambient = ambientStyle();
   const duration = durationOf("PhoneFrame", props.durationInFrames);
   const height = Math.round(config.height * 0.82);
   const width = Math.round(height * (9 / 19.5));
   const bezel = Math.round(width * 0.035);
   const notchWidth = Math.round(width * 0.3);
   const notchHeight = Math.round(width * 0.085);
+  const bezelBg = dark ? "#0b0f19" : "#e2e8f0";
+  const borderColor = dark ? "rgba(255, 255, 255, 0.12)" : "rgba(15, 23, 42, 0.16)";
+  const screenBg = dark
+    ? "#090d16"
+    : ambient !== null && luminanceOf(ambient.palette.surface) > 0.5
+      ? ambient.palette.surface
+      : "#ffffff";
+  const notchBg = dark ? "#000000" : "#0f172a";
+  const shadow = dark
+    ? `0 ${Math.round(height * 0.04)}px ${Math.round(height * 0.09)}px rgba(0, 0, 0, 0.55)`
+    : `0 ${Math.round(height * 0.03)}px ${Math.round(height * 0.07)}px rgba(15, 23, 42, 0.18)`;
   return (
     <View
       style={{
@@ -1197,10 +1276,10 @@ export function PhoneFrame(props: PhoneFrameProps) {
         height,
         padding: bezel,
         borderRadius: Math.round(width * 0.15),
-        backgroundColor: "#0a0a0c",
+        backgroundColor: bezelBg,
         borderWidth: 2,
-        borderColor: tint(theme.foreground, 0.22),
-        boxShadow: `0 ${Math.round(height * 0.04)}px ${Math.round(height * 0.09)}px rgba(0, 0, 0, 0.5)`,
+        borderColor,
+        boxShadow: shadow,
         opacity: presence(parent.frame(), duration),
         transform: `translateY(${(1 - rise(parent.frame(), config.fps)) * Math.round(height * 0.05)}px)`,
         ...props.style,
@@ -1211,7 +1290,7 @@ export function PhoneFrame(props: PhoneFrameProps) {
           flexGrow: 1,
           borderRadius: Math.round(width * 0.12),
           overflow: "hidden",
-          backgroundColor: theme.background,
+          backgroundColor: screenBg,
         }}
       >
         {props.children}
@@ -1224,7 +1303,7 @@ export function PhoneFrame(props: PhoneFrameProps) {
           width: notchWidth,
           height: notchHeight,
           borderRadius: Math.round(notchHeight / 2),
-          backgroundColor: "#000000",
+          backgroundColor: notchBg,
         }}
       />
     </View>
@@ -1302,16 +1381,18 @@ export function Cursor(props: CursorProps) {
   const color = props.color ?? "#ffffff";
   rgbaOf("Cursor", "color", color);
   const duration = durationOf("Cursor", props.durationInFrames);
+  const origins = clicks.map((clickFrame) => positionAt(path, clickFrame));
+  let arrowShape: Path2D | null = null;
   return (
     <Overlay
       style={{ opacity: leave(parent.frame(), duration) }}
       draw={(context) => {
         const frame = parent.frame();
-        clicks.forEach((clickFrame) => {
+        clicks.forEach((clickFrame, index) => {
           const age = frame - clickFrame;
           if (age < 0 || age > RIPPLE_FRAMES) return;
           const progress = age / RIPPLE_FRAMES;
-          const origin = positionAt(path, clickFrame);
+          const origin = origins[index];
           context.beginPath();
           context.arc(origin.x, origin.y, px(18) + px(60) * Easing.out(Easing.cubic)(progress), 0, Math.PI * 2);
           context.strokeStyle = tint(theme.accent, 1 - progress);
@@ -1326,7 +1407,7 @@ export function Cursor(props: CursorProps) {
         context.strokeStyle = "#0f172a";
         context.lineWidth = 1.6;
         context.lineJoin = "round";
-        const arrow = new Path2D(PATH_CURSOR);
+        const arrow = (arrowShape ??= new Path2D(PATH_CURSOR));
         context.fill(arrow);
         context.stroke(arrow);
         context.restore();
@@ -1372,6 +1453,13 @@ export function Connector(props: ConnectorProps) {
       y: u * u * from.y + 2 * u * t * control.y + t * t * to.y,
     };
   };
+  const reach = Math.hypot(to.x - control.x, to.y - control.y) || 1;
+  const heading = { x: (to.x - control.x) / reach, y: (to.y - control.y) / reach };
+  const head = px(26);
+  const tip = [
+    { x: to.x - heading.x * head - heading.y * head * 0.5, y: to.y - heading.y * head + heading.x * head * 0.5 },
+    { x: to.x - heading.x * head + heading.y * head * 0.5, y: to.y - heading.y * head - heading.x * head * 0.5 },
+  ];
   return (
     <Overlay
       style={{ opacity: leave(parent.frame(), duration) }}
@@ -1392,15 +1480,11 @@ export function Connector(props: ConnectorProps) {
         context.arc(from.x, from.y, lineWidth * 1.6, 0, Math.PI * 2);
         context.fill();
         if (arrow) {
-          const length = Math.hypot(to.x - control.x, to.y - control.y) || 1;
-          const dx = (to.x - control.x) / length;
-          const dy = (to.y - control.y) / length;
-          const head = px(26);
           context.globalAlpha = ramp(progress, 0.9, 0.1);
           context.beginPath();
           context.moveTo(to.x, to.y);
-          context.lineTo(to.x - dx * head - dy * head * 0.5, to.y - dy * head + dx * head * 0.5);
-          context.lineTo(to.x - dx * head + dy * head * 0.5, to.y - dy * head - dx * head * 0.5);
+          context.lineTo(tip[0].x, tip[0].y);
+          context.lineTo(tip[1].x, tip[1].y);
           context.closePath();
           context.fill();
           context.globalAlpha = 1;
@@ -1705,6 +1789,9 @@ export function Comparison(props: ComparisonProps) {
 export type StatCardProps = BlockBase & {
   value: number;
   label: string;
+  kicker?: string;
+  footnote?: string;
+  accentRule?: boolean;
   prefix?: string;
   suffix?: string;
   decimals?: number;
@@ -1715,9 +1802,13 @@ export function StatCard(props: StatCardProps) {
   const parent = FrameContext();
   const config = ConfigContext();
   const px = unitOf(config);
+  const ambient = ambientStyle();
   const theme = resolveTheme("StatCard", props.theme);
   const value = numberOf("StatCard", "value", props.value, -Infinity, Infinity);
   const label = textOf("StatCard", "label", props.label);
+  const kicker = props.kicker === undefined ? undefined : textOf("StatCard", "kicker", props.kicker);
+  const footnote = props.footnote === undefined ? undefined : textOf("StatCard", "footnote", props.footnote);
+  const showAccentRule = props.accentRule ?? true;
   const prefix = props.prefix ?? "";
   const suffix = props.suffix ?? "";
   const decimals = numberOf("StatCard", "decimals", props.decimals ?? 0, 0, 10);
@@ -1728,26 +1819,112 @@ export function StatCard(props: StatCardProps) {
     const current = magnitude();
     return `${current < 0 ? "-" : ""}${prefix}${formatCount(Math.abs(current), decimals)}${suffix}`;
   };
-  const numeralSize = fittedSize(px(116), `${value < 0 ? "-" : ""}${prefix}${formatCount(Math.abs(value), decimals)}${suffix}`.length, px(472));
+  const defaultWidth = px(560);
+  const defaultPad = px(44);
+  const styleWidth =
+    typeof props.style?.width === "number" && Number.isFinite(props.style.width) && props.style.width > 0
+      ? props.style.width
+      : defaultWidth;
+  const compact = styleWidth < defaultWidth;
+  const cardPad = compact ? Math.min(defaultPad, Math.round(styleWidth * 0.1)) : defaultPad;
+  const finiteNumber = (candidate: unknown): number | undefined =>
+    typeof candidate === "number" && Number.isFinite(candidate) ? candidate : undefined;
+  const padX = finiteNumber(props.style?.paddingHorizontal) ?? finiteNumber(props.style?.padding) ?? cardPad;
+  const padLeft = finiteNumber(props.style?.paddingLeft) ?? padX;
+  const padRight = finiteNumber(props.style?.paddingRight) ?? padX;
+  const innerWidth = Math.max(1, styleWidth - padLeft - padRight);
+  const finalLength = `${value < 0 ? "-" : ""}${prefix}${formatCount(Math.abs(value), decimals)}${suffix}`.length;
+  const maxNumeral = compact ? Math.min(px(116), Math.round(innerWidth * 0.45)) : px(116);
+  const numeralSize = fittedSize(maxNumeral, finalLength, compact ? Math.round(innerWidth * 0.88) : innerWidth);
+  const labelSize = compact ? Math.min(px(34), Math.max(14, Math.round(numeralSize * 0.52))) : px(34);
+  const kickerSize = compact ? Math.max(12, Math.round(labelSize * 0.65)) : Math.max(px(22), Math.round(labelSize * 0.65));
+  const footnoteSize = compact ? Math.max(12, Math.round(labelSize * 0.7)) : Math.max(px(22), Math.round(labelSize * 0.7));
+  const cardMinHeight =
+    typeof props.style?.height === "number" && Number.isFinite(props.style.height)
+      ? Math.min(px(280), props.style.height)
+      : px(280);
+  const flat =
+    ambient !== null &&
+    (ambient.surface.shadow === "none" ||
+      ambient.surface.shadow === "0 0 0 transparent" ||
+      ambient.register === "editorial");
+  const cardSurface: ViewStyle =
+    ambient !== null
+      ? {
+          backgroundColor: props.theme?.background ?? ambient.palette.surface,
+          borderRadius: px(ambient.surface.radiusMd),
+          borderWidth: Math.max(1, ambient.surface.borderWidth),
+          borderColor: ambient.palette.border,
+          ...(flat ? {} : { boxShadow: ambient.surface.shadow }),
+        }
+      : surface(theme, px(30), px(26));
+  const accentHeight =
+    ambient !== null
+      ? Math.max(2, Math.min(px(8), px(ambient.surface.accentRuleWidth)))
+      : px(compact ? 4 : 6);
+  const mutedColor = ambient !== null ? ambient.palette.inkMuted : tint(theme.foreground, 0.72);
+  const bodyFont = ambient !== null ? ambient.typography.bodyFamily : theme.fontFamily;
+  const monoFont = ambient !== null ? ambient.typography.monoFamily : theme.fontFamily;
   return (
     <View
       style={{
-        width: px(560),
+        width: defaultWidth,
         maxWidth: "90%",
-        minHeight: px(280),
+        minHeight: cardMinHeight,
         justifyContent: "center",
-        ...surface(theme, px(30), px(26)),
-        padding: px(44),
-        gap: px(12),
+        ...cardSurface,
+        padding: cardPad,
+        gap: compact ? Math.min(px(10), Math.round(cardPad * 0.45)) : px(10),
         overflow: "hidden",
         opacity: presence(parent.frame(), duration),
         transform: `translateY(${(1 - rise(parent.frame(), config.fps)) * px(40)}px)`,
         ...props.style,
       }}
     >
-      <View style={{ position: "absolute", left: 0, right: 0, top: 0, height: px(8), backgroundColor: theme.accent }} />
+      {showAccentRule ? (
+        <View
+          style={{ position: "absolute", left: 0, right: 0, top: 0, height: accentHeight, backgroundColor: theme.accent }}
+        />
+      ) : null}
+      {kicker === undefined ? null : (
+        <Text
+          style={{
+            fontFamily: monoFont,
+            fontSize: kickerSize,
+            fontWeight: 600,
+            color: mutedColor,
+            letterSpacing: Math.max(1, Math.round(kickerSize * 0.1)),
+            textTransform: "uppercase",
+          }}
+        >
+          {kicker}
+        </Text>
+      )}
       <Text style={textStyle(theme, numeralSize, 800, theme.foreground)}>{shown()}</Text>
-      <Text style={textStyle(theme, px(34), 500, tint(theme.foreground, 0.72))}>{label}</Text>
+      <Text
+        style={{
+          fontFamily: bodyFont,
+          fontSize: labelSize,
+          fontWeight: 500,
+          color: mutedColor,
+          lineHeight: Math.round(labelSize * 1.2),
+        }}
+      >
+        {label}
+      </Text>
+      {footnote === undefined ? null : (
+        <Text
+          style={{
+            fontFamily: bodyFont,
+            fontSize: footnoteSize,
+            fontWeight: 400,
+            color: mutedColor,
+            lineHeight: Math.round(footnoteSize * 1.3),
+          }}
+        >
+          {footnote}
+        </Text>
+      )}
     </View>
   );
 }
@@ -2334,21 +2511,22 @@ export function Marquee(props: MarqueeProps) {
   const duration = durationOf("Marquee", props.durationInFrames);
   const segments = items.flatMap((item) => [item, "•"]);
   const gap = size * 0.45;
+  let advances: number[] | null = null;
   return (
     <Canvas
       style={{ width: "100%", height: Math.round(size * 1.7), opacity: leave(parent.frame(), duration), ...props.style }}
       draw={(context, canvas) => {
         context.font = `${weight} ${size}px ${theme.fontFamily}`;
         context.textBaseline = "middle";
-        const advances = segments.map((segment) => context.measureText(segment).width + gap);
-        const cycle = Math.max(1, advances.reduce((sum, value) => sum + value, 0));
+        const widths = (advances ??= segments.map((segment) => context.measureText(segment).width + gap));
+        const cycle = Math.max(1, widths.reduce((sum, value) => sum + value, 0));
         const offset = (parent.frame() * speed) % cycle;
         for (let base = -offset; base < canvas.width; base += cycle) {
           let x = base;
           segments.forEach((segment, index) => {
             context.fillStyle = index % 2 === 0 ? theme.foreground : theme.accent;
             context.fillText(segment, x, canvas.height / 2);
-            x += advances[index];
+            x += widths[index];
           });
         }
         const fade = canvas.width * 0.14;
@@ -2435,6 +2613,7 @@ export function QrCode(props: QrCodeProps) {
   const modules = matrix.length + quiet * 2;
   if (size < modules) fail("QrCode", `size must be at least ${modules} pixels, one per module; got ${describe(requested)}`);
   const duration = durationOf("QrCode", props.durationInFrames);
+  const dark = matrix.flatMap((row, rowIndex) => row.flatMap((on, colIndex) => (on ? [[colIndex, rowIndex] as const] : [])));
   return (
     <Canvas
       style={{ width: size, height: size, opacity: presence(parent.frame(), duration), ...props.style }}
@@ -2445,11 +2624,7 @@ export function QrCode(props: QrCodeProps) {
         context.fillRect(0, 0, canvas.width, canvas.height);
         context.fillStyle = foreground;
         context.beginPath();
-        matrix.forEach((row, rowIndex) =>
-          row.forEach((dark, colIndex) => {
-            if (dark) context.rect(origin + colIndex * cell, origin + rowIndex * cell, cell, cell);
-          }),
-        );
+        for (const [colIndex, rowIndex] of dark) context.rect(origin + colIndex * cell, origin + rowIndex * cell, cell, cell);
         context.fill();
       }}
     />

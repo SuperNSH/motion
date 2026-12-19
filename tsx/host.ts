@@ -72,6 +72,22 @@ host.on("nsh-motion:resolve", (value: unknown) => {
 });
 export const resolveRequest = resolveRequested;
 
+let audioPass = false;
+host.on("nsh-motion:audio-pass", (value: unknown) => {
+  audioPass = value === true;
+});
+host.on("nsh-motion:audio-sweep", (value: unknown) => {
+  if (Array.isArray(value) && value.length === 2) {
+    const start = Number(value[0]);
+    const end = Number(value[1]);
+    for (let frame = start; frame < end; frame++) currentFrame.set(frame);
+  }
+});
+
+export function isAudioPass(): boolean {
+  return audioPass;
+}
+
 let metadataTokens = 0;
 
 export function nextMetadataToken(): number {
@@ -88,8 +104,20 @@ export function absoluteFrame(frame: number): number {
   return frame;
 }
 
+let subframeOffset: number | null = null;
+
+export function withSubframe<T>(offset: number, fn: () => T): T {
+  const prev = subframeOffset;
+  subframeOffset = offset;
+  try {
+    return fn();
+  } finally {
+    subframeOffset = prev;
+  }
+}
+
 export const rootFrame: FrameInfo = {
-  frame: () => currentFrame(),
+  frame: () => (subframeOffset !== null ? untracked(currentFrame) + subframeOffset : currentFrame()),
   start: 0,
   end: Infinity,
   rate: 1,
@@ -142,6 +170,26 @@ export function isLive(): boolean {
 /** Whether this app is the preview window, which `enablePreview` made so. */
 export function isPreview(): boolean {
   return previewing;
+}
+
+export type SequenceEntry = {
+  name: string | null;
+  from: number;
+  end: number | null;
+  depth: number;
+};
+
+const sequences = signal<SequenceEntry[]>([]);
+
+export const previewSequences = sequences;
+
+export function registerSequence(entry: SequenceEntry): void {
+  sequences.set([...untracked(() => sequences()), entry]);
+}
+
+export function unregisterSequence(entry: SequenceEntry): void {
+  const list = untracked(() => sequences());
+  if (list.includes(entry)) sequences.set(list.filter((item) => item !== entry));
 }
 
 /** Sets the view the preview window shows, which the owning composition renders. */

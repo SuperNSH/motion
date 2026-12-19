@@ -10,6 +10,9 @@ import {
   interpolate,
   useCurrentFrame,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -17,11 +20,15 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 420;
 
-const BACKGROUND = "#052e24";
-const INK = "#ecfdf5";
-const GOLD = "#fde68a";
-const MINT = "#6ee7b7";
-const MUTED = "#86b5a3";
+const STYLE: StyleId = "signal-magazine";
+const S = stylePresets[STYLE];
+
+const BACKGROUND = S.palette.ground;
+const INK = S.palette.ink;
+const GOLD = S.palette.accent;
+const MINT = S.palette.series[1];
+const MUTED = S.palette.inkMuted;
+const DISPLAY = S.typography.displayFamily;
 const EYEBROW = "YEAR IN RENDERS";
 const CLOSING = "Thanks for a year of frames.";
 const STAT_FRAMES = 100;
@@ -61,8 +68,8 @@ function Stat(props: { value: number; label: string; unit: string }) {
           </Animate>
           <Animate in="fade-up" inFrames={18} delay={8}>
             <View style={{ alignItems: "center", gap: 10 }}>
-              <Text style={{ color: MINT, fontSize: 48, fontWeight: 700 }}>{props.unit}</Text>
-              <Text style={{ color: MUTED, fontSize: 34, fontWeight: 500 }}>{props.label}</Text>
+              <Text style={{ color: MINT, fontFamily: DISPLAY, fontSize: 48, fontWeight: S.typography.displayWeight }}>{props.unit}</Text>
+              <Text style={{ color: MUTED, fontFamily: S.typography.bodyFamily, fontSize: 34, fontWeight: 500 }}>{props.label}</Text>
             </View>
           </Animate>
         </View>
@@ -80,7 +87,7 @@ function Closing(props: { frames: number }) {
     <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", padding: pad }}>
       <View style={{ transform: `scale(${push()})` }}>
         <Animate in="fade-up" inFrames={20}>
-          <Text style={{ color: INK, fontSize: 96, fontWeight: 700, letterSpacing: -2, textAlign: "center" }}>{CLOSING}</Text>
+          <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: 96, fontWeight: S.typography.displayWeight, letterSpacing: -2, textAlign: "center" }}>{CLOSING}</Text>
         </Animate>
       </View>
     </AbsoluteFill>
@@ -93,7 +100,7 @@ function Video(props: Props) {
   return (
     <AbsoluteFill style={{ backgroundColor: BACKGROUND, padding: pad }}>
       <Animate in="fade-down" inFrames={18}>
-        <Text style={{ color: MINT, fontSize: 32, fontWeight: 700, letterSpacing: 6 }}>{`${EYEBROW} · ${props.year}`}</Text>
+        <Text style={{ color: MINT, fontFamily: S.typography.monoFamily, fontSize: 32, fontWeight: 600, letterSpacing: 6 }}>{`${EYEBROW} · ${props.year}`}</Text>
       </Animate>
       <Sequence from={30} durationInFrames={STAT_FRAMES}>
         <Stat value={props.frames} unit="frames" label="rendered from TSX" />
@@ -112,6 +119,14 @@ function Video(props: Props) {
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={statsSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={statsSchema} component={Styled} />
 ));

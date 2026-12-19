@@ -113,14 +113,25 @@ fn outline_custom(
 
 fn outline_registered(text: &str, spec: &TextSpec<'_>, kit: &Kit) -> Result<Vec<Vec<f32>>, String> {
     let family = spec.family.unwrap_or("Inter");
-    let fonts = kit.fonts.get().ok_or_else(|| "Text3D needs the renderer's fonts, and this run has none".to_owned())?;
-    let line_step = spec.size * spec.line_height;
+    let fonts = kit.fonts().ok_or_else(|| "Text3D needs the renderer's fonts, and this run has none".to_owned())?;
+    outline_registered_with_fonts(fonts, text, family, spec.weight, spec.size, spec.line_height, spec.align)
+}
+
+pub(crate) fn outline_registered_with_fonts(
+    fonts: &nsh_render::FontRegistry,
+    text: &str,
+    family: &str,
+    weight: u16,
+    size: f32,
+    line_height: f32,
+    align: TextAlign,
+) -> Result<Vec<Vec<f32>>, String> {
+    let line_step = size * line_height;
     let mut contours = Vec::new();
     for (line_index, raw_line) in text.split('\n').enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let glyphs =
-            fonts.text_outline(line, family, spec.weight, spec.size).map_err(|error| format!("Text3D: {error}"))?;
-        let shift_x = match spec.align {
+        let glyphs = fonts.text_outline(line, family, weight, size).map_err(|error| format!("Text3D: {error}"))?;
+        let shift_x = match align {
             TextAlign::Left => 0.0,
             TextAlign::Center => -glyphs.advance / 2.0,
             TextAlign::Right => -glyphs.advance,
@@ -172,9 +183,9 @@ mod tests {
         let three = Arc::new(ThreeScenes::new(assets.clone()));
         let fonts = OnceLock::new();
         if with_fonts {
-            let _ = fonts.set(Arc::new(FontRegistry::new(false)));
+            let _ = fonts.set(crate::kit::SharedFonts::from_registry(Arc::new(FontRegistry::new(false))));
         }
-        Kit { assets, three, fonts }
+        Kit::for_test(assets, three, fonts)
     }
 
     fn bounds(contours: &[Vec<f32>]) -> (f32, f32, f32, f32) {

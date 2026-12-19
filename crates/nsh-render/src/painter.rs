@@ -4,7 +4,7 @@ use std::{
     f32::consts::FRAC_PI_2,
     path::Path,
     path::PathBuf,
-    sync::{Arc, Once},
+    sync::{Arc, Once, Weak},
 };
 
 use nsh_core::shader::ShaderInput;
@@ -15,7 +15,7 @@ use nsh_scene::{
         Rect as SceneRect, TextItem,
     },
 };
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use skia_safe::{
     AlphaType, BlendMode, Blender, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, IRect, Image,
     ImageInfo, M44, MaskFilter, Matrix as SkMatrix, MipmapMode, Paint as SkPaint, PaintStyle, PathBuilder,
@@ -37,6 +37,7 @@ use crate::{
     gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame, picture_size},
     gpu_blend::{BATCH, Batch, Resolve},
     gpu_context::SharedGpuContext,
+    gpu_filter::{self, FilterTile},
     gpu_lane::GpuLane,
     gpu_yuv,
     hash::Fnv,
@@ -46,6 +47,7 @@ use crate::{
 };
 
 const PARAGRAPH_CACHE_LIMIT: usize = 1024;
+const SVG_DOM_CACHE_LIMIT: usize = 64;
 const FONT_CACHE_BYTES: usize = 64 << 20;
 const RESOURCE_CACHE_BYTES: usize = 256 << 20;
 const MIN_PREFIX_LEN: usize = 4;
@@ -89,9 +91,42 @@ struct PrevDisplayList {
     items: Arc<Vec<DisplayItem>>,
 }
 
+#[derive(Clone)]
+struct AtlasTilePlacement {
+    src: SkRect,
+    dst_origin: (f32, f32),
+    skipped: usize,
+    end: usize,
+}
+
+struct AtlasBatch {
+    image: Image,
+    tiles: HashMap<(usize, usize), AtlasTilePlacement>,
+}
+
+pub struct SkiaImageContext<'a> {
+    lane: &'a mut GpuLane,
+}
+
+impl SkiaImageContext<'_> {
+    pub fn surface(&mut self, width: i32, height: i32) -> Option<Surface> {
+        self.lane.surface((width, height))
+    }
+
+    pub fn upload_pixels(&mut self, pixels: &Arc<Pixels>) -> Option<Image> {
+        self.lane.texture(pixels, false, || pixel_image(pixels))
+    }
+}
+
+pub trait SkiaImageSource: Send + Sync {
+    fn image(&self, pixels: &Arc<Pixels>, ctx: &mut SkiaImageContext<'_>) -> Option<Result<Image, String>>;
+}
+
 pub trait TextureSource: Send + Sync {
     fn texture(&self, pixels: &Arc<Pixels>, shared: &SharedGpuContext) -> Option<Result<wgpu::Texture, String>>;
 }
+
+type SvgDomEntry = (Weak<[u8]>, skia_safe::svg::Dom);
 
 pub struct Painter {
     plus_darker: Blender,
@@ -100,6 +135,7 @@ pub struct Painter {
     surface: Option<Surface>,
     surface_size: (i32, i32),
     paragraphs: HashMap<u64, Paragraph>,
+    svg_doms: HashMap<(usize, u32), SvgDomEntry>,
     failed_images: HashMap<Arc<str>, String>,
     store: ImageStore,
     bounded_layers: bool,
@@ -114,13 +150,18 @@ pub struct Painter {
     prefix_hits: usize,
     prefix_snapshots: usize,
     shader_readbacks: usize,
+    skia_resident: HashMap<usize, (Weak<Pixels>, Image)>,
     lane: Option<GpuLane>,
     texture_source: Option<Arc<dyn TextureSource>>,
+    skia_image_source: Option<Arc<dyn SkiaImageSource>>,
     resident: HashMap<usize, wgpu::Texture>,
     from_pictures: Vec<FromPicture>,
     layers: LayerCache,
     layer_caching: bool,
     in_cached_layer: bool,
+    blend_cacheable: Option<HashSet<u64>>,
+    atlas_batch: Option<AtlasBatch>,
+    current_subframe: Option<(usize, usize)>,
     font_version: u32,
 }
 
@@ -140,6 +181,7 @@ impl Painter {
             surface: None,
             surface_size: (0, 0),
             paragraphs: HashMap::default(),
+            svg_doms: HashMap::default(),
             failed_images: HashMap::default(),
             store: ImageStore::default(),
             bounded_layers: true,
@@ -154,13 +196,18 @@ impl Painter {
             prefix_hits: 0,
             prefix_snapshots: 0,
             shader_readbacks: 0,
+            skia_resident: HashMap::default(),
             lane: None,
             texture_source: None,
+            skia_image_source: None,
             resident: HashMap::default(),
             from_pictures: Vec::new(),
             layers: LayerCache::default(),
             layer_caching: true,
             in_cached_layer: false,
+            blend_cacheable: None,
+            atlas_batch: None,
+            current_subframe: None,
             font_version: 0,
         }
     }
@@ -173,8 +220,16 @@ impl Painter {
         self.lane.is_some()
     }
 
+    pub fn gpu_context(&self) -> Option<&'static SharedGpuContext> {
+        self.lane.as_ref().map(|lane| lane.shared())
+    }
+
     pub fn set_texture_source(&mut self, source: Arc<dyn TextureSource>) {
         self.texture_source = Some(source);
+    }
+
+    pub fn set_skia_image_source(&mut self, source: Arc<dyn SkiaImageSource>) {
+        self.skia_image_source = Some(source);
     }
 
     fn invalidate_prefix_cache(&mut self) {
@@ -182,12 +237,14 @@ impl Painter {
         self.prev_list = None;
         self.from_pictures.clear();
         self.layers.clear();
+        self.skia_resident.clear();
     }
 
     pub fn set_font_registry(&mut self, registry: Arc<FontRegistry>) {
         self.fonts = FontSet::new(registry.system_fonts());
         self.registry = registry;
         self.paragraphs.clear();
+        self.svg_doms.clear();
         self.invalidate_prefix_cache();
     }
 
@@ -357,49 +414,68 @@ impl Painter {
         (width, height): (u32, u32),
         resolve: Resolve,
     ) -> Result<wgpu::SubmissionIndex, RenderError> {
+        let batch_limit = if u64::from(width) * u64::from(height) > 2_500_000 { 8 } else { BATCH };
+        let repeated = (parts.len() > 1).then(|| repeated_filter_layers(parts));
+        if self.layer_caching
+            && let Some(repeated) = &repeated
+        {
+            self.atlas_batch = self.build_filter_atlas(parts, repeated)?;
+        }
         let lane = self.lane_mut();
-        let textures: Vec<_> = (0..parts.len().min(BATCH)).map(|_| lane.shared_texture((width, height))).collect();
-        let batches = parts.len().div_ceil(BATCH);
+        let textures: Vec<_> =
+            (0..parts.len().min(batch_limit)).map(|_| lane.shared_texture((width, height))).collect();
+        let batches = parts.len().div_ceil(batch_limit);
         let mut resolved = None;
-        for (index, chunk) in parts.chunks(BATCH).enumerate() {
-            let frames = &textures[..chunk.len()];
-            let mut surfaces = Vec::with_capacity(chunk.len());
-            let mut drawn = Ok(());
-            for ((list, _), texture) in chunk.iter().zip(frames) {
-                let lane = self.lane_mut();
-                if index > 0 {
-                    lane.recycle(texture);
-                }
-                let Some(target) = lane.texture_surface(texture) else {
-                    drawn = Err(RenderError::Surface { width, height });
-                    break;
-                };
-                match self.draw_list_on(list, true, Some(target)) {
-                    Ok(surface) => surfaces.push(surface),
-                    Err(error) => {
-                        drawn = Err(error);
+        self.blend_cacheable = repeated;
+        let outcome = (|| -> Result<wgpu::SubmissionIndex, RenderError> {
+            for (index, chunk) in parts.chunks(batch_limit).enumerate() {
+                let frames = &textures[..chunk.len()];
+                let mut surfaces = Vec::with_capacity(chunk.len());
+                let mut drawn = Ok(());
+                for (local_i, ((list, _), texture)) in chunk.iter().zip(frames).enumerate() {
+                    let subframe_idx = index * batch_limit + local_i;
+                    let lane = self.lane_mut();
+                    if index > 0 {
+                        lane.recycle(texture);
+                    }
+                    let Some(target) = lane.texture_surface(texture) else {
+                        drawn = Err(RenderError::Surface { width, height });
                         break;
+                    };
+                    self.current_subframe = Some((subframe_idx, list.items().as_ptr() as usize));
+                    let res = self.draw_list_on(list, true, Some(target));
+                    self.current_subframe = None;
+                    match res {
+                        Ok(surface) => surfaces.push(surface),
+                        Err(error) => {
+                            drawn = Err(error);
+                            break;
+                        }
                     }
                 }
+                let lane = self.lane_mut();
+                let handed_back = lane.hand_back_all(&mut surfaces);
+                drop(surfaces);
+                drawn?;
+                if !handed_back {
+                    return Err(RenderError::Readback { width, height });
+                }
+                let weights: Vec<u32> = chunk.iter().map(|(_, weight)| *weight).collect();
+                let batch = Batch {
+                    frames,
+                    weights: &weights,
+                    total: total.max(1),
+                    first: index == 0,
+                    resolve: (index + 1 == batches).then_some(resolve),
+                };
+                resolved = lane.blend(&batch).map_err(|message| RenderError::GpuRenderer { message })?;
             }
-            let lane = self.lane_mut();
-            let handed_back = lane.hand_back_all(&mut surfaces);
-            drop(surfaces);
-            drawn?;
-            if !handed_back {
-                return Err(RenderError::Readback { width, height });
-            }
-            let weights: Vec<u32> = chunk.iter().map(|(_, weight)| *weight).collect();
-            let batch = Batch {
-                frames,
-                weights: &weights,
-                total: total.max(1),
-                first: index == 0,
-                resolve: (index + 1 == batches).then_some(resolve),
-            };
-            resolved = lane.blend(&batch).map_err(|message| RenderError::GpuRenderer { message })?;
-        }
-        resolved.ok_or(RenderError::Readback { width, height })
+            resolved.ok_or(RenderError::Readback { width, height })
+        })();
+        self.current_subframe = None;
+        self.blend_cacheable = None;
+        self.atlas_batch = None;
+        outcome
     }
 
     #[cfg(target_os = "macos")]
@@ -458,11 +534,15 @@ impl Painter {
         self.lane.as_mut().expect("a GPU painter's lane")
     }
 
-    // why: the list holds every Arc<Pixels> for the frame, so its address names one picture until the frame ends.
+    // why: a resolved Lottie or shader picture keeps its Arc<Pixels>, so its Skia image is cached only within one lane frame.
     fn load_pixels(&mut self, list: &DisplayList) -> Result<(), RenderError> {
         self.resident.clear();
-        let source = self.lane.as_ref().zip(self.texture_source.as_ref());
+        let texture_source = self.texture_source.as_ref();
+        let skia_source = self.skia_image_source.as_ref();
+        let lane = &mut self.lane;
         let resident = &mut self.resident;
+        let skia_resident = &mut self.skia_resident;
+        let mut seen_skia = HashSet::default();
         let mut failure = None;
         list.visit(&mut |item| {
             let DisplayItem::Image(image) = item else {
@@ -471,12 +551,36 @@ impl Painter {
             let Some(pixels) = &image.pixels else {
                 return;
             };
-            if failure.is_some() || resident.contains_key(&pixels_key(pixels)) {
+            let key = pixels_key(pixels);
+            if failure.is_some() || resident.contains_key(&key) {
                 return;
             }
-            match source.and_then(|(lane, source)| source.texture(pixels, lane.shared())) {
+            if skia_resident
+                .get(&key)
+                .is_some_and(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
+            {
+                seen_skia.insert(key);
+                return;
+            }
+            skia_resident.remove(&key);
+            if let (Some(lane), Some(source)) = (lane.as_mut(), skia_source) {
+                let mut ctx = SkiaImageContext { lane };
+                match source.image(pixels, &mut ctx) {
+                    Some(Ok(img)) => {
+                        skia_resident.insert(key, (Arc::downgrade(pixels), img));
+                        seen_skia.insert(key);
+                        return;
+                    }
+                    Some(Err(message)) => {
+                        failure = Some(RenderError::Shader { message });
+                        return;
+                    }
+                    None => {}
+                }
+            }
+            match lane.as_ref().zip(texture_source).and_then(|(lane, source)| source.texture(pixels, lane.shared())) {
                 Some(Ok(texture)) => {
-                    resident.insert(pixels_key(pixels), texture);
+                    resident.insert(key, texture);
                 }
                 Some(Err(message)) => failure = Some(RenderError::GpuRenderer { message }),
                 None => {
@@ -487,11 +591,13 @@ impl Painter {
                 }
             }
         });
+        skia_resident.retain(|key, _| seen_skia.contains(key));
         failure.map_or(Ok(()), Err)
     }
 
     // why: every exit of a composition frame, failed or not, must let go of the textures it borrowed.
     fn end_lane_frame(&mut self) {
+        self.skia_resident.clear();
         self.resident.clear();
         if let Some(lane) = &mut self.lane {
             lane.flush_unflushed();
@@ -536,6 +642,7 @@ impl Painter {
         }
         if self.fonts.sync(&self.registry, version) {
             self.paragraphs.clear();
+            self.svg_doms.clear();
         }
         self.load_pixels(list)?;
         self.pixel_ratio = list.pixel_ratio();
@@ -615,6 +722,12 @@ impl Painter {
                 prefix_skipped_base = cached.skipped;
                 paint_from = cached.key.prefix_len;
                 hit_count_inc = 1;
+            } else if let Some((fill_color, skip, push_save)) = leading_opaque_fill(items, width, height) {
+                surface.canvas().clear(Color4f::from(rgba_color(fill_color)));
+                if push_save {
+                    surface.canvas().save();
+                }
+                paint_from = skip;
             } else {
                 surface.canvas().clear(Color4f::from(rgba_color(background)));
             }
@@ -758,6 +871,12 @@ impl Painter {
                         paint.set_image_filter(filter);
                         let bounds = self.bounded(canvas, filters, rest);
                         save_layer(canvas, &paint, bounds);
+                        if let Some(end) = bounds::restore_of(after) {
+                            let inner = unwrap_redundant_normal_layer(&after[..end]);
+                            self.draw_isolated_layer_content(canvas, inner)?;
+                            canvas.restore();
+                            rest = &after[end + 1..];
+                        }
                     }
                     None => {
                         canvas.save();
@@ -827,6 +946,36 @@ impl Painter {
         if !self.layer_caching || self.in_cached_layer || !bounds::has_spatial_filter(filters) {
             return Ok(None);
         }
+        if let Some((subframe_idx, base_ptr)) = self.current_subframe
+            && let Some(batch) = &self.atlas_batch
+        {
+            let offset_bytes = (after.as_ptr() as usize).wrapping_sub(base_ptr);
+            let after_idx = offset_bytes / std::mem::size_of::<DisplayItem>();
+            if let Some(tile) = batch.tiles.get(&(subframe_idx, after_idx)).cloned() {
+                let matrix = canvas.local_to_device_as_3x3();
+                let shift = (matrix.translate_x(), matrix.translate_y());
+                self.skipped += tile.skipped;
+                let mut paint = SkPaint::default();
+                paint.set_alpha_f(alpha);
+                let dst = SkRect::from_xywh(
+                    shift.0.floor() + tile.dst_origin.0,
+                    shift.1.floor() + tile.dst_origin.1,
+                    tile.src.width(),
+                    tile.src.height(),
+                );
+                canvas.save();
+                canvas.reset_matrix();
+                canvas.draw_image_rect_with_sampling_options(
+                    &batch.image,
+                    Some((&tile.src, skia_safe::canvas::SrcRectConstraint::Strict)),
+                    dst,
+                    SamplingOptions::new(FilterMode::Nearest, MipmapMode::None),
+                    &paint,
+                );
+                canvas.restore();
+                return Ok(Some(tile.end));
+            }
+        }
         let matrix = canvas.local_to_device_as_3x3();
         let (scale, shift) = ((matrix.scale_x(), matrix.scale_y()), (matrix.translate_x(), matrix.translate_y()));
         if !matrix.is_scale_translate()
@@ -853,6 +1002,25 @@ impl Painter {
         let side = 1.0..=layer_cache::MAX_SIDE as f32;
         if !side.contains(&size.0) || !side.contains(&size.1) {
             return Ok(None);
+        }
+        if let Some(cacheable) = &self.blend_cacheable
+            && !cacheable.contains(&filter_layer_hash(filters, content))
+        {
+            let clip = SkRect::from_xywh(shift.0.floor() + origin.0, shift.1.floor() + origin.1, size.0, size.1);
+            let mut paint = SkPaint::default();
+            paint.set_alpha_f(alpha);
+            paint.set_image_filter(filter_chain(filters, None));
+            canvas.save();
+            canvas.reset_matrix();
+            canvas.clip_rect(clip, ClipOp::Intersect, false);
+            canvas.concat(&matrix);
+            canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+            let inner = unwrap_redundant_normal_layer(content);
+            let drawn = self.draw_isolated_layer_content(canvas, inner);
+            canvas.restore();
+            canvas.restore();
+            drawn?;
+            return Ok(Some(end));
         }
         let placement = Placement {
             scale: (scale.0.to_bits(), scale.1.to_bits()),
@@ -885,6 +1053,257 @@ impl Painter {
         Ok(Some(end))
     }
 
+    fn draw_isolated_layer_content(&mut self, canvas: &Canvas, content: &[DisplayItem]) -> Result<(), RenderError> {
+        if let Some((before, alpha, rect, fill)) = split_trailing_fill_matte(content) {
+            let contained = bounds::content_span(before).is_some_and(|span| {
+                span[0] >= rect.x + 1.0
+                    && span[1] >= rect.y + 1.0
+                    && span[2] <= rect.x + rect.width - 1.0
+                    && span[3] <= rect.y + rect.height - 1.0
+            });
+            let aligned = rect_on_device_pixels(&canvas.local_to_device_as_3x3(), rect);
+            if contained || aligned {
+                self.draw_items(canvas, before)?;
+                let alpha = alpha.clamp(0.0, 1.0);
+                if alpha <= 0.0 || matches!(fill, Fill::Solid(color) if color.is_transparent()) {
+                    canvas.clear(Color::TRANSPARENT);
+                } else if let Some(mut paint) = fill_paint(fill) {
+                    paint.set_blend_mode(BlendMode::DstIn);
+                    if alpha < 1.0 {
+                        paint.set_alpha_f(paint.alpha_f() * alpha);
+                    }
+                    canvas.draw_rect(sk_rect(rect), &paint);
+                    if !contained {
+                        canvas.save();
+                        canvas.clip_rect(sk_rect(rect), ClipOp::Difference, false);
+                        let mut clear_paint = SkPaint::default();
+                        clear_paint.set_blend_mode(BlendMode::Clear);
+                        canvas.draw_paint(&clear_paint);
+                        canvas.restore();
+                    }
+                } else {
+                    self.skipped += 1;
+                    canvas.clear(Color::TRANSPARENT);
+                }
+                return Ok(());
+            }
+        }
+        self.draw_items(canvas, content)
+    }
+
+    fn build_filter_atlas(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        repeated: &HashSet<u64>,
+    ) -> Result<Option<AtlasBatch>, RenderError> {
+        struct Pending<'a> {
+            subframe: usize,
+            after_idx: usize,
+            end: usize,
+            filters: &'a [LayerFilter],
+            content: &'a [DisplayItem],
+            scale: (f32, f32),
+            phase: (f32, f32),
+            origin: (f32, f32),
+            w: u32,
+            h: u32,
+            atlas_x: u32,
+            atlas_y: u32,
+            pixel_ratio: f32,
+            font_version: u32,
+        }
+
+        type ScaleShift = (f32, f32, f32, f32);
+        let max_atlas = self.lane_mut().max_filter_atlas_side();
+        let max_tile = 1536u32.min(max_atlas);
+        let mut pending: Vec<Pending<'_>> = Vec::new();
+        for (subframe, (list, _)) in parts.iter().enumerate() {
+            let items = list.items();
+            let mut stack: Vec<(Option<ScaleShift>, usize)> = Vec::new();
+            let mut cur: Option<ScaleShift> = Some((1.0, 1.0, 0.0, 0.0));
+            let mut clip_depth = 0usize;
+            let mut idx = 0usize;
+            while idx < items.len() {
+                match &items[idx] {
+                    DisplayItem::Save
+                    | DisplayItem::SaveLayerAlpha { .. }
+                    | DisplayItem::SaveLayerBlend { .. }
+                    | DisplayItem::BackdropFilter { .. } => {
+                        stack.push((cur, clip_depth));
+                    }
+                    DisplayItem::Restore => {
+                        if let Some((saved_cur, saved_clip)) = stack.pop() {
+                            cur = saved_cur;
+                            clip_depth = saved_clip;
+                        }
+                    }
+                    DisplayItem::Translate { x, y } => {
+                        cur = cur.map(|(sx, sy, tx, ty)| (sx, sy, tx + sx * *x, ty + sy * *y));
+                    }
+                    DisplayItem::Concat(m) => {
+                        cur = match (cur, m.affine()) {
+                            (Some((sx, sy, tx, ty)), Some(a)) if a.skew_x == 0.0 && a.skew_y == 0.0 => {
+                                Some((sx * a.scale_x, sy * a.scale_y, tx + sx * a.trans_x, ty + sy * a.trans_y))
+                            }
+                            _ => None,
+                        };
+                    }
+                    DisplayItem::ClipRect(_) | DisplayItem::ClipRRect { .. } | DisplayItem::ClipPath { .. } => {
+                        clip_depth += 1;
+                    }
+                    DisplayItem::SaveLayerShader { .. } => {
+                        if let Some(end) = layer_end(&items[idx + 1..]) {
+                            idx += end + 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    DisplayItem::SaveLayerFilter { filters } => {
+                        let after = &items[idx + 1..];
+                        if let Some(end) = bounds::restore_of(after) {
+                            let content = &after[..end];
+                            if clip_depth == 0
+                                && let Some((sx, sy, tx, ty)) = cur
+                                && sx > 0.0
+                                && sy > 0.0
+                                && sx.is_finite()
+                                && sy.is_finite()
+                                && tx.is_finite()
+                                && ty.is_finite()
+                                && gpu_filter::supported_filters(filters, (sx, sy))
+                                && !repeated.contains(&filter_layer_hash(filters, content))
+                                && !content.iter().any(|item| {
+                                    matches!(
+                                        item,
+                                        DisplayItem::Image(im) if im.pixels.is_some()
+                                    ) || matches!(
+                                        item,
+                                        DisplayItem::ShaderFill { .. }
+                                            | DisplayItem::ShaderBackdrop { .. }
+                                            | DisplayItem::SaveLayerShader { .. }
+                                            | DisplayItem::BackdropFilter { .. }
+                                    )
+                                })
+                                && let Some(extent) = bounds::filtered_extent(filters, content, (sx, sy))
+                            {
+                                let phase = (tx - tx.floor(), ty - ty.floor());
+                                let origin = ((extent[0] + phase.0).floor(), (extent[1] + phase.1).floor());
+                                let w = ((extent[2] + phase.0).ceil() - origin.0) as u32;
+                                let h = ((extent[3] + phase.1).ceil() - origin.1) as u32;
+                                if (1..=max_tile).contains(&w) && (1..=max_tile).contains(&h) {
+                                    pending.push(Pending {
+                                        subframe,
+                                        after_idx: idx + 1,
+                                        end,
+                                        filters,
+                                        content,
+                                        scale: (sx, sy),
+                                        phase,
+                                        origin,
+                                        w,
+                                        h,
+                                        atlas_x: 0,
+                                        atlas_y: 0,
+                                        pixel_ratio: list.pixel_ratio(),
+                                        font_version: list.fonts(),
+                                    });
+                                }
+                            }
+                            idx += end + 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+                idx += 1;
+            }
+        }
+        if pending.is_empty() {
+            return Ok(None);
+        }
+
+        let sizes: Vec<(u32, u32)> = pending.iter().map(|p| (p.w, p.h)).collect();
+        let (placed, used_w, used_h) = pack_atlas_shelves(&sizes, max_atlas, max_atlas);
+        let mut packed: Vec<usize> = Vec::with_capacity(placed.len());
+        for (i, ax, ay) in placed {
+            pending[i].atlas_x = ax;
+            pending[i].atlas_y = ay;
+            packed.push(i);
+        }
+        if packed.is_empty() || used_w == 0 || used_h == 0 {
+            return Ok(None);
+        }
+
+        let src_tex = self.lane_mut().prepare_filter_atlas((used_w, used_h));
+        let Some(mut surface) = self.lane_mut().texture_surface(&src_tex) else {
+            return Ok(None);
+        };
+        surface.canvas().clear(Color::TRANSPARENT);
+        let mut placements: HashMap<(usize, usize), AtlasTilePlacement> = HashMap::default();
+        let mut filter_tiles: Vec<FilterTile> = Vec::with_capacity(packed.len());
+        let saved_ratio = self.pixel_ratio;
+        let saved_font_ver = self.font_version;
+        self.in_cached_layer = true;
+        let drawn = (|| -> Result<(), RenderError> {
+            for &i in &packed {
+                let p = &pending[i];
+                let registered = self.registry.version();
+                if p.font_version > registered {
+                    return Err(RenderError::Fonts { version: p.font_version, registered });
+                }
+                if self.fonts.sync(&self.registry, p.font_version) {
+                    self.paragraphs.clear();
+                    self.svg_doms.clear();
+                }
+                self.pixel_ratio = p.pixel_ratio;
+                self.font_version = p.font_version;
+                let skipped_before = self.skipped;
+                let canvas = surface.canvas();
+                let tile_rect = SkRect::from_xywh(p.atlas_x as f32, p.atlas_y as f32, p.w as f32, p.h as f32);
+                canvas.save();
+                canvas.clip_rect(tile_rect, ClipOp::Intersect, false);
+                canvas
+                    .translate((p.atlas_x as f32 + p.phase.0 - p.origin.0, p.atlas_y as f32 + p.phase.1 - p.origin.1));
+                canvas.scale(p.scale);
+                let inner = unwrap_redundant_normal_layer(p.content);
+                self.draw_isolated_layer_content(canvas, inner)?;
+                canvas.restore();
+                let tile_skipped = self.skipped - skipped_before;
+                self.skipped -= tile_skipped;
+                placements.insert(
+                    (p.subframe, p.after_idx),
+                    AtlasTilePlacement { src: tile_rect, dst_origin: p.origin, skipped: tile_skipped, end: p.end },
+                );
+                filter_tiles.push(FilterTile {
+                    x: p.atlas_x,
+                    y: p.atlas_y,
+                    w: p.w,
+                    h: p.h,
+                    scale: p.scale,
+                    filters: p.filters.to_vec(),
+                });
+            }
+            Ok(())
+        })();
+        self.in_cached_layer = false;
+        self.pixel_ratio = saved_ratio;
+        self.font_version = saved_font_ver;
+        let handed = self.lane_mut().hand_back(&mut surface);
+        drop(surface);
+        drawn?;
+        if !handed {
+            return Ok(None);
+        }
+        let Some(out_tex) = self.lane_mut().run_filter_atlas(&filter_tiles) else {
+            return Ok(None);
+        };
+        let Some(image) = self.lane_mut().texture_image(&out_tex, true) else {
+            return Ok(None);
+        };
+        Ok(Some(AtlasBatch { image, tiles: placements }))
+    }
+
     fn render_layer(
         &mut self,
         filters: &[LayerFilter],
@@ -909,7 +1328,8 @@ impl Painter {
         canvas.save_layer(&SaveLayerRec::default().paint(&paint));
         let skipped = self.skipped;
         self.in_cached_layer = true;
-        let drawn = self.draw_items(canvas, content);
+        let inner = unwrap_redundant_normal_layer(content);
+        let drawn = self.draw_isolated_layer_content(canvas, inner);
         self.in_cached_layer = false;
         drawn?;
         canvas.restore();
@@ -1243,7 +1663,13 @@ impl Painter {
             return;
         }
         let resident = item.pixels.as_ref().and_then(|pixels| {
-            let texture = self.resident.get(&pixels_key(pixels))?;
+            let key = pixels_key(pixels);
+            if let Some((held, image)) = self.skia_resident.get(&key)
+                && held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels))
+            {
+                return Some(image.clone());
+            }
+            let texture = self.resident.get(&key)?;
             self.lane.as_mut()?.texture_image(texture, pixels.premultiplied)
         });
         let image = match (&item.pixels, resident.clone()) {
@@ -1339,11 +1765,30 @@ impl Painter {
         if layered {
             save_layer(canvas, &paint, None);
         }
-        canvas::replay(self, canvas, &svg.drawing, &[], root, base, self.pixel_ratio, false);
+        canvas::draw_svg_content(self, canvas, svg, root, base, self.pixel_ratio);
         if layered {
             canvas.restore();
         }
         canvas.restore();
+    }
+
+    pub(crate) fn svg_dom(&mut self, bytes: &Arc<[u8]>, width: f32, height: f32) -> Option<skia_safe::svg::Dom> {
+        let key = (Arc::as_ptr(bytes) as *const u8 as usize, self.font_version);
+        if let Some((held, dom)) = self.svg_doms.get(&key)
+            && held.upgrade().is_some_and(|alive| Arc::ptr_eq(&alive, bytes))
+        {
+            return Some(dom.clone());
+        }
+        let mut dom = skia_safe::svg::Dom::from_bytes(bytes, self.fonts.svg_font_mgr_for(bytes)).ok()?;
+        dom.set_container_size((width, height));
+        if self.svg_doms.len() >= SVG_DOM_CACHE_LIMIT {
+            self.svg_doms.retain(|_, (held, _)| held.strong_count() > 0);
+            if self.svg_doms.len() >= SVG_DOM_CACHE_LIMIT {
+                self.svg_doms.clear();
+            }
+        }
+        self.svg_doms.insert(key, (Arc::downgrade(bytes), dom.clone()));
+        Some(dom)
     }
 
     pub(crate) fn skip(&mut self) {
@@ -1416,7 +1861,7 @@ impl Painter {
                 Cow::Owned(bytes)
             }
         };
-        if nsh_core::svg::sniff(&bytes) {
+        if bytes.starts_with(&[0x1f, 0x8b]) || nsh_core::svg::sniff(&bytes) {
             return canvas::svg_image(&bytes).map(|svg| Asset::Svg(Arc::new(svg)));
         }
         Image::from_encoded(Data::new_copy(&bytes))
@@ -1535,7 +1980,7 @@ fn pixels_key(pixels: &Arc<Pixels>) -> usize {
     Arc::as_ptr(pixels) as usize
 }
 
-fn pixel_image(pixels: &Pixels) -> Option<Image> {
+pub(crate) fn pixel_image(pixels: &Pixels) -> Option<Image> {
     let row_bytes = pixels.width as usize * 4;
     let bytes = pixels.rgba.load().ok()?;
     if pixels.width == 0 || pixels.height == 0 || bytes.len() != row_bytes * pixels.height as usize {
@@ -1878,24 +2323,470 @@ fn layer_end(items: &[DisplayItem]) -> Option<usize> {
 
 fn filter_chain(filters: &[LayerFilter], tile: Option<TileMode>) -> Option<skia_safe::ImageFilter> {
     let mut image: Option<skia_safe::ImageFilter> = None;
+    let mut pending_color: Option<skia_safe::ColorFilter> = None;
+    let flush_color = |image: &mut Option<skia_safe::ImageFilter>, pending: &mut Option<skia_safe::ColorFilter>| {
+        if let Some(cf) = pending.take() {
+            *image = image_filters::color_filter(cf, image.take(), None);
+        }
+    };
     for filter in filters {
-        image = match *filter {
-            LayerFilter::Blur { sigma } if sigma > 0.01 => image_filters::blur((sigma, sigma), tile, image, None),
-            LayerFilter::Blur { .. } => image,
-            LayerFilter::DropShadow { offset_x, offset_y, sigma, color } => image_filters::drop_shadow(
-                Vector::new(offset_x, offset_y),
-                (sigma, sigma),
-                Color4f::from(rgba_color(color)),
-                None,
-                image,
-                None,
-            ),
+        match *filter {
             LayerFilter::ColorMatrix(matrix) => {
-                image_filters::color_filter(color_filters::matrix_row_major(&matrix, None), image, None)
+                let cf = color_filters::matrix_row_major(&matrix, None);
+                pending_color = match pending_color {
+                    Some(prev) => color_filters::compose(cf, prev),
+                    None => Some(cf),
+                };
             }
-        };
+            LayerFilter::Blur { sigma } if sigma > 0.01 => {
+                flush_color(&mut image, &mut pending_color);
+                image = image_filters::blur((sigma, sigma), tile, image, None);
+            }
+            LayerFilter::Blur { .. } => {}
+            LayerFilter::DropShadow { offset_x, offset_y, sigma, color } => {
+                flush_color(&mut image, &mut pending_color);
+                image = image_filters::drop_shadow(
+                    Vector::new(offset_x, offset_y),
+                    (sigma, sigma),
+                    Color4f::from(rgba_color(color)),
+                    None,
+                    image,
+                    None,
+                );
+            }
+        }
     }
+    flush_color(&mut image, &mut pending_color);
     image
+}
+
+fn pack_atlas_shelves(sizes: &[(u32, u32)], max_w: u32, max_h: u32) -> (Vec<(usize, u32, u32)>, u32, u32) {
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by(|&a, &b| sizes[b].1.cmp(&sizes[a].1).then(sizes[b].0.cmp(&sizes[a].0)));
+    let mut cursor_x = 0u32;
+    let mut cursor_y = 0u32;
+    let mut shelf_h = 0u32;
+    let mut used_w = 0u32;
+    let mut used_h = 0u32;
+    let mut placed = Vec::with_capacity(sizes.len());
+    for i in order {
+        let (tw, th) = sizes[i];
+        if tw > max_w {
+            continue;
+        }
+        if cursor_x + tw > max_w {
+            cursor_x = 0;
+            cursor_y += shelf_h + 1;
+            shelf_h = 0;
+        }
+        if cursor_y + th > max_h {
+            continue;
+        }
+        placed.push((i, cursor_x, cursor_y));
+        used_w = used_w.max(cursor_x + tw);
+        used_h = used_h.max(cursor_y + th);
+        cursor_x += tw + 1;
+        shelf_h = shelf_h.max(th);
+    }
+    (placed, used_w, used_h)
+}
+
+fn leading_opaque_fill(items: &[DisplayItem], width: i32, height: i32) -> Option<(scene::Rgba, usize, bool)> {
+    let covers = |rect: SceneRect| {
+        rect.x <= 0.0 && rect.y <= 0.0 && rect.x + rect.width >= width as f32 && rect.y + rect.height >= height as f32
+    };
+    match items {
+        [DisplayItem::FillRect { rect, paint: Fill::Solid(color) }, ..] if color.a == 255 && covers(*rect) => {
+            Some((*color, 1, false))
+        }
+        [DisplayItem::Save, DisplayItem::FillRect { rect, paint: Fill::Solid(color) }, ..]
+            if color.a == 255 && covers(*rect) =>
+        {
+            Some((*color, 2, true))
+        }
+        _ => None,
+    }
+}
+
+fn strip_outer_saves(mut items: &[DisplayItem]) -> &[DisplayItem] {
+    while items.len() >= 2
+        && matches!(items.first(), Some(DisplayItem::Save))
+        && matches!(items.last(), Some(DisplayItem::Restore))
+        && bounds::restore_of(&items[1..]) == Some(items.len() - 2)
+    {
+        items = &items[1..items.len() - 1];
+    }
+    items
+}
+
+fn unwrap_redundant_normal_layer(mut items: &[DisplayItem]) -> &[DisplayItem] {
+    loop {
+        items = strip_outer_saves(items);
+        if items.len() >= 2
+            && let Some(DisplayItem::SaveLayerBlend { alpha, blend: LayerBlend::Css(nsh_core::BlendMode::Normal) }) =
+                items.first()
+            && *alpha >= 1.0
+            && matches!(items.last(), Some(DisplayItem::Restore))
+            && bounds::restore_of(&items[1..]) == Some(items.len() - 2)
+        {
+            items = &items[1..items.len() - 1];
+            continue;
+        }
+        return items;
+    }
+}
+
+fn split_trailing_fill_matte(items: &[DisplayItem]) -> Option<(&[DisplayItem], f32, SceneRect, &Fill)> {
+    if !matches!(items.last(), Some(DisplayItem::Restore)) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut open_idx = None;
+    for i in (0..items.len() - 1).rev() {
+        match &items[i] {
+            DisplayItem::Restore => depth += 1,
+            DisplayItem::Save
+            | DisplayItem::SaveLayerAlpha { .. }
+            | DisplayItem::SaveLayerFilter { .. }
+            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::BackdropFilter { .. } => {
+                if depth == 0 {
+                    open_idx = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            DisplayItem::SaveLayerShader { .. } | DisplayItem::RestoreLayer => return None,
+            _ => {}
+        }
+    }
+    let open = open_idx?;
+    let DisplayItem::SaveLayerBlend { alpha, blend: LayerBlend::DestinationIn } = items[open] else {
+        return None;
+    };
+    let body = strip_outer_saves(&items[open + 1..items.len() - 1]);
+    let [DisplayItem::FillRect { rect, paint }] = body else {
+        return None;
+    };
+    let before = &items[..open];
+    if !is_balanced_for_matte(before) {
+        return None;
+    }
+    Some((before, alpha, *rect, paint))
+}
+
+fn is_balanced_for_matte(items: &[DisplayItem]) -> bool {
+    let mut depth = 0usize;
+    for item in items {
+        match item {
+            DisplayItem::Save
+            | DisplayItem::SaveLayerAlpha { .. }
+            | DisplayItem::SaveLayerFilter { .. }
+            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::BackdropFilter { .. } => depth += 1,
+            DisplayItem::Restore => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            DisplayItem::Translate { .. }
+            | DisplayItem::Concat(_)
+            | DisplayItem::ClipRect(_)
+            | DisplayItem::ClipRRect { .. }
+            | DisplayItem::ClipPath { .. } => {
+                if depth == 0 {
+                    return false;
+                }
+            }
+            DisplayItem::SaveLayerShader { .. } | DisplayItem::RestoreLayer => return false,
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn rect_on_device_pixels(matrix: &SkMatrix, rect: SceneRect) -> bool {
+    if !matrix.is_scale_translate() {
+        return false;
+    }
+    let a = matrix.map_point((rect.x, rect.y));
+    let b = matrix.map_point((rect.x + rect.width, rect.y + rect.height));
+    [a.x, a.y, b.x, b.y].iter().all(|v| v.is_finite() && (*v - v.round()).abs() < 1e-4)
+}
+
+fn repeated_filter_layers(parts: &[(DisplayList, u32)]) -> HashSet<u64> {
+    let mut counts: HashMap<u64, u32> = HashMap::default();
+    for (list, _) in parts {
+        let items = list.items();
+        for (idx, item) in items.iter().enumerate() {
+            if let DisplayItem::SaveLayerFilter { filters } = item
+                && bounds::has_spatial_filter(filters)
+                && let Some(end) = bounds::restore_of(&items[idx + 1..])
+            {
+                let h = filter_layer_hash(filters, &items[idx + 1..idx + 1 + end]);
+                *counts.entry(h).or_insert(0) += 1;
+            }
+        }
+    }
+    counts.into_iter().filter_map(|(h, count)| (count >= 2).then_some(h)).collect()
+}
+
+fn hash_rgba(hash: &mut Fnv, color: scene::Rgba) {
+    hash.u8(color.r);
+    hash.u8(color.g);
+    hash.u8(color.b);
+    hash.u8(color.a);
+}
+
+fn hash_rect(hash: &mut Fnv, rect: SceneRect) {
+    hash.f32(rect.x);
+    hash.f32(rect.y);
+    hash.f32(rect.width);
+    hash.f32(rect.height);
+}
+
+fn hash_radii(hash: &mut Fnv, radii: scene::Radii) {
+    hash.f32(radii.top_left);
+    hash.f32(radii.top_right);
+    hash.f32(radii.bottom_right);
+    hash.f32(radii.bottom_left);
+}
+
+fn hash_repeat(hash: &mut Fnv, repeat: Option<(f32, f32)>) {
+    match repeat {
+        Some((a, b)) => {
+            hash.u8(1);
+            hash.f32(a);
+            hash.f32(b);
+        }
+        None => hash.u8(0),
+    }
+}
+
+fn hash_fill(hash: &mut Fnv, paint: &Fill) {
+    match paint {
+        Fill::Solid(color) => {
+            hash.u8(1);
+            hash_rgba(hash, *color);
+        }
+        Fill::Linear(g) => {
+            hash.u8(2);
+            hash.f32(g.start.x);
+            hash.f32(g.start.y);
+            hash.f32(g.end.x);
+            hash.f32(g.end.y);
+            hash_repeat(hash, g.repeat);
+            hash.u32(g.stops.len() as u32);
+            for stop in &g.stops {
+                hash.f32(stop.offset);
+                hash_rgba(hash, stop.color);
+            }
+        }
+        Fill::Radial(g) => {
+            hash.u8(3);
+            hash.f32(g.center.x);
+            hash.f32(g.center.y);
+            hash.f32(g.radius_x);
+            hash.f32(g.radius_y);
+            hash_repeat(hash, g.repeat);
+            hash.u32(g.stops.len() as u32);
+            for stop in &g.stops {
+                hash.f32(stop.offset);
+                hash_rgba(hash, stop.color);
+            }
+        }
+        Fill::Conic(g) => {
+            hash.u8(4);
+            hash.f32(g.center.x);
+            hash.f32(g.center.y);
+            hash.f32(g.start_angle);
+            hash_repeat(hash, g.repeat);
+            hash.u32(g.stops.len() as u32);
+            for stop in &g.stops {
+                hash.f32(stop.offset);
+                hash_rgba(hash, stop.color);
+            }
+        }
+    }
+}
+
+fn hash_shape(hash: &mut Fnv, shape: &scene::ClipShape) {
+    hash.u8(u8::from(shape.even_odd));
+    hash.u8(u8::from(shape.anti_alias));
+    hash.u32(shape.segments.len() as u32);
+    for seg in &shape.segments {
+        match *seg {
+            scene::ClipSegment::Move(p) => {
+                hash.u8(1);
+                hash.f32(p.x);
+                hash.f32(p.y);
+            }
+            scene::ClipSegment::Line(p) => {
+                hash.u8(2);
+                hash.f32(p.x);
+                hash.f32(p.y);
+            }
+            scene::ClipSegment::Cubic([a, b, c]) => {
+                hash.u8(3);
+                for p in [a, b, c] {
+                    hash.f32(p.x);
+                    hash.f32(p.y);
+                }
+            }
+            scene::ClipSegment::Close => hash.u8(4),
+        }
+    }
+}
+
+fn filter_layer_hash(filters: &[LayerFilter], content: &[DisplayItem]) -> u64 {
+    let mut hash = Fnv::new();
+    hash.u32(filters.len() as u32);
+    for filter in filters {
+        match *filter {
+            LayerFilter::Blur { sigma } => {
+                hash.u8(1);
+                hash.f32(sigma);
+            }
+            LayerFilter::DropShadow { offset_x, offset_y, sigma, color } => {
+                hash.u8(2);
+                hash.f32(offset_x);
+                hash.f32(offset_y);
+                hash.f32(sigma);
+                hash_rgba(&mut hash, color);
+            }
+            LayerFilter::ColorMatrix(m) => {
+                hash.u8(3);
+                for v in m {
+                    hash.f32(v);
+                }
+            }
+        }
+    }
+    hash.u32(content.len() as u32);
+    for item in content {
+        match item {
+            DisplayItem::Save => hash.u8(1),
+            DisplayItem::Restore => hash.u8(2),
+            DisplayItem::Translate { x, y } => {
+                hash.u8(3);
+                hash.f32(*x);
+                hash.f32(*y);
+            }
+            DisplayItem::Concat(m) => {
+                hash.u8(4);
+                for v in m.0 {
+                    hash.f32(v);
+                }
+            }
+            DisplayItem::ClipRect(r) => {
+                hash.u8(5);
+                hash_rect(&mut hash, *r);
+            }
+            DisplayItem::ClipRRect { rect, radii } => {
+                hash.u8(6);
+                hash_rect(&mut hash, *rect);
+                hash_radii(&mut hash, *radii);
+            }
+            DisplayItem::ClipPath { shape } => {
+                hash.u8(7);
+                hash_shape(&mut hash, shape);
+            }
+            DisplayItem::SaveLayerAlpha { alpha } => {
+                hash.u8(8);
+                hash.f32(*alpha);
+            }
+            DisplayItem::SaveLayerFilter { filters } => {
+                hash.u8(9);
+                hash.u32(filters.len() as u32);
+                for f in filters {
+                    match *f {
+                        LayerFilter::Blur { sigma } => {
+                            hash.u8(1);
+                            hash.f32(sigma);
+                        }
+                        LayerFilter::DropShadow { offset_x, offset_y, sigma, color } => {
+                            hash.u8(2);
+                            hash.f32(offset_x);
+                            hash.f32(offset_y);
+                            hash.f32(sigma);
+                            hash_rgba(&mut hash, color);
+                        }
+                        LayerFilter::ColorMatrix(m) => {
+                            hash.u8(3);
+                            for v in m {
+                                hash.f32(v);
+                            }
+                        }
+                    }
+                }
+            }
+            DisplayItem::SaveLayerBlend { alpha, blend } => {
+                hash.u8(10);
+                hash.f32(*alpha);
+                hash.u8(match blend {
+                    LayerBlend::DestinationIn => 0,
+                    LayerBlend::Css(mode) => 1 + *mode as u8,
+                });
+            }
+            DisplayItem::FillRect { rect, paint } => {
+                hash.u8(11);
+                hash_rect(&mut hash, *rect);
+                hash_fill(&mut hash, paint);
+            }
+            DisplayItem::FillRRect { rect, radii, paint } => {
+                hash.u8(12);
+                hash_rect(&mut hash, *rect);
+                hash_radii(&mut hash, *radii);
+                hash_fill(&mut hash, paint);
+            }
+            DisplayItem::StrokeRRect { rect, radii, stroke } => {
+                hash.u8(13);
+                hash_rect(&mut hash, *rect);
+                hash_radii(&mut hash, *radii);
+                for w in stroke.widths {
+                    hash.f32(w);
+                }
+                for c in stroke.colors {
+                    hash_rgba(&mut hash, c);
+                }
+            }
+            DisplayItem::BoxShadow(s) => {
+                hash.u8(14);
+                hash_rect(&mut hash, s.rect);
+                hash_radii(&mut hash, s.radii);
+                hash.f32(s.offset_x);
+                hash.f32(s.offset_y);
+                hash.f32(s.blur);
+                hash.f32(s.spread);
+                hash_rgba(&mut hash, s.color);
+                hash.u8(u8::from(s.inset));
+            }
+            DisplayItem::Text(t) => {
+                hash.u8(15);
+                hash.f32(t.origin.x);
+                hash.f32(t.origin.y);
+                hash.f32(t.size.width);
+                hash.f32(t.size.height);
+                hash.f32(t.opacity);
+                hash.bytes(t.text.text.as_bytes());
+            }
+            DisplayItem::FillPath { shape, paint } => {
+                hash.u8(16);
+                hash_shape(&mut hash, shape);
+                hash_fill(&mut hash, paint);
+            }
+            DisplayItem::Image(im) => {
+                hash.u8(17);
+                hash_rect(&mut hash, im.rect);
+                hash.bytes(im.key.as_bytes());
+                hash.f32(im.opacity);
+                hash.f32(im.blur);
+            }
+            _ => hash.u8(255),
+        }
+    }
+    hash.finish()
 }
 
 fn soft_filters(filters: &[LayerFilter], scale: f32) -> bool {
@@ -2300,6 +3191,18 @@ mod tests {
 
     use super::*;
     use crate::SkiaTextEngine;
+
+    #[test]
+    fn end_lane_frame_drops_resident_skia_images() {
+        let mut painter = Painter::new();
+        let pixels =
+            Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![255, 0, 0, 255]).into(), premultiplied: true });
+        let info = ImageInfo::new((1, 1), ColorType::RGBA8888, AlphaType::Premul, None);
+        let image = images::raster_from_data(&info, Data::new_copy(&[255, 0, 0, 255]), 4).expect("image");
+        painter.skia_resident.insert(1, (Arc::downgrade(&pixels), image));
+        painter.end_lane_frame();
+        assert!(painter.skia_resident.is_empty(), "resident Skia images are released at the end of every lane frame");
+    }
 
     fn paint_fresh(list: &DisplayList, premul: bool) -> Vec<u8> {
         let width = list.size().width.round().max(1.0) as usize;
@@ -3289,6 +4192,83 @@ mod tests {
         assert_eq!(lane.shared_texture((8, 8)), first);
         assert_ne!(lane.shared_texture((8, 8)), first, "a texture in use this frame is not handed out twice");
     }
+
+    #[test]
+    fn unrepeated_filtered_layers_in_gpu_blend_skip_layer_cache_and_match_uncached() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let parts: Vec<(DisplayList, u32)> = (0..4)
+            .map(|i| {
+                let mut list = DisplayList::new(SceneSize::new(200.0, 140.0), 1.0, Rgba::BLACK);
+                list.push(DisplayItem::Save);
+                list.push(DisplayItem::FillRect {
+                    rect: SceneRect::new(0.0, 0.0, 200.0, 140.0),
+                    paint: Fill::Solid(Rgba::new(4, 7, 16, 255)),
+                });
+                list.push(DisplayItem::Save);
+                list.push(DisplayItem::Translate { x: 20.0 + i as f32 * 6.5, y: 20.0 });
+                list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
+                list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 10.0 }] });
+                list.push(DisplayItem::FillRRect {
+                    rect: SceneRect::new(0.0, 0.0, 40.0, 40.0),
+                    radii: Radii::uniform(20.0),
+                    paint: Fill::Solid(Rgba::new(14, 165, 233, 255)),
+                });
+                list.push(DisplayItem::Restore);
+                list.push(DisplayItem::Restore);
+                list.push(DisplayItem::Restore);
+                list.push(DisplayItem::Save);
+                list.push(DisplayItem::Translate { x: 80.5 + i as f32 * 3.25, y: 30.0 });
+                list.push(DisplayItem::SaveLayerFilter {
+                    filters: vec![
+                        LayerFilter::Blur { sigma: 2.0 + i as f32 * 1.5 },
+                        LayerFilter::DropShadow {
+                            offset_x: -4.0 + i as f32 * 2.0,
+                            offset_y: 6.0,
+                            sigma: 5.0,
+                            color: Rgba::new(0, 0, 0, 180),
+                        },
+                    ],
+                });
+                list.push(DisplayItem::FillRect {
+                    rect: SceneRect::new(0.0, 0.0, 60.0, 60.0),
+                    paint: Fill::Solid(Rgba::new(240, 100, 60, 255)),
+                });
+                list.push(DisplayItem::Restore);
+                list.push(DisplayItem::Restore);
+                list.push(DisplayItem::Restore);
+                (list, 1)
+            })
+            .collect();
+        let mut out_cached = vec![0u8; 200 * 140 * 4];
+        gpu.paint_blended(&parts, 4, &mut out_cached).expect("blended");
+        assert_eq!(gpu.layers.len(), 1, "only the repeated orb layer enters LayerCache, not the 4 animated layers");
+        assert_eq!(gpu.layers.hits, 3, "the repeated orb hits on subframes 1..4");
+
+        let Some(mut baseline) = gpu_painter() else {
+            return;
+        };
+        baseline.set_layer_caching(false);
+        let mut out_base = vec![0u8; 200 * 140 * 4];
+        baseline.paint_blended(&parts, 4, &mut out_base).expect("baseline blended");
+        let max_diff = out_cached.iter().zip(&out_base).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let mse: f64 =
+            out_cached.iter().zip(&out_base).map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2)).sum::<f64>()
+                / out_cached.len() as f64;
+        let psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() };
+        assert!(psnr >= 50.0 && max_diff <= 4, "vs uncached blend: {psnr:.2} dB, max diff {max_diff}");
+    }
+
+    #[test]
+    fn pack_atlas_shelves_ignores_unpacked_wrapped_shelf() {
+        let sizes = [(600u32, 600u32), (600, 600)];
+        let (placed, used_w, used_h) = pack_atlas_shelves(&sizes, 1000, 1000);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(used_w, 600);
+        assert_eq!(used_h, 600);
+    }
+
     #[test]
     fn a_transition_paints_its_from_picture_once_for_all_its_frames() {
         let shaders = Gpu::lazy();
@@ -3307,5 +4287,77 @@ mod tests {
         let mut expected = vec![0u8; 160 * 120 * 4];
         fresh.paint(&shader_scene(1), &mut expected).expect("a fresh CPU paint");
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn large_glyph_counter_on_gpu_is_bit_identical_warm_and_cold() {
+        let Some(_) = gpu_painter() else {
+            return;
+        };
+        let engine = SkiaTextEngine::new();
+        let make_text = |label: &str, font_size: f32, x: f32, y: f32| {
+            let utf16_end: u32 = label.chars().map(|c| c.len_utf16() as u32).sum();
+            let style = ResolvedTextStyle {
+                font_size: px(font_size),
+                color: nsh_core::Color::rgba(255, 255, 255, 255),
+                font_weight: 700,
+                font_family: Some(nsh_core::FontFamily::new("Inter")),
+                ..Default::default()
+            };
+            let text = AttributedText {
+                text: label.to_owned(),
+                spans: vec![TextSpan { start: 0, end: utf16_end, style }],
+                ..Default::default()
+            };
+            let prepared = engine.prepare(&text);
+            let box_size = Size::new(px(640.0), px(360.0));
+            let layout = engine.layout(&prepared, box_size);
+            DisplayItem::Text(TextItem {
+                origin: Point::new(x, y),
+                size: SceneSize::new(box_size.width.0, box_size.height.0),
+                scale: 1.0,
+                layout,
+                text: Arc::new(text),
+                color: None,
+                opacity: 1.0,
+                center_y: false,
+            })
+        };
+
+        let check = |name: &str, width: usize, height: usize, build: &dyn Fn(u32) -> DisplayList| {
+            let mut warm = gpu_painter().expect("warm gpu painter");
+            let mut cold = gpu_painter().expect("cold gpu painter");
+            let mut warm_buf = vec![0u8; width * height * 4];
+            for frame in 0..=207u32 {
+                warm.paint(&build(frame), &mut warm_buf).expect("warm paint");
+            }
+            let mut cold_buf = vec![0u8; width * height * 4];
+            cold.paint(&build(207), &mut cold_buf).expect("cold paint");
+            let diff = warm_buf.iter().zip(&cold_buf).filter(|(a, b)| a != b).count();
+            assert_eq!(diff, 0, "{name}: warm vs cold GPU frame 207 differed in {diff} bytes");
+        };
+
+        check("rotated-248", 720, 400, &|frame| {
+            let mut list = DisplayList::new(SceneSize::new(720.0, 400.0), 1.0, Rgba::new(10, 12, 18, 255));
+            let val = ((frame * 76) / 207).min(76);
+            list.push(DisplayItem::Save);
+            let mut m = nsh_scene::display::Matrix::IDENTITY;
+            let a = (frame as f32 * 0.002).sin() * 0.05;
+            m.0[0] = a.cos();
+            m.0[1] = a.sin();
+            m.0[4] = -a.sin();
+            m.0[5] = a.cos();
+            list.push(DisplayItem::Concat(m));
+            list.push(make_text(&format!("{val}"), 248.0, 60.0, 40.0));
+            list.push(DisplayItem::Restore);
+            list
+        });
+
+        check("dpr2-248", 360, 200, &|frame| {
+            let mut list = DisplayList::new(SceneSize::new(360.0, 200.0), 2.0, Rgba::new(10, 12, 18, 255));
+            let val = ((frame * 76) / 207).min(76);
+            list.push(make_text(&format!("{val}"), 248.0, 10.0, 10.0));
+            list
+        });
     }
 }

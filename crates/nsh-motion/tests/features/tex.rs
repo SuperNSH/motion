@@ -130,7 +130,7 @@ fn a_formula_frame_is_bit_identical_when_rendered_again() {
 #[test]
 fn every_export_of_the_tex_module_is_in_the_reference_page() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let page = std::fs::read_to_string(root.join("skills/nsh-motion/reference/tex.md")).expect("the page");
+    let page = std::fs::read_to_string(root.join("skills/nsh-motion/reference/blocks.md")).expect("the page");
     let source = std::fs::read_to_string(root.join("tsx/tex.tsx")).expect("the module");
     for line in source.lines() {
         let Some(rest) = line.strip_prefix("export ") else { continue };

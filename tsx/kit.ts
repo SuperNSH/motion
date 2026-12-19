@@ -3,16 +3,11 @@ import { isLive } from "./host";
 
 const entries = new Map<string, () => unknown>();
 
-/** Asks the renderer for something only native code can answer; rejects in a live app, which has no renderer. */
 export async function kitCall<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
   if (isLive()) throw new Error(`${name} needs the renderer: it has no value in a live app`);
   return (await host.call("nsh-motion:kit", { fn: name, args })) as T;
 }
 
-/**
- * The answer to `kitCall` as an accessor. A render has it before it paints the frame that asked; a live app keeps
- * `fallback`. A question that fails ends the render. Read it in JSX. The same question is asked once.
- */
 export function useKit<T>(name: string, args: Record<string, unknown>, fallback: T): () => T {
   if (isLive()) return () => fallback;
   const key = JSON.stringify([name, args]);
@@ -32,4 +27,18 @@ export function useKit<T>(name: string, args: Record<string, unknown>, fallback:
     const answer = found();
     return answer === undefined ? fallback : (answer as T);
   };
+}
+
+export async function readGzipText(assetPath: string): Promise<string> {
+  if (typeof assetPath !== "string" || assetPath.length === 0) {
+    throw new Error(`readGzipText: assetPath must be a non-empty string, got ${JSON.stringify(assetPath)}`);
+  }
+  return kitCall<string>("read-gzip-text", { src: assetPath });
+}
+
+export function useGzipText(assetPath: string): () => string | null {
+  if (typeof assetPath !== "string" || assetPath.length === 0) {
+    throw new Error(`useGzipText: assetPath must be a non-empty string, got ${JSON.stringify(assetPath)}`);
+  }
+  return useKit<string | null>("read-gzip-text", { src: assetPath }, null);
 }

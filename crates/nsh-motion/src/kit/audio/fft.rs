@@ -3,10 +3,12 @@ use std::f32::consts::PI;
 pub(super) const SIZE: usize = 2048;
 pub(super) const BINS: usize = SIZE / 2 + 1;
 
+const HALF: usize = SIZE / 2;
+
 pub(super) struct Spectrum {
     window: Vec<f32>,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
+    twiddles: Vec<(f32, f32)>,
+    unpack: Vec<(f32, f32)>,
     reversed: Vec<usize>,
     re: Vec<f32>,
     im: Vec<f32>,
@@ -14,30 +16,36 @@ pub(super) struct Spectrum {
 
 impl Spectrum {
     pub(super) fn new() -> Self {
-        let bits = SIZE.trailing_zeros();
-        let turn = |k: usize| 2.0 * PI * k as f32 / SIZE as f32;
+        let bits = HALF.trailing_zeros();
+        let turn = |k: usize, size: usize| 2.0 * PI * k as f32 / size as f32;
+        let mut twiddles = Vec::with_capacity(HALF - 1);
+        let mut size = 2;
+        while size <= HALF {
+            twiddles.extend((0..size / 2).map(|k| (turn(k, size).cos(), turn(k, size).sin())));
+            size *= 2;
+        }
         Self {
-            window: (0..SIZE).map(|n| 0.5 - 0.5 * turn(n).cos()).collect(),
-            cos: (0..SIZE / 2).map(|k| turn(k).cos()).collect(),
-            sin: (0..SIZE / 2).map(|k| turn(k).sin()).collect(),
-            reversed: (0..SIZE).map(|n| n.reverse_bits() >> (usize::BITS - bits)).collect(),
-            re: vec![0.0; SIZE],
-            im: vec![0.0; SIZE],
+            window: (0..SIZE).map(|n| 0.5 - 0.5 * turn(n, SIZE).cos()).collect(),
+            twiddles,
+            unpack: (0..=HALF).map(|k| (turn(k, SIZE).cos(), turn(k, SIZE).sin())).collect(),
+            reversed: (0..HALF).map(|n| n.reverse_bits() >> (usize::BITS - bits)).collect(),
+            re: vec![0.0; HALF],
+            im: vec![0.0; HALF],
         }
     }
 
     pub(super) fn amplitudes(&mut self, samples: &[f32], out: &mut [f32]) {
+        let sample = |n: usize| samples.get(n).copied().unwrap_or(0.0);
         for (n, &position) in self.reversed.iter().enumerate() {
-            self.re[position] = samples.get(n).copied().unwrap_or(0.0) * self.window[n];
+            self.re[position] = sample(2 * n) * self.window[2 * n];
+            self.im[position] = sample(2 * n + 1) * self.window[2 * n + 1];
         }
-        self.im.fill(0.0);
         let mut size = 2;
-        while size <= SIZE {
+        while size <= HALF {
             let half = size / 2;
-            let stride = SIZE / size;
-            for start in (0..SIZE).step_by(size) {
-                for k in 0..half {
-                    let (cos, sin) = (self.cos[k * stride], self.sin[k * stride]);
+            let twiddles = &self.twiddles[half - 1..size - 1];
+            for start in (0..HALF).step_by(size) {
+                for (k, &(cos, sin)) in twiddles.iter().enumerate() {
                     let (a, b) = (start + k, start + k + half);
                     let real = self.re[b] * cos + self.im[b] * sin;
                     let imaginary = self.im[b] * cos - self.re[b] * sin;
@@ -51,7 +59,14 @@ impl Spectrum {
         }
         let scale = 4.0 / SIZE as f32;
         for (bin, slot) in out.iter_mut().take(BINS).enumerate() {
-            *slot = self.re[bin].hypot(self.im[bin]) * scale;
+            let (front, back) = (bin % HALF, (HALF - bin) % HALF);
+            let (zr, zi, cr, ci) = (self.re[front], self.im[front], self.re[back], -self.im[back]);
+            let (even_re, even_im) = (0.5 * (zr + cr), 0.5 * (zi + ci));
+            let (odd_re, odd_im) = (0.5 * (zi - ci), -0.5 * (zr - cr));
+            let (cos, sin) = self.unpack[bin];
+            let real = even_re + cos * odd_re + sin * odd_im;
+            let imaginary = even_im + cos * odd_im - sin * odd_re;
+            *slot = real.hypot(imaginary) * scale;
         }
     }
 }

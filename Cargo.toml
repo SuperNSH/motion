@@ -14,16 +14,17 @@ repository = "https://github.com/SuperNSH/motion"
 [workspace.dependencies]
 # why: vendored until rust-skia#1405 and #1406 are released; see docs/plans/upstream-switches.md.
 skia-safe = { package = "nsh-skia-safe", version = "=0.158.0", features = ["textlayout", "svg", "webp"] }
-# why: pinned to a main commit with longbridge/nsh#5775 (wgpu 30) until it ships on crates.io; see docs/plans/upstream-switches.md.
-nsh-base = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-bundler = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-core = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73", features = ["svg"] }
-nsh-engine = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-gpu = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-js = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-webgpu = { git = "https://github.com/SuperNSH/webgpu", rev = "568900e", default-features = false }
+# why: exact, so a newer NSH does not change the build; nsh-webgpu's requirement must accept this version (docs/plans/upstream-switches.md).
+nsh-base = { version = "=0.10.1" }
+nsh-bundler = { version = "=0.10.1" }
+nsh-core = { version = "=0.10.1", features = ["svg"] }
+nsh-engine = { version = "=0.10.1" }
+nsh-gpu = { version = "=0.10.1" }
+nsh-js = { version = "=0.10.1" }
+nsh-webgpu = { git = "https://github.com/SuperNSH/webgpu", rev = "0d21e254b0f0e5d2b3b2034464aa11958d07ff73", default-features = false }
 base64 = "0.22"
 blake3 = "1"
+flate2 = "1"
 ctrlc = { version = "3", features = ["termination"] }
 log = "0.4"
 libc = "0.2"
@@ -39,6 +40,7 @@ block2 = { version = "0.6", default-features = false }
 objc2 = "0.6"
 objc2-av-foundation = { version = "0.3", default-features = false }
 objc2-avf-audio = { version = "0.3", default-features = false }
+objc2-core-audio-types = { version = "0.3", default-features = false }
 objc2-core-foundation = { version = "0.3", default-features = false }
 objc2-core-media = { version = "0.3", default-features = false }
 objc2-core-video = { version = "0.3", default-features = false }
@@ -66,10 +68,6 @@ rustc-hash = "2"
 mimalloc = { version = "0.1.52", default-features = false }
 bytemuck = "1"
 
-# why: nsh-webgpu asks crates.io for nsh-core 0.9.0; this keeps one copy, the pinned commit's.
-[patch.crates-io]
-nsh-core = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-macros = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"

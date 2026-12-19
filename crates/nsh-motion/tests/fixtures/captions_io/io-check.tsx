@@ -1,5 +1,5 @@
 import { mount, Text } from "nsh";
-import { AbsoluteFill, Composition } from "nsh-motion";
+import { AbsoluteFill, captionPages, Composition } from "nsh-motion";
 
 import {
   captionsFromElevenLabs,
@@ -139,6 +139,66 @@ throwsWith("serializeVtt rejects an arrow in the text", "must not contain", () =
 throwsWith("serializeSrt names a cue whose text is not a string", "needs text as a string", () =>
   serializeSrt([{ startMs: 0, endMs: 1000, text: 5 } as unknown as CaptionCue]),
 );
+
+equal(
+  "whisper keeps word probability as confidence and the segment speaker",
+  captionsFromWhisper({
+    segments: [{ start: 0, end: 1, text: " hi", speaker: "A", words: [{ word: " hi", start: 0, end: 0.4, probability: 0.9 }] }],
+  }),
+  [{ text: "hi", startMs: 0, endMs: 400, confidence: 0.9, speaker: "A" }],
+);
+equal(
+  "whisper words keep their own speaker, metadata and spaceBefore",
+  captionsFromWhisper({ words: [{ word: "n't", start: 0, end: 0.2, speaker: "B", spaceBefore: false, metadata: { id: 7 } }] }),
+  [{ text: "n't", startMs: 0, endMs: 200, speaker: "B", metadata: { id: 7 }, spaceBefore: false }],
+);
+equal(
+  "openai words keep an explicit confidence",
+  captionsFromOpenAi({ words: [{ word: "Hey", start: 0, end: 0.5, confidence: 0.5 }] }),
+  [{ text: "Hey", startMs: 0, endMs: 500, confidence: 0.5 }],
+);
+equal(
+  "elevenlabs speaker_id is the speaker and logprob gives the confidence",
+  captionsFromElevenLabs({ words: [{ text: "Yo", start: 0, end: 0.3, type: "word", speaker_id: "speaker_1", logprob: 0 }] }),
+  [{ text: "Yo", startMs: 0, endMs: 300, confidence: 1, speaker: "speaker_1" }],
+);
+equal(
+  "a word split in two gives its fields to both and its spaceBefore to the first",
+  captionsFromWhisper({ words: [{ word: "你好", start: 0, end: 0.2, speaker: "A", spaceBefore: true }] }),
+  [
+    { text: "你", startMs: 0, endMs: 100, speaker: "A", spaceBefore: true },
+    { text: "好", startMs: 100, endMs: 200, speaker: "A" },
+  ],
+);
+equal(
+  "null metadata, spaceBefore, confidence and speaker are absent",
+  captionsFromWhisper({ words: [{ word: "hi", start: 0, end: 0.2, metadata: null, spaceBefore: null, confidence: null, speaker: null }] }),
+  [{ text: "hi", startMs: 0, endMs: 200 }],
+);
+equal(
+  "a segment with null words shares its text over its time",
+  captionsFromWhisper({ segments: [{ start: 0, end: 1, text: " hi there", words: null }] }),
+  [{ text: "hi", startMs: 0, endMs: 286 }, { text: "there", startMs: 286, endMs: 1000 }],
+);
+throwsWith("a confidence outside 0 to 1 names the word", "captionsFromOpenAi: words[0].confidence must be a number from 0 to 1", () =>
+  captionsFromOpenAi({ words: [{ word: "a", start: 0, end: 1, confidence: 2 }] }),
+);
+const spoken = (text: string, startMs: number, speaker: string) => ({ ...word(text, startMs, startMs + 100), speaker });
+equal("a cue breaks where the speaker changes and keeps the speaker", chunkCaptions([spoken("hi", 0, "A"), spoken("there", 100, "A"), spoken("yo", 200, "B")]), [
+  { startMs: 0, endMs: 200, text: "hi there", speaker: "A" },
+  { startMs: 200, endMs: 300, text: "yo", speaker: "B" },
+]);
+equal(
+  "spaceBefore false glues a word to the one before it",
+  chunkCaptions([word("do", 0, 100), { ...word("n't", 100, 200), spaceBefore: false }, { ...word("你", 200, 300), spaceBefore: true }]),
+  [{ startMs: 0, endMs: 300, text: "don't 你" }],
+);
+equal(
+  "a word glued by spaceBefore does not count toward maxWords",
+  captionPages([word("a", 0, 100), { ...word("b", 100, 200), spaceBefore: false }, word("c", 200, 300), word("d", 300, 400), word("e", 400, 500)], { maxWords: 4 }).length,
+  1,
+);
+equal("srt round trips keep speaker-free cues", serializeSrt([{ startMs: 0, endMs: 1000, text: "x", speaker: "A" }]), "1\n00:00:00,000 --> 00:00:01,000\nx\n");
 
 function Scene() {
   return (

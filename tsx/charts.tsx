@@ -1,8 +1,9 @@
-import { Canvas } from "nsh";
+import { Canvas, computed, OffscreenCanvas } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
-import { FrameContext } from "./host";
+import { FrameContext, isAudioPass } from "./host";
+import { ambientStyle, isStylePreset, toChartTheme, type CustomChartPalette, type StylePreset } from "./styles";
 
-export type ChartTheme = "light" | "dark";
+export type ChartTheme = "light" | "dark" | StylePreset | CustomChartPalette;
 export type ChartProgress = number | (() => number);
 export type NumberFormat = {
   decimals?: number;
@@ -36,6 +37,8 @@ type ValueScale = { domain: Range | undefined; values: number[]; includeZero: bo
 type LegendEntry = { name: string; color: string };
 type Chrome = { title: string; subtitle: string; caption: string; legend: LegendEntry[] };
 type Ink = {
+  light: boolean;
+  font: string;
   primary: string;
   secondary: string;
   grid: string;
@@ -92,8 +95,10 @@ const RAMP = [
   "#0f4a96",
   "#0e3d7e",
 ];
-const INKS: Record<ChartTheme, Ink> = {
+const INKS: Record<"light" | "dark", Ink> = {
   light: {
+    light: true,
+    font: FONT,
     primary: "#191919",
     secondary: "#666666",
     grid: "#e7e7e7",
@@ -105,6 +110,8 @@ const INKS: Record<ChartTheme, Ink> = {
     positive: "#ec4647",
   },
   dark: {
+    light: false,
+    font: FONT,
     primary: "#efefef",
     secondary: "#9c9c9c",
     grid: "#303030",
@@ -160,12 +167,48 @@ function sizeOf(name: string, prop: string, value: number | undefined, fallback:
   return size;
 }
 
+let painting: { ambient: StylePreset | null } | null = null;
+let chartFont = FONT;
+const customInks = new WeakMap<object, Ink>();
+
 function inkOf(name: string, theme: ChartTheme | undefined): Ink {
-  const value = theme ?? "dark";
-  if (value !== "light" && value !== "dark") {
-    fail(name, 'theme must be "light" or "dark", not ' + JSON.stringify(value));
+  const value = theme ?? (painting === null ? ambientStyle() : painting.ambient) ?? "dark";
+  const ink = value === "light" || value === "dark" ? INKS[value] : customInk(name, value);
+  chartFont = ink.font;
+  return ink;
+}
+
+function customInk(name: string, value: unknown): Ink {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    fail(name, 'theme must be "light", "dark", a style preset or a chart palette, not ' + JSON.stringify(value));
   }
-  return INKS[value];
+  const known = customInks.get(value);
+  if (known !== undefined) return known;
+  const palette: CustomChartPalette = isStylePreset(value) ? toChartTheme(value) : (value as CustomChartPalette);
+  const mode = palette.mode ?? "dark";
+  if (mode !== "light" && mode !== "dark") fail(name, 'theme.mode must be "light" or "dark", not ' + JSON.stringify(mode));
+  const base = INKS[mode];
+  const color = (field: keyof Omit<Ink, "light" | "font" | "categorical">) =>
+    palette[field] === undefined ? base[field] : hexOf(name, "theme." + field, palette[field] as string);
+  const categorical = palette.categorical ?? base.categorical;
+  if (!Array.isArray(categorical) || categorical.length === 0) fail(name, "theme.categorical must list at least one #rrggbb color");
+  const font = palette.fontFamily ?? base.font;
+  if (typeof font !== "string" || font.trim() === "") fail(name, "theme.fontFamily must be a font family name");
+  const ink: Ink = {
+    light: mode === "light",
+    font,
+    primary: color("primary"),
+    secondary: color("secondary"),
+    grid: color("grid"),
+    axis: color("axis"),
+    surface: color("surface"),
+    neutral: color("neutral"),
+    categorical: categorical.map((entry, at) => hexOf(name, "theme.categorical[" + at + "]", entry)),
+    negative: color("negative"),
+    positive: color("positive"),
+  };
+  customInks.set(value, ink);
+  return ink;
 }
 
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
@@ -198,17 +241,42 @@ function checkedProgress(name: string, value: unknown): number {
 
 function progressOf(name: string, read: () => ChartProgress | undefined, frames: () => number): () => number {
   const frame = FrameContext().frame;
-  return () => {
+  return computed(() => {
     const input = read();
     if (input === undefined) return easeOut(clamp01(frame() / frames()));
     if (typeof input === "number") return checkedProgress(name, input);
     if (typeof input !== "function") fail(name, "progress must be a number or an accessor, not " + String(input));
     return checkedProgress(name, input());
-  };
+  });
 }
 
 function chartCanvas(width: number, height: number, paint: (cx: CanvasRenderingContext2D, box: Box) => void) {
-  return <Canvas style={{ width, height }} draw={(cx: CanvasRenderingContext2D) => paint(cx, { width, height })} />;
+  if (isAudioPass()) return null;
+  const ambient = ambientStyle();
+  const draw = (cx: CanvasRenderingContext2D) => {
+    const outer = painting;
+    painting = { ambient };
+    chartFont = FONT;
+    try {
+      paint(cx, { width, height });
+    } finally {
+      painting = outer;
+    }
+  };
+  return <Canvas style={{ width, height }} draw={draw} />;
+}
+
+let measuring: CanvasRenderingContext2D | null = null;
+
+// why: nsh's computed runs once at creation, before any Canvas context exists; OffscreenCanvas shares the text engine.
+function layoutCache<T extends { ink: Ink }>(box: Box, build: (cx: CanvasRenderingContext2D, box: Box) => T): () => T {
+  if (isAudioPass()) return () => null as unknown as T;
+  const value = computed(() => build((measuring ??= new OffscreenCanvas(1, 1).getContext("2d")), box));
+  return () => {
+    const layout = value();
+    chartFont = layout.ink.font;
+    return layout;
+  };
 }
 
 function hexRgb(hex: string): [number, number, number] {
@@ -245,7 +313,7 @@ function inkOnFill(color: string): string {
 }
 
 function measure(cx: CanvasRenderingContext2D, value: string, size: number, weight = 400): number {
-  cx.font = weight + " " + size + "px " + FONT;
+  cx.font = weight + " " + size + "px " + chartFont;
   return cx.measureText(value).width;
 }
 
@@ -256,7 +324,7 @@ function widestOf(cx: CanvasRenderingContext2D, values: string[], size: number):
 }
 
 function drawText(cx: CanvasRenderingContext2D, value: string, x: number, y: number, style: TextStyle): void {
-  cx.font = (style.weight ?? 400) + " " + style.size + "px " + FONT;
+  cx.font = (style.weight ?? 400) + " " + style.size + "px " + chartFont;
   cx.fillStyle = style.color;
   cx.globalAlpha = style.alpha ?? 1;
   cx.textAlign = style.align ?? "left";
@@ -451,6 +519,67 @@ function checkRect(name: string, rect: Rect, box: Box): void {
   }
 }
 
+type ChartMetrics = {
+  pad: number;
+  title: number;
+  subtitle: number;
+  label: number;
+  tick: number;
+  value: number;
+  caption: number;
+  legend: number;
+  legendRow: number;
+  legendGap: number;
+  chromeBottomGap: number;
+  categoryLine: number;
+  categoryLines: number;
+  endLabelRoom: number;
+  barValueRoom: number;
+  tickGap: number;
+};
+
+const DEFAULT_METRICS: ChartMetrics = {
+  pad: PAD,
+  title: TITLE_SIZE,
+  subtitle: SUBTITLE_SIZE,
+  label: LABEL_SIZE,
+  tick: TICK_SIZE,
+  value: VALUE_SIZE,
+  caption: CAPTION_SIZE,
+  legend: LEGEND_SIZE,
+  legendRow: 30,
+  legendGap: 16,
+  chromeBottomGap: 12,
+  categoryLine: CATEGORY_LINE,
+  categoryLines: CATEGORY_LINES,
+  endLabelRoom: 200,
+  barValueRoom: 90,
+  tickGap: 16,
+};
+
+function metricsOf(box: Box): ChartMetrics {
+  if (box.width >= 500 && box.height >= 320) return DEFAULT_METRICS;
+  const s = Math.max(0.55, Math.min(1, box.width / 520, box.height / 340));
+  return {
+    pad: Math.max(12, Math.round(PAD * s * 0.55)),
+    title: Math.max(14, Math.round(TITLE_SIZE * s * 0.78)),
+    subtitle: Math.max(12, Math.round(SUBTITLE_SIZE * s * 0.8)),
+    label: Math.max(12, Math.round(LABEL_SIZE * s * 0.78)),
+    tick: Math.max(11, Math.round(TICK_SIZE * s * 0.78)),
+    value: Math.max(11, Math.round(VALUE_SIZE * s * 0.78)),
+    caption: Math.max(11, Math.round(CAPTION_SIZE * s * 0.8)),
+    legend: Math.max(11, Math.round(LEGEND_SIZE * s * 0.78)),
+    legendRow: Math.max(18, Math.round(30 * s * 0.72)),
+    legendGap: Math.max(6, Math.round(16 * s * 0.55)),
+    chromeBottomGap: Math.max(4, Math.round(12 * s * 0.55)),
+    categoryLine: Math.max(14, Math.round(CATEGORY_LINE * s * 0.75)),
+    categoryLines: box.height < 320 ? 1 : CATEGORY_LINES,
+    endLabelRoom: box.width < 500 ? Math.min(96, Math.round(box.width * 0.22)) : 200,
+    barValueRoom: box.width < 500 ? Math.min(54, Math.round(box.width * 0.14)) : 90,
+    tickGap: Math.max(8, Math.round(16 * s * 0.7)),
+  };
+}
+
 function drawLegend(
   cx: CanvasRenderingContext2D,
   ink: Ink,
@@ -458,16 +587,18 @@ function drawLegend(
   x: number,
   y: number,
   maxWidth: number,
+  m: ChartMetrics = DEFAULT_METRICS,
 ): number {
-  const swatch = 14;
-  const swatchGap = 8;
-  const itemGap = 28;
-  const row = 30;
+  const compact = m !== DEFAULT_METRICS;
+  const swatch = compact ? 10 : 14;
+  const swatchGap = compact ? 6 : 8;
+  const itemGap = compact ? 16 : 28;
+  const row = m.legendRow;
   let cursor = x;
   let line = 0;
   for (const entry of entries) {
-    const label = fitText(cx, entry.name, maxWidth, LEGEND_SIZE);
-    const width = swatch + swatchGap + measure(cx, label, LEGEND_SIZE);
+    const label = fitText(cx, entry.name, maxWidth, m.legend);
+    const width = swatch + swatchGap + measure(cx, label, m.legend);
     if (cursor > x && cursor + width > x + maxWidth) {
       line += 1;
       cursor = x;
@@ -479,7 +610,7 @@ function drawLegend(
     cx.roundRect(cursor, middle - swatch / 2, swatch, swatch, RADIUS);
     cx.fill();
     drawText(cx, label, cursor + swatch + swatchGap, middle, {
-      size: LEGEND_SIZE,
+      size: m.legend,
       color: ink.secondary,
       baseline: "middle",
     });
@@ -488,37 +619,38 @@ function drawLegend(
   return (line + 1) * row;
 }
 
-function drawChrome(cx: CanvasRenderingContext2D, box: Box, ink: Ink, chrome: Chrome): Range {
-  const width = box.width - 2 * PAD;
-  let top = PAD;
+function drawChrome(cx: CanvasRenderingContext2D, box: Box, ink: Ink, chrome: Chrome, m: ChartMetrics = DEFAULT_METRICS): Range {
+  const pad = m.pad;
+  const width = box.width - 2 * pad;
+  let top = pad;
   if (chrome.title !== "") {
-    drawText(cx, fitText(cx, chrome.title, width, TITLE_SIZE, 600), PAD, top, {
-      size: TITLE_SIZE,
+    drawText(cx, fitText(cx, chrome.title, width, m.title, 600), pad, top, {
+      size: m.title,
       weight: 600,
       color: ink.primary,
       baseline: "top",
     });
-    top += TITLE_SIZE + 10;
+    top += m.title + (m === DEFAULT_METRICS ? 10 : 6);
   }
   if (chrome.subtitle !== "") {
-    drawText(cx, fitText(cx, chrome.subtitle, width, SUBTITLE_SIZE), PAD, top, {
-      size: SUBTITLE_SIZE,
+    drawText(cx, fitText(cx, chrome.subtitle, width, m.subtitle), pad, top, {
+      size: m.subtitle,
       color: ink.secondary,
       baseline: "top",
     });
-    top += SUBTITLE_SIZE + 12;
+    top += m.subtitle + (m === DEFAULT_METRICS ? 12 : 6);
   }
-  if (chrome.legend.length > 0) top += drawLegend(cx, ink, chrome.legend, PAD, top, width) + 16;
-  let bottom = box.height - PAD;
+  if (chrome.legend.length > 0) top += drawLegend(cx, ink, chrome.legend, pad, top, width, m) + m.legendGap;
+  let bottom = box.height - pad;
   if (chrome.caption !== "") {
-    drawText(cx, fitText(cx, chrome.caption, width, CAPTION_SIZE), PAD, box.height - PAD - CAPTION_SIZE, {
-      size: CAPTION_SIZE,
+    drawText(cx, fitText(cx, chrome.caption, width, m.caption), pad, box.height - pad - m.caption, {
+      size: m.caption,
       color: ink.secondary,
       baseline: "top",
     });
-    bottom -= CAPTION_SIZE + 14;
+    bottom -= m.caption + (m === DEFAULT_METRICS ? 14 : 8);
   }
-  return [top + 12, bottom];
+  return [top + m.chromeBottomGap, bottom];
 }
 
 function ticksOf(name: string, scale: ValueScale, count: number): Ticks {
@@ -526,8 +658,8 @@ function ticksOf(name: string, scale: ValueScale, count: number): Ticks {
   return autoTicks(scale.values, scale.includeZero, count);
 }
 
-function ticksFittingHeight(name: string, scale: ValueScale, plotHeight: number): Ticks {
-  const intervals = plotHeight / (TICK_SIZE * 2.2);
+function ticksFittingHeight(name: string, scale: ValueScale, plotHeight: number, tickSize: number = TICK_SIZE): Ticks {
+  const intervals = plotHeight / (tickSize * 2.2);
   let count = 7;
   let ticks = ticksOf(name, scale, count);
   while (count > 1 && ticks.values.length - 1 > intervals) {
@@ -673,6 +805,7 @@ function gridX(
   at: (value: number) => number,
   rect: Rect,
   format: NumberFormat | undefined,
+  tickSize: number = TICK_SIZE,
 ): void {
   cx.save();
   for (const tick of ticks.values) {
@@ -684,7 +817,7 @@ function gridX(
     cx.lineTo(at(tick), rect.bottom);
     cx.stroke();
     drawText(cx, tickText(tick, ticks, format), at(tick), rect.bottom + 12, {
-      size: TICK_SIZE,
+      size: tickSize,
       color: ink.secondary,
       align: "center",
       baseline: "top",
@@ -701,6 +834,7 @@ function gridY(
   at: (value: number) => number,
   rect: Rect,
   format: NumberFormat | undefined,
+  tickSize: number = TICK_SIZE,
 ): void {
   cx.save();
   for (const tick of ticks.values) {
@@ -712,7 +846,7 @@ function gridY(
     cx.lineTo(rect.right, at(tick));
     cx.stroke();
     drawText(cx, tickText(tick, ticks, format), rect.left - 12, at(tick), {
-      size: TICK_SIZE,
+      size: tickSize,
       color: ink.secondary,
       align: "right",
       baseline: "middle",
@@ -916,29 +1050,30 @@ function barModel(props: BarChartProps): BarModel {
 
 function paintBars(cx: CanvasRenderingContext2D, box: Box, model: BarModel, progress: number): void {
   const { ink, series, categories, format, horizontal, stacked } = model;
-  const header = drawChrome(cx, box, ink, model.chrome);
+  const m = metricsOf(box);
+  const header = drawChrome(cx, box, ink, model.chrome, m);
   const count = categories.length;
-  const categoryWidth = horizontal ? Math.min(box.width * 0.3, widestOf(cx, categories, LABEL_SIZE) + 4) : 0;
+  const categoryWidth = horizontal ? Math.min(box.width * 0.3, widestOf(cx, categories, m.label) + 4) : 0;
   const negativeRoom = model.valueLabels && series.some((item) => item.values.some((value) => value < 0))
-    ? VALUE_SIZE + 12
+    ? m.value + 12
     : 0;
   const plotTop = header[0];
-  const plotBottom = horizontal ? header[1] - 36 : header[1] - CATEGORY_LINES * CATEGORY_LINE - 8 - negativeRoom;
-  const categoryRight = PAD + categoryWidth;
-  const valueRight = box.width - PAD - 90;
+  const plotBottom = horizontal ? header[1] - (m.tick + 18) : header[1] - m.categoryLines * m.categoryLine - 8 - negativeRoom;
+  const categoryRight = m.pad + categoryWidth;
+  const valueRight = box.width - m.pad - m.barValueRoom;
   const valueTicks = (reserve: number) =>
-    fitTicks(cx, (n) => ticksOf(model.name, model.scale, n), 7, valueRight - categoryRight - 16 - reserve, format);
+    fitTicks(cx, (n) => ticksOf(model.name, model.scale, n), 7, valueRight - categoryRight - m.tickGap - reserve, format);
   const negativeReserve = (ticks: Ticks) =>
-    model.valueLabels && ticks.min < 0 ? measure(cx, tickText(ticks.min, ticks, format), VALUE_SIZE) + 8 : 0;
+    model.valueLabels && ticks.min < 0 ? measure(cx, tickText(ticks.min, ticks, format), m.value) + 8 : 0;
   const ticks = horizontal
     ? valueTicks(negativeReserve(valueTicks(0)))
-    : ticksFittingHeight(model.name, model.scale, plotBottom - plotTop);
+    : ticksFittingHeight(model.name, model.scale, plotBottom - plotTop, m.tick);
   const rect: Rect = horizontal
-    ? { left: categoryRight + 16 + negativeReserve(ticks), top: plotTop, right: valueRight, bottom: plotBottom }
+    ? { left: categoryRight + m.tickGap + negativeReserve(ticks), top: plotTop, right: valueRight, bottom: plotBottom }
     : {
-      left: PAD + widestOf(cx, ticks.values.map((value) => tickText(value, ticks, format)), TICK_SIZE) + 16,
+      left: m.pad + widestOf(cx, ticks.values.map((value) => tickText(value, ticks, format)), m.tick) + m.tickGap,
       top: plotTop,
-      right: box.width - PAD,
+      right: box.width - m.pad,
       bottom: plotBottom,
     };
   checkRect(model.name, rect, box);
@@ -949,22 +1084,22 @@ function paintBars(cx: CanvasRenderingContext2D, box: Box, model: BarModel, prog
   const slot = (c: number) => (horizontal ? rect.top : rect.left) + (c + 0.5) * band;
   const thickness = stacked ? Math.min(band * 0.64, 160) : Math.min(band * 0.72, 120);
   const gridPaint = horizontal ? gridX : gridY;
-  gridPaint(cx, ink, ticks, toPixel, rect, format);
+  gridPaint(cx, ink, ticks, toPixel, rect, format, m.tick);
   const labels: (() => void)[] = [];
   const labelBoxes: Rect[] = [];
   const labelAt = (value: number, end: number, center: number, alpha: number) => {
     const above = value >= 0;
     const label = tickText(value, ticks, format);
-    const width = measure(cx, label, VALUE_SIZE);
+    const width = measure(cx, label, m.value);
     const box: Rect = horizontal
       ? above
-        ? { left: end + 8, right: end + 8 + width, top: center - VALUE_SIZE / 2, bottom: center + VALUE_SIZE / 2 }
-        : { left: end - 8 - width, right: end - 8, top: center - VALUE_SIZE / 2, bottom: center + VALUE_SIZE / 2 }
+        ? { left: end + 8, right: end + 8 + width, top: center - m.value / 2, bottom: center + m.value / 2 }
+        : { left: end - 8 - width, right: end - 8, top: center - m.value / 2, bottom: center + m.value / 2 }
       : above
-      ? { left: center - width / 2, right: center + width / 2, top: end - 8 - VALUE_SIZE, bottom: end - 8 }
-      : { left: center - width / 2, right: center + width / 2, top: end + 8, bottom: end + 8 + VALUE_SIZE };
+      ? { left: center - width / 2, right: center + width / 2, top: end - 8 - m.value, bottom: end - 8 }
+      : { left: center - width / 2, right: center + width / 2, top: end + 8, bottom: end + 8 + m.value };
     if (!claimLabel(labelBoxes, box)) return;
-    const style: TextStyle = { size: VALUE_SIZE, color: ink.primary, baseline: "middle", tabular: true, alpha };
+    const style: TextStyle = { size: m.value, color: ink.primary, baseline: "middle", tabular: true, alpha };
     if (horizontal) drawText(cx, label, end + (above ? 8 : -8), center, { ...style, align: above ? "left" : "right" });
     else {
       drawText(cx, label, center, end + (above ? -8 : 8), {
@@ -1044,18 +1179,18 @@ function paintBars(cx: CanvasRenderingContext2D, box: Box, model: BarModel, prog
   cx.restore();
   const stride = strideFor(count, (candidate) =>
     horizontal
-      ? candidate * band >= LABEL_SIZE + 6
-      : labelIndices(count, candidate).every((c) => lineCountOf(cx, categories[c], candidate * band - 8, LABEL_SIZE) <= CATEGORY_LINES));
+      ? candidate * band >= m.label + 6
+      : labelIndices(count, candidate).every((c) => lineCountOf(cx, categories[c], candidate * band - 8, m.label) <= m.categoryLines));
   const shown = labelIndices(count, stride);
   if (horizontal) {
     shown.forEach((c) => {
       const center = slot(c);
-      const width = measure(cx, fitText(cx, categories[c], categoryWidth, LABEL_SIZE), LABEL_SIZE);
+      const width = measure(cx, fitText(cx, categories[c], categoryWidth, m.label), m.label);
       labelBoxes.push({
         left: categoryRight - width,
         right: categoryRight,
-        top: center - LABEL_SIZE / 2,
-        bottom: center + LABEL_SIZE / 2,
+        top: center - m.label / 2,
+        bottom: center + m.label / 2,
       });
     });
   }
@@ -1072,16 +1207,16 @@ function paintBars(cx: CanvasRenderingContext2D, box: Box, model: BarModel, prog
   shown.forEach((c) => {
     const center = slot(c);
     if (horizontal) {
-      drawText(cx, fitText(cx, categories[c], categoryWidth, LABEL_SIZE), categoryRight, center, {
-        size: LABEL_SIZE,
+      drawText(cx, fitText(cx, categories[c], categoryWidth, m.label), categoryRight, center, {
+        size: m.label,
         color: ink.primary,
         align: "right",
         baseline: "middle",
       });
     } else {
-      wrapText(cx, categories[c], stride * band - 8, LABEL_SIZE, CATEGORY_LINES).forEach((line, at) => {
-        drawText(cx, line, center, rect.bottom + 10 + negativeRoom + at * CATEGORY_LINE, {
-          size: LABEL_SIZE,
+      wrapText(cx, categories[c], stride * band - 8, m.label, m.categoryLines).forEach((line, at) => {
+        drawText(cx, line, center, rect.bottom + 10 + negativeRoom + at * m.categoryLine, {
+          size: m.label,
           color: ink.primary,
           align: "center",
           baseline: "top",
@@ -1114,7 +1249,8 @@ export function BarChart(props: BarChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => paintBars(cx, box, barModel(props), progress()));
+  const layout = layoutCache({ width, height }, () => barModel(props));
+  return chartCanvas(width, height, (cx, box) => paintBars(cx, box, layout(), progress()));
 }
 
 export type LineChartProps = ChartBaseProps & {
@@ -1178,16 +1314,17 @@ function lineModel(name: string, props: LineChartProps, area: boolean, stacked: 
 
 function paintLines(cx: CanvasRenderingContext2D, box: Box, model: LineModel, progress: number): void {
   const { ink, series, categories, format, area, stacked, smooth } = model;
-  const header = drawChrome(cx, box, ink, model.chrome);
+  const m = metricsOf(box);
+  const header = drawChrome(cx, box, ink, model.chrome, m);
   const count = categories.length;
-  const plotBottom = header[1] - CATEGORY_LINES * CATEGORY_LINE - 8;
-  const ticks = ticksFittingHeight(model.name, model.scale, plotBottom - header[0]);
-  const tickRoom = widestOf(cx, ticks.values.map((value) => tickText(value, ticks, format)), TICK_SIZE);
-  const rightRoom = model.endLabels ? 200 : 0;
+  const plotBottom = header[1] - m.categoryLines * m.categoryLine - 8;
+  const ticks = ticksFittingHeight(model.name, model.scale, plotBottom - header[0], m.tick);
+  const tickRoom = widestOf(cx, ticks.values.map((value) => tickText(value, ticks, format)), m.tick);
+  const rightRoom = model.endLabels ? m.endLabelRoom : 0;
   const rect: Rect = {
-    left: PAD + tickRoom + 16,
+    left: m.pad + tickRoom + m.tickGap,
     top: header[0],
-    right: box.width - PAD - rightRoom,
+    right: box.width - m.pad - rightRoom,
     bottom: plotBottom,
   };
   checkRect(model.name, rect, box);
@@ -1196,7 +1333,7 @@ function paintLines(cx: CanvasRenderingContext2D, box: Box, model: LineModel, pr
     c: number,
   ) => (count > 1 ? rect.left + (c / (count - 1)) * (rect.right - rect.left) : (rect.left + rect.right) / 2);
   const band = count > 1 ? (rect.right - rect.left) / (count - 1) : rect.right - rect.left;
-  gridY(cx, ink, ticks, toY, rect, format);
+  gridY(cx, ink, ticks, toY, rect, format, m.tick);
   const cumulative = cumulativeOf(series, count);
   const lines: (Point | null)[][] = series.map((item, s) => {
     const values = stacked ? cumulative.upper[s] : item.values;
@@ -1243,12 +1380,12 @@ function paintLines(cx: CanvasRenderingContext2D, box: Box, model: LineModel, pr
         const value = series[s].values[entry.c];
         const above = s % 2 === 0;
         const text = tickText(value, ticks, format);
-        const width = measure(cx, text, VALUE_SIZE);
-        const top = above ? point.y - 14 - VALUE_SIZE : point.y + 14;
-        const box: Rect = { left: point.x - width / 2, right: point.x + width / 2, top, bottom: top + VALUE_SIZE };
+        const width = measure(cx, text, m.value);
+        const top = above ? point.y - 14 - m.value : point.y + 14;
+        const box: Rect = { left: point.x - width / 2, right: point.x + width / 2, top, bottom: top + m.value };
         if (!claimLabel(labelBoxes, box)) return;
         drawText(cx, text, point.x, above ? point.y - 14 : point.y + 14, {
-          size: VALUE_SIZE,
+          size: m.value,
           color: ink.primary,
           align: "center",
           baseline: above ? "bottom" : "top",
@@ -1261,12 +1398,13 @@ function paintLines(cx: CanvasRenderingContext2D, box: Box, model: LineModel, pr
     const ends = series.flatMap((item, s) => {
       const finite = lines[s].filter((point): point is Point => point !== null);
       const last = finite[finite.length - 1];
-      return last === undefined ? [] : [{ name: item.name, x: last.x + 16, y: last.y }];
+      return last === undefined ? [] : [{ name: item.name, x: last.x + (m === DEFAULT_METRICS ? 16 : 8), y: last.y }];
     });
-    const ys = stackedYs(ends.map((end) => end.y), LABEL_SIZE + 6);
+    const ys = stackedYs(ends.map((end) => end.y), m.label + 6);
+    const maxEndWidth = m === DEFAULT_METRICS ? 160 : Math.max(32, m.endLabelRoom - 12);
     ends.forEach((end, at) => {
-      drawText(cx, fitText(cx, end.name, 160, LABEL_SIZE), end.x, ys[at], {
-        size: LABEL_SIZE,
+      drawText(cx, fitText(cx, end.name, maxEndWidth, m.label), end.x, ys[at], {
+        size: m.label,
         color: ink.primary,
         baseline: "middle",
         alpha: progress,
@@ -1275,14 +1413,14 @@ function paintLines(cx: CanvasRenderingContext2D, box: Box, model: LineModel, pr
   }
   strokeLine(cx, rect.left, baseline, rect.right, baseline, ink.axis, 2);
   const stride = strideFor(count, (candidate) =>
-    labelIndices(count, candidate).every((c) => lineCountOf(cx, categories[c], candidate * band - 8, LABEL_SIZE) <= CATEGORY_LINES));
+    labelIndices(count, candidate).every((c) => lineCountOf(cx, categories[c], candidate * band - 8, m.label) <= m.categoryLines));
   if (stride > 1) {
     categories.forEach((_, c) => strokeLine(cx, xAt(c), rect.bottom, xAt(c), rect.bottom + 6, ink.axis, 2));
   }
   labelIndices(count, stride).forEach((c) => {
-    wrapText(cx, categories[c], stride * band - 8, LABEL_SIZE, CATEGORY_LINES).forEach((line, at) => {
-      drawText(cx, line, xAt(c), rect.bottom + 10 + at * CATEGORY_LINE, {
-        size: LABEL_SIZE,
+    wrapText(cx, categories[c], stride * band - 8, m.label, m.categoryLines).forEach((line, at) => {
+      drawText(cx, line, xAt(c), rect.bottom + 10 + at * m.categoryLine, {
+        size: m.label,
         color: ink.primary,
         align: "center",
         baseline: "top",
@@ -1296,7 +1434,8 @@ export function LineChart(props: LineChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => paintLines(cx, box, lineModel(name, props, false, false), progress()));
+  const layout = layoutCache({ width, height }, () => lineModel(name, props, false, false));
+  return chartCanvas(width, height, (cx, box) => paintLines(cx, box, layout(), progress()));
 }
 
 export function AreaChart(props: AreaChartProps) {
@@ -1304,8 +1443,8 @@ export function AreaChart(props: AreaChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) =>
-    paintLines(cx, box, lineModel(name, props, true, props.stacked === true), progress()));
+  const layout = layoutCache({ width, height }, () => lineModel(name, props, true, props.stacked === true));
+  return chartCanvas(width, height, (cx, box) => paintLines(cx, box, layout(), progress()));
 }
 
 export type SparklineProps = {
@@ -1371,7 +1510,7 @@ export function ScatterChart(props: ScatterChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.series) || props.series.length === 0) fail(name, "needs at least one series");
     const series = props.series.map((item, index) => {
@@ -1392,6 +1531,10 @@ export function ScatterChart(props: ScatterChartProps) {
       : autoTicks(ys, false, 5);
     const showLegend = props.legend ?? series.length >= 2;
     const chrome = chromeOf(props, showLegend ? series.map((item) => ({ name: item.name, color: item.color })) : []);
+    return { ink, series, xs, yTicks, chrome };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, series, xs, yTicks, chrome } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const tickRoom = widestOf(cx, yTicks.values.map((value) => tickText(value, yTicks, props.valueFormat)), TICK_SIZE);
     const rect: Rect = {
@@ -1442,7 +1585,7 @@ export function PieChart(props: PieChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.data) || props.data.length === 0) fail(name, "needs at least one slice");
     const slices = props.data.map((datum, index) => {
@@ -1464,6 +1607,10 @@ export function PieChart(props: PieChartProps) {
       fail(name, "donut must be true or a fraction from 0 up to 1, not " + String(props.donut));
     }
     const chrome = chromeOf(props, []);
+    return { ink, slices, total, donut, chrome };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, slices, total, donut, chrome } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const legendRow = 44;
     const legendHeight = slices.length * legendRow + 16;
@@ -1862,7 +2009,7 @@ export function RadarChart(props: RadarChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 640);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.axes) || props.axes.length < 3) {
       fail(name, "needs at least three axes, not " + (props.axes ?? []).length);
@@ -1880,6 +2027,10 @@ export function RadarChart(props: RadarChartProps) {
     const showLegend = props.legend ?? series.length >= 2;
     const chrome = chromeOf(props, showLegend ? series.map((item) => ({ name: item.name, color: item.color })) : []);
     const top = ticks.max;
+    return { ink, axes, series, values, ticks, chrome, top };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, axes, series, values, ticks, chrome, top } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const centerX = box.width / 2;
     const centerY = (header[0] + header[1]) / 2;
@@ -1938,7 +2089,7 @@ export function Heatmap(props: HeatmapProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 640);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.rows) || !Array.isArray(props.columns) || !Array.isArray(props.values)) {
       fail(name, "rows, columns and values must be arrays");
@@ -1988,6 +2139,10 @@ export function Heatmap(props: HeatmapProps) {
     };
     const showCells = props.cellLabels ?? rows.length * columns.length <= 60;
     const chrome = chromeOf(props, []);
+    return { ink, rows, columns, values, center, colorOfCell, showCells, chrome, low, high };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, rows, columns, values, center, colorOfCell, showCells, chrome, low, high } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const rowRoom = Math.min(260, widestOf(cx, rows, LABEL_SIZE) + 4);
     const rect: Rect = {
@@ -2167,7 +2322,7 @@ export function Treemap(props: TreemapProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.data) || props.data.length === 0) fail(name, "needs at least one item");
     const items = props.data.map((datum, index) => {
@@ -2178,6 +2333,10 @@ export function Treemap(props: TreemapProps) {
     const total = items.reduce((sum, item) => sum + item.value, 0);
     const chrome = chromeOf(props, []);
     const sorted = items.filter((item) => item.value > 0).sort((a, b) => b.value - a.value);
+    return { ink, items, total, chrome, sorted };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, items, total, chrome, sorted } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const area = { left: PAD, top: header[0], right: box.width - PAD, bottom: header[1] };
     checkRect(name, area, box);
@@ -2223,7 +2382,7 @@ export function Funnel(props: FunnelProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.stages) || props.stages.length === 0) fail(name, "needs at least one stage");
     const stages = props.stages.map((stage, index) => {
@@ -2233,8 +2392,12 @@ export function Funnel(props: FunnelProps) {
     });
     const peak = Math.max(...stages.map((stage) => stage.value));
     if (!(peak > 0)) fail(name, "every stage is zero; at least one needs a value above zero");
-    const ramp = props.theme === "light" ? [3, 11] : [2, 10];
+    const ramp = ink.light ? [3, 11] : [2, 10];
     const chrome = chromeOf(props, []);
+    return { ink, stages, peak, ramp, chrome };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, stages, peak, ramp, chrome } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const labelWidth = box.width * 0.24;
     const notes = stages.map((stage, row) =>
@@ -2310,6 +2473,7 @@ export type AnimatedTableProps = Omit<ChartBaseProps, "height"> & {
 };
 
 export function AnimatedTable(props: AnimatedTableProps) {
+  if (isAudioPass()) return null;
   const name = "AnimatedTable";
   const ink = inkOf(name, props.theme);
   if (!Array.isArray(props.columns) || props.columns.length === 0) fail(name, "needs at least one column");
@@ -2338,6 +2502,7 @@ export function AnimatedTable(props: AnimatedTableProps) {
     column.align ?? (props.rows.some((row) => typeof row[c] === "number") ? "right" : "left")
   );
   return chartCanvas(width, height, (cx, box) => {
+    chartFont = ink.font;
     const header = drawChrome(cx, box, ink, chrome);
     const left = PAD;
     const right = box.width - PAD;
@@ -2574,7 +2739,7 @@ export function FunctionPlot(props: FunctionPlotProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 640);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (typeof props.fn !== "function") fail(name, "fn must be a function of x, not " + String(props.fn));
     const x = props.x ?? [-5, 5];
@@ -2602,6 +2767,10 @@ export function FunctionPlot(props: FunctionPlotProps) {
     const draw = props.draw ?? true;
     const color = hexOf(name, "color", props.color ?? ink.categorical[0]);
     const grid = props.grid ?? true;
+    return { ink, x, samples, plane, rect, runs, chrome, draw, color, grid };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, x, samples, plane, rect, runs, chrome, draw, color, grid } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     paintPlane(cx, ink, plane, amount, grid);
@@ -2627,7 +2796,7 @@ export function ParametricPlot(props: ParametricPlotProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 640);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (typeof props.fn !== "function") fail(name, "fn must be a function of t, not " + String(props.fn));
     const range = props.t ?? [0, Math.PI * 2];
@@ -2653,6 +2822,10 @@ export function ParametricPlot(props: ParametricPlotProps) {
     const chrome = chromeOf(props, []);
     const color = hexOf(name, "color", props.color ?? ink.categorical[0]);
     const showGrid = props.grid ?? true;
+    return { ink, plane, rect, runs, chrome, color, showGrid };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, plane, rect, runs, chrome, color, showGrid } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     paintPlane(cx, ink, plane, amount, showGrid);
@@ -2676,7 +2849,7 @@ export function VectorField(props: VectorFieldProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 640);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (typeof props.field !== "function") fail(name, "field must be a function of (x, y), not " + String(props.field));
     const x = props.x ?? [-5, 5];
@@ -2710,6 +2883,10 @@ export function VectorField(props: VectorFieldProps) {
     const peak = Math.max(1e-12, ...samples.map((sample) => sample.magnitude));
     const longest = Math.min(cellWidth, cellHeight) * 0.9;
     const chrome = chromeOf(props, []);
+    return { ink, plane, samples, peak, longest, chrome };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, plane, samples, peak, longest, chrome } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     paintPlane(cx, ink, plane, amount, false);
@@ -2867,6 +3044,7 @@ export function Matrix(props: MatrixProps) {
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
   const count = props.rows.length * columns;
   return chartCanvas(width, height, (cx) => {
+    chartFont = ink.font;
     const amount = progress();
     const left = PAD + 8;
     const right = width - PAD - 8;
@@ -2925,7 +3103,7 @@ export function FlowDiagram(props: FlowDiagramProps) {
   const nodeWidth = sizeOf(name, "nodeWidth", props.nodeWidth, 200);
   const nodeHeight = sizeOf(name, "nodeHeight", props.nodeHeight, 84);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.nodes) || props.nodes.length === 0) fail(name, "needs at least one node");
     const direction = props.direction ?? "horizontal";
@@ -3055,6 +3233,10 @@ export function FlowDiagram(props: FlowDiagramProps) {
       return { start, end, c1, c2, curve, length: totalSpan(curve, lengthSpan) };
     });
     const chrome = chromeOf(props, []);
+    return { ink, edges, layer, layers, bottom, horizontal, mainLength, centers, routes, chrome };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, edges, layer, layers, bottom, horizontal, mainLength, centers, routes, chrome } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     const labelRoom = Math.max(60, layers > 1 ? mainLength / (layers - 1) - (horizontal ? nodeWidth : nodeHeight) - 16 : 220);

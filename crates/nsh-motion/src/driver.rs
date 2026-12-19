@@ -14,6 +14,7 @@ use nsh_core::{
     time::Clock,
 };
 use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, LocalEngine, MountSink};
+use nsh_media::{Duck, LoopCurve, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE};
 use serde_json::{Value, json};
 
 use crate::{assets::AssetResolver, bundle::Bundle, error::Error, kit::Kit};
@@ -22,12 +23,20 @@ pub const FRAME_EVENT: &str = "nsh-motion:frame";
 pub const SELECT_EVENT: &str = "nsh-motion:select";
 pub const PROPS_EVENT: &str = "nsh-motion:props";
 pub const RESOLVE_EVENT: &str = "nsh-motion:resolve";
+pub const AUDIO_PASS_EVENT: &str = "nsh-motion:audio-pass";
+pub const AUDIO_SWEEP_EVENT: &str = "nsh-motion:audio-sweep";
 pub const COMPOSITION_POST: &str = "nsh-motion:composition";
 pub const AUDIO_POST: &str = "nsh-motion:audio";
 pub const DELAY_POST: &str = "nsh-motion:delay-render";
 pub const CONTINUE_POST: &str = "nsh-motion:continue-render";
 pub const CANCEL_POST: &str = "nsh-motion:cancel-render";
 pub const STUDIO_POST: &str = "nsh-motion:studio";
+pub const THREE_SCENE_POST: &str = "nsh-motion:three-scene";
+pub const THREE_SCENE_DROP: &str = "nsh-motion:three-scene-drop";
+pub const RUNTIME_SHADER_POST: &str = "nsh-motion:runtime-shader";
+pub const RUNTIME_SHADER_DROP: &str = "nsh-motion:runtime-shader-drop";
+pub const LOTTIE_POST: &str = "nsh-motion:lottie";
+pub const LOTTIE_DROP: &str = "nsh-motion:lottie-drop";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompositionMeta {
@@ -94,6 +103,27 @@ pub struct AudioClip {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ClipMix {
+    pub preserve_pitch: bool,
+    pub loop_curve: LoopCurve,
+    pub stream_index: usize,
+    pub voice: bool,
+    pub duck: Option<Duck>,
+}
+
+impl Default for ClipMix {
+    fn default() -> Self {
+        Self { preserve_pitch: true, loop_curve: LoopCurve::Extend, stream_index: 0, voice: false, duck: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MixClip {
+    pub clip: AudioClip,
+    pub mix: ClipMix,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TrackMeta {
     pub kind: String,
     pub name: Option<String>,
@@ -131,7 +161,7 @@ impl Default for DriverOptions {
 #[derive(Default)]
 struct Shared {
     entries: Vec<Entry>,
-    audio: Vec<AudioClip>,
+    audio: Vec<MixClip>,
     delays: BTreeMap<u64, String>,
     errors: Vec<String>,
     metadata_failure: Option<String>,
@@ -288,6 +318,97 @@ impl<M: TextEngine + 'static> Driver<M> {
         register_handlers(&host, &shared);
         let assets = Arc::new(AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?);
         let kit = Kit::register(&host, assets.clone());
+        let three = kit.three.clone();
+        let three_kit = kit.clone();
+        let three_state = shared.clone();
+        host.handle(THREE_SCENE_POST, move |call| {
+            if three_kit.is_audio_pass() {
+                return;
+            }
+            let data = call.data();
+            let Some(id) = data.get("id").and_then(Value::as_str) else {
+                lock(&three_state).errors.push("Scene3D: missing scene id".to_owned());
+                return;
+            };
+            if let Some(scenes_val) = data.get("scenes") {
+                let Some(array) = scenes_val.as_array() else {
+                    lock(&three_state)
+                        .errors
+                        .push("Scene3D: motionBlur scenes must be an array of JSON strings".to_owned());
+                    return;
+                };
+                let mut scenes = Vec::with_capacity(array.len());
+                for item in array {
+                    let Some(scene) = item.as_str() else {
+                        lock(&three_state)
+                            .errors
+                            .push("Scene3D: the scene must be the JSON text of a scene".to_owned());
+                        return;
+                    };
+                    scenes.push(scene);
+                }
+                if let Err(error) = three.store_slot_scenes(id, &scenes) {
+                    lock(&three_state).errors.push(error.to_string());
+                }
+                return;
+            }
+            let Some(scene) = data.get("scene").and_then(Value::as_str) else {
+                lock(&three_state).errors.push("Scene3D: the scene must be the JSON text of a scene".to_owned());
+                return;
+            };
+            if let Err(error) = three.store_slot(id, scene) {
+                lock(&three_state).errors.push(error.to_string());
+            }
+        });
+        let three_drop = kit.three.clone();
+        host.handle(THREE_SCENE_DROP, move |call| {
+            if let Some(id) = call.data().get("id").and_then(Value::as_str) {
+                three_drop.drop_slot(id);
+            }
+        });
+        let sksl = kit.sksl.clone();
+        let sksl_kit = kit.clone();
+        let sksl_state = shared.clone();
+        host.handle(RUNTIME_SHADER_POST, move |call| {
+            if sksl_kit.is_audio_pass() {
+                return;
+            }
+            let data = call.data();
+            let Some(id) = data.get("id").and_then(Value::as_str) else {
+                lock(&sksl_state).errors.push("RuntimeShader: missing shader slot id".to_owned());
+                return;
+            };
+            let Some(shader) = data.get("shader").and_then(Value::as_str) else {
+                lock(&sksl_state).errors.push("RuntimeShader: missing shader payload".to_owned());
+                return;
+            };
+            if let Err(error) = sksl.store_slot(id, shader) {
+                lock(&sksl_state).errors.push(error.to_string());
+            }
+        });
+        let sksl_drop = kit.sksl.clone();
+        host.handle(RUNTIME_SHADER_DROP, move |call| {
+            if let Some(id) = call.data().get("id").and_then(Value::as_str) {
+                sksl_drop.drop_slot(id);
+            }
+        });
+        let lottie = kit.lottie.clone();
+        let lottie_kit = kit.clone();
+        let lottie_state = shared.clone();
+        host.handle(LOTTIE_POST, move |call| {
+            if lottie_kit.is_audio_pass() {
+                return;
+            }
+            if let Err(error) = lottie.update(call.data()) {
+                lock(&lottie_state).errors.push(error);
+            }
+        });
+        let lottie_drop = kit.lottie.clone();
+        host.handle(LOTTIE_DROP, move |call| {
+            if let Some(id) = call.data().get("id").and_then(Value::as_str) {
+                lottie_drop.drop_slot(id);
+            }
+        });
 
         let mut config = EngineConfig::new(bundle.engine().clone());
         config.viewport = viewport;
@@ -360,6 +481,10 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     pub fn audio_clips(&self) -> Vec<AudioClip> {
+        lock(&self.shared).audio.iter().map(|mixed| mixed.clip.clone()).collect()
+    }
+
+    pub fn mix_clips(&self) -> Vec<MixClip> {
         lock(&self.shared).audio.clone()
     }
 
@@ -383,11 +508,30 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.ready_hook = Some(Box::new(hook));
     }
 
+    pub(crate) fn share_kit_answers(&self, answers: crate::kit::KitAnswers) {
+        self.kit.share_answers(answers);
+    }
+
     pub(crate) fn three_scenes(&self) -> Arc<crate::three::ThreeScenes> {
         self.kit.three.clone()
     }
 
+    pub(crate) fn sksl_shaders(&self) -> Arc<crate::sksl::SkslShaders> {
+        self.kit.sksl.clone()
+    }
+
+    pub(crate) fn lottie_slots(&self) -> Arc<crate::lottie::LottieSlots> {
+        self.kit.lottie.clone()
+    }
+
     pub(crate) fn set_fonts(&self, fonts: Arc<nsh_render::FontRegistry>) {
+        let shared = crate::kit::SharedFonts::from_registry(fonts);
+        self.kit.three.set_fonts(shared.clone());
+        let _ = self.kit.fonts.set(shared);
+    }
+
+    pub(crate) fn set_shared_fonts(&self, fonts: crate::kit::SharedFonts) {
+        self.kit.three.set_fonts(fonts.clone());
         let _ = self.kit.fonts.set(fonts);
     }
 
@@ -404,6 +548,13 @@ impl<M: TextEngine + 'static> Driver<M> {
             return Err(Error::composition("props must be set before the composition is selected"));
         }
         self.host.send(PROPS_EVENT, props).map_err(Error::engine)?;
+        self.settle()?;
+        Ok(())
+    }
+
+    pub(crate) fn set_audio_pass(&mut self, active: bool) -> Result<(), Error> {
+        self.kit.set_audio_pass(active);
+        self.host.send(AUDIO_PASS_EVENT, Value::Bool(active)).map_err(Error::engine)?;
         self.settle()?;
         Ok(())
     }
@@ -450,28 +601,30 @@ impl<M: TextEngine + 'static> Driver<M> {
             .any(|entry| matches!(entry, Entry::Pending { id: pending, .. } if pending == id))
     }
 
-    pub fn select(&mut self, id: Option<&str>) -> Result<CompositionMeta, Error> {
+    pub(crate) fn peek_meta(&mut self, id: Option<&str>) -> Result<CompositionMeta, Error> {
         if self.steps > 0 || self.selected.is_some() {
             return Err(Error::composition("the composition is already selected"));
         }
         let first = lock(&self.shared).entries.first().map(|entry| entry.id().to_owned());
         self.resolve_compositions(id.or(first.as_deref()))?;
-        let meta = {
-            let compositions = self.compositions();
-            match id {
-                Some(id) => compositions.iter().find(|c| c.id == id).cloned().ok_or_else(|| {
-                    let known: Vec<&str> = compositions.iter().map(|c| c.id.as_str()).collect();
-                    Error::composition(format!(
-                        "no composition `{id}` (registered: {})",
-                        if known.is_empty() { "none".to_owned() } else { known.join(", ") }
-                    ))
-                })?,
-                None => compositions
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| Error::composition("the bundle registered no <Composition>"))?,
-            }
-        };
+        let compositions = self.compositions();
+        match id {
+            Some(id) => compositions.iter().find(|c| c.id == id).cloned().ok_or_else(|| {
+                let known: Vec<&str> = compositions.iter().map(|c| c.id.as_str()).collect();
+                Error::composition(format!(
+                    "no composition `{id}` (registered: {})",
+                    if known.is_empty() { "none".to_owned() } else { known.join(", ") }
+                ))
+            }),
+            None => compositions
+                .first()
+                .cloned()
+                .ok_or_else(|| Error::composition("the bundle registered no <Composition>")),
+        }
+    }
+
+    pub fn select(&mut self, id: Option<&str>) -> Result<CompositionMeta, Error> {
+        let meta = self.peek_meta(id)?;
         if meta.size() != self.viewport {
             self.control.resize(meta.size());
             self.viewport = meta.size();
@@ -484,6 +637,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.settle_ready()?;
         self.tick(0.0)?;
         Ok(meta)
+    }
+
+    pub(crate) fn seek_to(&mut self, frame: u32) {
+        self.next_frame = frame;
+        self.sub_offset = 0.0;
     }
 
     pub fn step(&mut self, frame: u32) -> Result<FrameOutput, Error> {
@@ -517,7 +675,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.host.send(FRAME_EVENT, event).map_err(Error::engine)?;
         self.control.frame();
         self.sink.frame_wanted.store(false, Ordering::Relaxed);
-        self.engine.pump();
         self.settle_ready()?;
         self.tick(time)?;
         let batches = std::mem::take(&mut self.pending);
@@ -527,6 +684,44 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         self.steps += 1;
         Ok(FrameOutput { frame, time, batches })
+    }
+
+    pub(crate) fn step_audio_frame(&mut self, frame: u32, advance_clock: bool) -> Result<(), Error> {
+        if self.selected.is_none() {
+            self.select(None)?;
+        }
+        if frame != self.next_frame {
+            return Err(Error::FrameOrder { expected: self.next_frame, got: frame });
+        }
+        let fps = self.selected.as_ref().expect("selected").fps;
+        let position = f64::from(frame);
+        let time = position / fps;
+        self.frame_now = position;
+        if advance_clock && position > 0.0 {
+            self.advance_to(position)?;
+        }
+        self.host.send(FRAME_EVENT, json!(frame)).map_err(Error::engine)?;
+        self.sink.frame_wanted.store(false, Ordering::Relaxed);
+        self.settle_ready()?;
+        self.tick(time)?;
+        self.pending.clear();
+        self.sub_offset = 0.0;
+        self.next_frame = frame + 1;
+        self.steps += 1;
+        Ok(())
+    }
+
+    pub fn sweep_audio_frames(&mut self, start: u32, end: u32) -> Result<(), Error> {
+        if self.selected.is_none() {
+            self.select(None)?;
+        }
+        self.host.send(AUDIO_SWEEP_EVENT, json!([start, end])).map_err(Error::engine)?;
+        self.sink.frame_wanted.store(false, Ordering::Relaxed);
+        self.settle_ready()?;
+        self.pending.clear();
+        self.next_frame = end;
+        self.steps = end;
+        Ok(())
     }
 
     pub fn report_shader_ready(&self, id: u32, source_revision: u64) {
@@ -719,14 +914,19 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
         }
     });
     let state = shared.clone();
-    host.handle(AUDIO_POST, move |call| match parse_audio(call.data()) {
-        Ok((clip, key)) => {
-            let mut state = lock(&state);
-            if !state.audio.iter().any(|c| audio_key(c) == key) {
-                state.audio.push(clip);
+    host.handle(AUDIO_POST, move |call| {
+        match parse_audio(call.data())
+            .and_then(|(clip, key)| parse_clip_mix(call.data()).map(|mix| (MixClip { clip, mix }, key)))
+        {
+            Ok((mixed, key)) => {
+                let mut state = lock(&state);
+                let key = format!("{key}|{:?}", mixed.mix);
+                if !state.audio.iter().any(|known| format!("{}|{:?}", audio_key(&known.clip), known.mix) == key) {
+                    state.audio.push(mixed);
+                }
             }
+            Err(message) => lock(&state).errors.push(message),
         }
-        Err(message) => lock(&state).errors.push(message),
     });
     let state = shared.clone();
     host.handle(STUDIO_POST, move |call| match parse_studio(call.data()) {
@@ -931,9 +1131,9 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
     if !(-1.0..=1.0).contains(&clip.pan) {
         return Err(format!("an <Audio> has pan {}: pan must be between -1 and 1", clip.pan));
     }
-    if !(0.5..=2.0).contains(&clip.playback_rate) {
+    if !(MIN_PLAYBACK_RATE..=MAX_PLAYBACK_RATE).contains(&clip.playback_rate) {
         return Err(format!(
-            "an <Audio> has playbackRate {}: playbackRate must be between 0.5 and 2",
+            "an <Audio> has playbackRate {}: playbackRate must be from {MIN_PLAYBACK_RATE} to {MAX_PLAYBACK_RATE}",
             clip.playback_rate
         ));
     }
@@ -952,6 +1152,65 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
     }
     let key = audio_key(&clip);
     Ok((clip, key))
+}
+
+fn parse_clip_mix(data: &Value) -> Result<ClipMix, String> {
+    let defaults = ClipMix::default();
+    let flag = |key: &str, default: bool| match data.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value.as_bool().ok_or_else(|| format!("an <Audio> {key} must be true or false, got {value}")),
+    };
+    let loop_curve = match data.get("loopVolumeCurveBehavior") {
+        None | Some(Value::Null) => defaults.loop_curve,
+        Some(value) => match value.as_str() {
+            Some("extend") => LoopCurve::Extend,
+            Some("repeat") => LoopCurve::Repeat,
+            _ => {
+                return Err(format!(
+                    "an <Audio> loopVolumeCurveBehavior must be \"repeat\" or \"extend\", got {value}"
+                ));
+            }
+        },
+    };
+    let stream_index = match data.get("audioStreamIndex") {
+        None | Some(Value::Null) => defaults.stream_index,
+        Some(value) => {
+            value.as_u64().filter(|index| *index <= MAX_STREAM_INDEX).map(|index| index as usize).ok_or_else(|| {
+                format!("an <Audio> audioStreamIndex must be a whole number from 0 to {MAX_STREAM_INDEX}, got {value}")
+            })?
+        }
+    };
+    Ok(ClipMix {
+        preserve_pitch: flag("preservePitch", defaults.preserve_pitch)?,
+        loop_curve,
+        stream_index,
+        voice: flag("voice", defaults.voice)?,
+        duck: parse_duck(data.get("duck"))?,
+    })
+}
+
+const MAX_STREAM_INDEX: u64 = 64;
+
+fn parse_duck(value: Option<&Value>) -> Result<Option<Duck>, String> {
+    let fields = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(fields)) => fields,
+        Some(other) => return Err(format!("an <Audio> duck must be an object, got {other}")),
+    };
+    let defaults = Duck::default();
+    let field = |key: &str, default: f64, range: std::ops::RangeInclusive<f64>| match fields.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value.as_f64().filter(|number| range.contains(number)).ok_or_else(|| {
+            format!("an <Audio> duckUnderVoice {key} must be from {} to {}, got {value}", range.start(), range.end())
+        }),
+    };
+    Ok(Some(Duck {
+        depth_db: field("depthDb", defaults.depth_db, -60.0..=0.0)?,
+        attack_s: field("attack", defaults.attack_s, 0.0..=60.0)?,
+        hold_s: field("hold", defaults.hold_s, 0.0..=60.0)?,
+        release_s: field("release", defaults.release_s, 0.0..=60.0)?,
+        merge_gap_s: field("mergeGap", defaults.merge_gap_s, 0.0..=60.0)?,
+    }))
 }
 
 fn parse_envelope(value: Option<&Value>) -> Result<Vec<(f64, f64)>, String> {
@@ -1120,7 +1379,8 @@ mod tests {
             json!({ "volume": 4.5 }),
             json!({ "volume": -0.5 }),
             json!({ "pan": 1.5 }),
-            json!({ "playbackRate": 3.0 }),
+            json!({ "playbackRate": 200.0 }),
+            json!({ "playbackRate": 0.0 }),
             json!({ "pitch": -13.0 }),
             json!({ "lowpass": 0.0 }),
         ] {
@@ -1141,6 +1401,42 @@ mod tests {
         assert_eq!((clip.pan, clip.playback_rate, clip.pitch_semitones), (-0.5, 0.5, 12.0));
         assert_eq!((clip.lowpass_hz, clip.highpass_hz), (Some(8000.0), Some(120.0)));
         assert!(key.contains("8000.0"), "{key}");
+    }
+
+    #[test]
+    fn mix_options_are_parsed_with_their_defaults_and_checked() {
+        let mix = |data: Value| parse_clip_mix(&data);
+        assert_eq!(mix(json!({ "src": "a.wav" })).unwrap(), ClipMix::default());
+        let given = mix(json!({
+            "preservePitch": false,
+            "loopVolumeCurveBehavior": "repeat",
+            "audioStreamIndex": 1,
+            "voice": true,
+            "duck": { "depthDb": -20, "attack": 0.1, "hold": 0.3, "release": 1.5, "mergeGap": 0.8 },
+        }))
+        .unwrap();
+        assert!(!given.preserve_pitch && given.voice && given.stream_index == 1);
+        assert_eq!(given.loop_curve, LoopCurve::Repeat);
+        assert_eq!(
+            given.duck,
+            Some(Duck { depth_db: -20.0, attack_s: 0.1, hold_s: 0.3, release_s: 1.5, merge_gap_s: 0.8 })
+        );
+        for (data, needle) in [
+            (json!({ "audioStreamIndex": -1 }), "audioStreamIndex"),
+            (json!({ "audioStreamIndex": 1.5 }), "audioStreamIndex"),
+            (json!({ "loopVolumeCurveBehavior": "bounce" }), "loopVolumeCurveBehavior"),
+            (
+                json!({ "duck": { "depthDb": 5, "attack": 0.2, "hold": 0.3, "release": 0.8, "mergeGap": 0.8 } }),
+                "depthDb",
+            ),
+            (
+                json!({ "duck": { "depthDb": -12, "attack": -1, "hold": 0.3, "release": 0.8, "mergeGap": 0.8 } }),
+                "attack",
+            ),
+        ] {
+            let error = mix(data.clone()).expect_err("a bad mix option is refused");
+            assert!(error.contains(needle), "{data}: {error}");
+        }
     }
 
     #[test]

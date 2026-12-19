@@ -149,8 +149,12 @@ compositions skip the pre-pass completely.
 
 The Windows and Linux native encoders mix the clips in Rust (`crates/nsh-media/src/mix.rs`). Each clip is decoded with symphonia
 (the MP3 and Vorbis decoders trim their own encoder delay; MP4 edit lists are read by `mp4.rs`), resampled to 48 kHz with a Kaiser-windowed sinc kernel, downmixed to stereo and summed at its
-volume, then clamped to -1..1, as ffmpeg's `amix` with `normalize=0` sums them. Only the clips that are playing are open. Media Foundation's audio runs on its own thread, which writes the mix as fast as the writer accepts it; GStreamer reads a WAV file that holds
-the whole mix, written before the pipeline starts. File paths resolve against
+volume, as ffmpeg's `amix` with `normalize=0` sums them, then run through a lookahead limiter with a -1 dBFS ceiling that matches the `alimiter` at the end of the ffmpeg graph. A changed speed goes through a cubic varispeed and a WSOLA time stretch (`stretch.rs`); voice ducking is a raised-cosine envelope over the merged voice spans (`duck.rs`). Only the clips that are playing are open. Media Foundation's audio runs on its own thread, which writes the mix as fast as the writer accepts it; GStreamer reads a WAV file that holds
+the whole mix, written before the pipeline starts. The macOS native encoder (`apple/audio.rs`) decodes and resamples
+each clip with its own `AVAssetReader` (48 kHz stereo float, the clip's pieces placed on an `AVMutableComposition`
+timeline) and sums them in Rust with the same volume, envelope and 5 ms cut-edge de-click fades as `mix.rs`, then the same
+-1 dBFS lookahead limiter (`master.rs`), so all three native mixes are mastered alike; `AVAudioMix` volume ramps are not used because AVFoundation slews every
+volume change over about 50 ms. Its audio track ends with the last clip rather than at the video's end. File paths resolve against
 the entry's app directory; `data:` sources are rejected with a clear error, and `http(s)` sources download into the content cache only with `--allow-network`.
 
 ## Video clips
@@ -192,6 +196,12 @@ so a reload of the composition keeps it. The stage renders the selected composit
 playhead, so `<Sequence>`, `<Loop>` and `<Freeze>` run unchanged. The preview posts nothing to a host. The playhead
 arithmetic is pure (`tsx/playback.ts`).
 
+`tsx/native-studio.tsx` is the window's view: a top bar, the stage, a dock and a sidebar. The stage draws the
+composition through `CompositionStage`, then the overlay layers and the guides in a sibling view over it, all inside
+one scaled, clipped frame. Overlay layers are a signal the window owns (`createStudio`), in composition pixels and
+frames; they are not written back to the entry. `<Sequence>` adds its span to `previewSequences` (`tsx/host.ts`) while
+the app is the preview, which the dock shows as a row per sequence; a render never registers one.
+
 A render still builds its own scratch app. Its bundle carries no player code and no `nsh/base`: the player is reached
 only through the `nsh-motion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
 and `index.tsx` gained the registry and the preview branch, which a render never runs.
@@ -216,14 +226,22 @@ up to 8 `Engine` checkpoints (`Stepper` + `FramePainter`), an in-memory display-
 To make backward scrubbing instantaneous without losing determinism, each stage selects the closest engine checkpoint at
 or before the requested frame, captures a 16-frame lookbehind window of display lists when seeking backwards, and while
 idle (for compositions longer than 32 frames) incrementally advances background checkpoints across gaps in 8-frame chunks.
-Of requests queued behind a stage, the newest is answered and older superseded requests receive 503 so the page can retry;
+Of requests queued behind a stage, the newest is answered and older superseded requests receive 204 so the page retries quietly;
 while idle, the stage also prefetches up to 30 frames past the last answered frame. Backward seeks produce pixels
 bit-identical to forward playback (including with motion blur).
 
 A save rebuilds on a worker after a 100 ms debounce. A successful build starts a new version and retires the stages; a failed
-one keeps the version and sets the error. Frame and audio URLs carry the version, so a stale page gets 410. The audio is
+one keeps the version and sets the error. Frame and audio URLs carry the version, so a stale page gets 410 from the audio, timeline, waveform and inspect routes; the frame route answers 204 with `Retry-After`, and the page refreshes its state. The audio is
 one file per version and composition, `.m4a` or `.wav`, made by the render's audio pass. Props are posted to `POST /api/props`
 and rebuild the composition; the console and timeline come from `/api/state` and `/api/timeline`, which only a studio build records.
+
+`--host` binds another address; on a non-loopback address the Host check also takes IP literals. `/api/waveform` reads
+the version's WAV into peak and RMS buckets (`waveform.rs`). `/api/inspect` steps the composition on its own
+inspector thread at scale 1, keeps that stepper for the next frame forward, and turns the frame's `DisplayList` into a
+pre-order node list with composition-space bounds (`inspect.rs`); a pick is the last-painted leaf under the point.
+`POST /api/render` runs `render::render` on a thread with the server's renderer, fonts and motion blur, one at a time;
+its output and props saves go through `project_path`, which refuses `..`, absolute paths and symlinks out of the
+entry's directory. The watcher ignores the render's output and its partial file, so a render does not rebuild.
 
 ## Apps with Rust crates
 
@@ -251,9 +269,9 @@ is read from its source path, and any other path from the app's directory. The r
 |---|---|---|
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
 | `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, tight layer bounds, static-prefix pixel snapshot cache, `ImageStore`) and `Gpu` (shader programs, wgpu per-submission waits) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
-| `crates/nsh-motion-3d` | CPU PBR rasterizer with a shadow map and, behind `gpu`, a wgpu renderer (2048² PCF shadow map, MSAA, ACES) whose texture Ganesh draws directly; glTF loader (PNG/JPEG/WebP textures, sampler wrap/filter, `alphaMode`), extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `image`, `image-webp`, `base64`, `skrifa`, `serde_json`, `rayon`, `wgpu` (`gpu`) |
-| `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`; `symphonia` on Windows and Linux (and in the tests on macOS); on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
-| `crates/nsh-motion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 9-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
+| `crates/nsh-motion-3d` | CPU PBR rasterizer with a shadow map and, behind `gpu`, a wgpu renderer (2048² PCF shadow map, MSAA, ACES) whose texture Ganesh draws directly; glTF loader (PNG/JPEG/WebP textures, sampler wrap/filter, `alphaMode`, animation clips and skins posed by `ModelAsset::evaluate`), extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `image`, `image-webp`, `base64`, `skrifa`, `serde_json`, `rayon`, `wgpu` (`gpu`) |
+| `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`) and master limiter (`master.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`; `symphonia` on Windows and Linux (and in the tests on macOS); on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
+| `crates/nsh-motion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 12-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
 
 Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` in `Cargo.toml`).
 

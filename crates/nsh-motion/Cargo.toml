@@ -22,6 +22,7 @@ declarations = ["nsh-core/declarations"]
 [dependencies]
 base64 = { workspace = true }
 blake3 = { workspace = true }
+flate2 = { workspace = true }
 mimalloc = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 glam = "0.30"

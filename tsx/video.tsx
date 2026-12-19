@@ -2,7 +2,7 @@ import { effect, Image, untracked, Video as NshVideo } from "nsh";
 import type { VideoRef, ViewStyle } from "nsh";
 
 import { clipWindows, postClip, soundOf, type AudioClip, type ClipWindow, type SoundProps } from "./gain";
-import { ConfigContext, DEFAULT_CONFIG, FrameContext, isLive, postStudio, send, type FrameInfo } from "./host";
+import { ConfigContext, DEFAULT_CONFIG, FrameContext, isAudioPass, isLive, postStudio, send, type FrameInfo } from "./host";
 import { useKit } from "./kit";
 
 export type MediaInfo = {
@@ -67,16 +67,23 @@ function sequenceFrames(info: FrameInfo, durationInFrames: number): number {
   return Number.isFinite(end) ? Math.max(0, end - info.start) : Infinity;
 }
 
-function cumulativeRates(rate: (frame: number) => number, frames: number): number[] {
+function cumulativeRates(rate: (frame: number) => number, frames: number): (frame: number) => number {
   const table = [0];
-  for (let frame = 0; frame < frames; frame++) {
-    const value = untracked(() => rate(frame));
-    if (!Number.isFinite(value) || value <= 0) {
-      throw new Error(`<Video>: playbackRate returned ${value} at frame ${frame}: it must be a positive number`);
+  const extend = (frame: number): void => {
+    while (table.length <= frame) {
+      const index = table.length - 1;
+      const value = untracked(() => rate(index));
+      if (!Number.isFinite(value) || value <= 0) {
+        throw new Error(`<Video>: playbackRate returned ${value} at frame ${index}: it must be a positive number`);
+      }
+      table.push(table[index] + value);
     }
-    table.push(table[frame] + value);
-  }
-  return table;
+  };
+  extend(frames);
+  return (frame) => {
+    extend(frame);
+    return table[frame];
+  };
 }
 
 function elapsedSeconds(
@@ -87,13 +94,12 @@ function elapsedSeconds(
 ): (frame: number) => number {
   const held = (frame: number): number => Math.max(0, freezeAt === undefined ? frame : Math.min(frame, freezeAt));
   if (typeof rate === "number") return (frame) => (held(frame) * rate) / fps;
-  const table = cumulativeRates(rate, frames);
-  const last = table.length - 1;
+  const total = cumulativeRates(rate, frames);
   return (frame) => {
     const position = held(frame);
-    const whole = Math.min(Math.floor(position), last);
-    const step = whole < last ? table[whole + 1] - table[whole] : table[last] - table[last - 1];
-    return (table[whole] + step * (position - whole)) / fps;
+    const whole = Math.floor(position);
+    const before = total(whole);
+    return (before + (total(whole + 1) - before) * (position - whole)) / fps;
   };
 }
 
@@ -178,7 +184,9 @@ export function Video(props: VideoProps) {
   if (!silent && !Number.isFinite(frames) && loop) {
     throw new Error("<Video>: sound with loop needs a sequence with a duration");
   }
-  const media = loop || reverse ? useMediaInfo(src) : undefined;
+  const audioPass = isAudioPass();
+  if (audioPass && silent) return null;
+  const media = loop || (!audioPass && reverse) ? useMediaInfo(src) : undefined;
   const clipEnd = (): number | undefined => {
     const duration = media?.()?.duration;
     const end = trimEnd ?? duration;
@@ -218,7 +226,9 @@ export function Video(props: VideoProps) {
       for (const window of windows) postClip(clip, window, fps, config.durationInFrames);
     }
   }
-  const elapsed = elapsedSeconds(rate, frames, fps, freezeAt);
+  if (audioPass) return null;
+  const localFrames = Number.isFinite(frames) ? Math.ceil(info.trimBefore + frames * info.rate) : 0;
+  const elapsed = elapsedSeconds(rate, localFrames, fps, freezeAt);
   const seconds = (end: number | undefined): number =>
     clipSeconds(elapsed(info.frame()), trimStart, end, loop, reverse);
   const box = { objectFit: props.resizeMode ?? "contain", width: "100%", height: "100%", ...props.style };

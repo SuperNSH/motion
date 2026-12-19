@@ -9,7 +9,8 @@ use crate::scene::Mesh;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MeshKey {
     Primitive { kind: String, args: Vec<u32> },
-    Extrusion { contours: [u8; 32], depth: u32 },
+    Extrusion { contours: [u8; 32], depth: u32, bevel_size: u32, bevel_segments: u32 },
+    Hashed { kind: &'static str, digest: [u8; 32] },
 }
 
 impl MeshKey {
@@ -18,7 +19,20 @@ impl MeshKey {
     }
 
     pub fn extrusion(contours: &[Vec<Vec2>], depth: f32) -> Self {
-        Self::Extrusion { contours: contours_key(contours), depth: depth.to_bits() }
+        Self::extrusion_beveled(contours, depth, 0.0, 0)
+    }
+
+    pub fn extrusion_beveled(contours: &[Vec<Vec2>], depth: f32, bevel_size: f32, bevel_segments: u32) -> Self {
+        Self::Extrusion {
+            contours: contours_key(contours),
+            depth: depth.to_bits(),
+            bevel_size: bevel_size.to_bits(),
+            bevel_segments,
+        }
+    }
+
+    pub fn hashed(kind: &'static str, digest: [u8; 32]) -> Self {
+        Self::Hashed { kind, digest }
     }
 }
 

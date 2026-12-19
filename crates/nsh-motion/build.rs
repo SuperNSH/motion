@@ -24,6 +24,35 @@ fn main() {
         .expect("writing the nsh-webgpu module list");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", package.join("tsx").display());
+    studio_page(&manifest.join("src"));
+}
+
+fn studio_page(src: &Path) {
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("studio_page.rs");
+    let page = src.join("exact.html");
+    let mut html = fs::read_to_string(&page).unwrap_or_else(|error| panic!("reading {}: {error}", page.display()));
+    for (close, extension) in [("</style>", "css"), ("</script>", "js")] {
+        let directory = src.join("studio");
+        let mut files: Vec<PathBuf> = fs::read_dir(&directory)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == extension))
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        let mut parts = Vec::with_capacity(files.len());
+        for file in &files {
+            println!("cargo:rerun-if-changed={}", file.display());
+            parts.push(fs::read_to_string(file).unwrap_or_else(|error| panic!("reading {}: {error}", file.display())));
+        }
+        println!("cargo:rerun-if-changed={}", directory.display());
+        html = html.replacen(close, &format!("{}\n{close}", parts.join("\n")), 1);
+    }
+    fs::write(out, format!("pub(crate) const PAGE: &str = {:?};\n", html)).expect("writing the studio page");
+    println!("cargo:rerun-if-changed={}", page.display());
 }
 
 fn webgpu_package(manifest: &Path) -> PathBuf {

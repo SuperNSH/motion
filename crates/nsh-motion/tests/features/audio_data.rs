@@ -113,3 +113,14 @@ fn silence_spans_are_reported_for_the_gaps_only() {
     let lit = picture.lit_in_row(10);
     assert!((96..=104).contains(&lit), "two one-second gaps draw two 50 px bars, got {lit} lit pixels");
 }
+
+#[test]
+fn a_waveform_portion_and_smoothed_bands_are_raw_numbers_a_canvas_can_draw() {
+    let during = still("portion.tsx", 15, json!({ "src": sound("tone-gaps.wav") })).expect("renders");
+    assert!(during.lit(40, 10) && during.lit(280, 10), "the tone at both ends of the portion has its peak");
+    assert!(!during.lit(120, 10) && !during.lit(200, 10), "the gap in the middle of the portion is flat");
+    assert!(!during.lit(40, 25), "a half-scale peak reaches half the 40 px bar");
+    assert!(during.lit(20, 45), "the bands are loud during the tone");
+    let gap = still("portion.tsx", 45, json!({ "src": sound("tone-gaps.wav") })).expect("renders");
+    assert!(!gap.lit(20, 45), "the bands have released half a second into the gap");
+}

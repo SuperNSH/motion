@@ -5,7 +5,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
@@ -17,8 +17,8 @@ use nsh_core::{Points, Size};
 use nsh_media::{
     AudioInput, Backend, BufferPool, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame,
     FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, OrderedWriter, PixelFormat, Preset, Tune,
-    WRITER_STOPPED, encode_webp, ffmpeg_installed, flatten_over_black, join_segments, nv12_from_premultiplied,
-    nv12_from_straight, write_jpeg, yuv420p_from_premultiplied, yuv420p_from_straight,
+    WRITER_STOPPED, encode_segment_audio, encode_webp, ffmpeg_installed, flatten_over_black, join_segments_with_audio,
+    nv12_from_premultiplied, nv12_from_straight, write_jpeg, yuv420p_from_premultiplied, yuv420p_from_straight,
 };
 use nsh_render::{
     FontRegistry, ImageStore, Painter, SkiaTextEngine,
@@ -34,6 +34,8 @@ use crate::{
     bundle::{Bundle, CompileOptions, Extensions, canonical, compile_with, strip_verbatim},
     driver::CompositionMeta,
     gpu_views::GpuFrames,
+    kit::{KitAnswers, SharedFonts},
+    studio_edits::{self, EditDocument, ImageCache},
     video::VideoFrames,
 };
 
@@ -253,6 +255,7 @@ impl Crop {
 #[non_exhaustive]
 pub struct AudioSummary {
     pub output: PathBuf,
+    pub frames: u32,
     pub duration_s: f64,
     pub elapsed: Duration,
 }
@@ -284,6 +287,7 @@ pub struct RenderJob {
     pub cache: Option<PathBuf>,
     pub null_encoder: bool,
     pub renderer: Renderer,
+    pub studio: Option<(String, EditDocument)>,
 }
 
 impl RenderJob {
@@ -314,6 +318,7 @@ impl RenderJob {
             cache: None,
             null_encoder: false,
             renderer: Renderer::Auto,
+            studio: None,
         }
     }
 }
@@ -374,6 +379,7 @@ pub struct StillJob {
     pub crop: Option<Crop>,
     pub extensions: Extensions,
     pub renderer: Renderer,
+    pub studio: Option<(String, EditDocument)>,
 }
 
 impl StillJob {
@@ -394,6 +400,7 @@ impl StillJob {
             delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
+            studio: None,
         }
     }
 }
@@ -426,6 +433,7 @@ pub struct FramesJob {
     pub delay_timeout: Duration,
     pub extensions: Extensions,
     pub renderer: Renderer,
+    pub studio: Option<(String, EditDocument)>,
 }
 
 impl FramesJob {
@@ -448,6 +456,7 @@ impl FramesJob {
             delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
+            studio: None,
         }
     }
 }
@@ -485,6 +494,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         segments: job.segments,
         profiler: profiler.clone(),
         renderer: job.renderer,
+        studio: job.studio.clone(),
         mode: Mode::Video {
             output: job.output.clone(),
             codec: job.codec,
@@ -534,6 +544,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         segments: Segments::Off,
         profiler: Arc::new(Profiler::default()),
         renderer: job.renderer,
+        studio: job.studio.clone(),
         mode: Mode::Still { path: job.output.clone(), format: job.format, crop: job.crop },
     };
     let (outcome, _, _) = spawn(config, |_| {})?;
@@ -565,6 +576,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         segments: Segments::Off,
         profiler: Arc::new(Profiler::default()),
         renderer: job.renderer,
+        studio: job.studio.clone(),
         mode: Mode::Sequence {
             dir: job.output.clone(),
             format: job.format,
@@ -681,6 +693,7 @@ struct RunConfig {
     segments: Segments,
     profiler: Arc<Profiler>,
     renderer: Renderer,
+    studio: Option<(String, EditDocument)>,
     mode: Mode,
 }
 
@@ -720,10 +733,10 @@ struct RunOutcome {
     audio_left_out: bool,
 }
 
-const LEFT_OUT: [&str; 6] =
+pub(crate) const LEFT_OUT: [&str; 6] =
     ["Component", "ComponentProps", "NativeProps", "GpuView", "Navigation header", "unsupported style effects"];
 
-fn left_out(views: impl Fn(&str) -> usize) -> Vec<(String, u64)> {
+pub(crate) fn left_out(views: impl Fn(&str) -> usize) -> Vec<(String, u64)> {
     LEFT_OUT
         .iter()
         .filter_map(|kind| {
@@ -769,7 +782,11 @@ fn require_gpu(gpu: &nsh_render::Gpu, checked: &mut bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn report_scrolls(driver: &mut Driver<SkiaTextEngine>, scene: &mut Scene, time: f64) -> Result<(), Error> {
+fn report_scrolls<M: nsh_core::TextEngine + 'static>(
+    driver: &mut Driver<M>,
+    scene: &mut Scene,
+    time: f64,
+) -> Result<(), Error> {
     let mut parked = Vec::new();
     for round in 0..MAX_SCROLL_ROUNDS {
         let events = scene.take_scroll_events();
@@ -829,6 +846,7 @@ enum Task {
 struct FrameJob {
     index: u32,
     kind: FrameKind,
+    _in_flight: Option<InFlightGuard>,
 }
 
 enum FrameKind {
@@ -844,10 +862,16 @@ enum Sink {
 }
 
 impl Sink {
-    fn store(&self, index: u32, frame: Frame, events: &Sender<Event>) -> Result<(), Error> {
+    fn store(
+        &self,
+        index: u32,
+        frame: Frame,
+        events: &Sender<Event>,
+        in_flight: Option<InFlightGuard>,
+    ) -> Result<(), Error> {
         match self {
             Self::Pump(sender) => sender
-                .send(FrameJob { index, kind: FrameKind::Paint(frame) })
+                .send(FrameJob { index, kind: FrameKind::Paint(frame), _in_flight: in_flight })
                 .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into()))),
             Self::Sequence { sequence, flatten } => {
                 let frame = if *flatten { flatten_over_black(&frame)? } else { frame };
@@ -877,12 +901,12 @@ impl Sink {
         }
     }
 
-    fn duplicate(&self, index: u32) -> Result<(), Error> {
+    fn duplicate(&self, index: u32, in_flight: Option<InFlightGuard>) -> Result<(), Error> {
         let Self::Pump(sender) = self else {
             unreachable!("a still sink cannot receive a held frame");
         };
         sender
-            .send(FrameJob { index, kind: FrameKind::Duplicate })
+            .send(FrameJob { index, kind: FrameKind::Duplicate, _in_flight: in_flight })
             .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into())))
     }
 }
@@ -1005,7 +1029,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     if !config.scale.is_finite() || config.scale <= 0.0 {
         return Err(Error::invalid(format!("scale must be positive, got {}", config.scale)));
     }
-    let concurrency = config.concurrency.unwrap_or_else(default_concurrency);
+    let concurrency = config.concurrency.unwrap_or_else(|| default_concurrency(config.renderer));
     if !(1..=MAX_CONCURRENCY).contains(&concurrency) {
         return Err(Error::invalid(format!("concurrency must be between 1 and {MAX_CONCURRENCY}, got {concurrency}")));
     }
@@ -1031,24 +1055,59 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     };
 
     let bundle_started = Instant::now();
-    let bundle = compile_with(
+    let use_studio_tracks = config.frames.is_some() && !matches!(&config.mode, Mode::Video { cache: Some(_), .. });
+    let bundle = Arc::new(compile_with(
         &config.entry,
-        &CompileOptions { extensions: config.extensions.clone(), fps: config.fps, ..CompileOptions::default() },
-    )?;
+        &CompileOptions {
+            extensions: config.extensions.clone(),
+            fps: config.fps,
+            studio: use_studio_tracks,
+            ..CompileOptions::default()
+        },
+    )?);
     profiler.add_bundle(bundle_started.elapsed());
     let muted = matches!(&config.mode, Mode::Video { encoding, .. } if encoding.muted);
-    let (audio, audio_meta) = if video && !muted && bundle_may_emit_audio(&bundle) {
-        let audio_started = Instant::now();
-        let (clips, meta) = collect_audio(
-            &bundle,
-            AudioPass {
-                props: config.props.as_ref(),
-                composition: config.composition.as_deref(),
-                system_fonts: config.system_fonts,
-                motion_blur: config.motion_blur,
+    let silent = matches!(config.mode, Mode::Video { codec: Codec::Gif | Codec::WebpAnim | Codec::Apng, .. });
+    let answers = KitAnswers::default();
+    let shared_fonts = SharedFonts::lazy(config.system_fonts);
+    let needs_audio_pass = video && !muted && bundle_may_emit_audio(&bundle);
+    let overlap_audio = needs_audio_pass
+        && !silent
+        && !null_encoder
+        && matches!(
+            &config.mode,
+            Mode::Video { backend, .. } if *backend == Backend::Ffmpeg || (*backend == Backend::Auto && ffmpeg_installed())
+        );
+    let mut pending_audio = if overlap_audio {
+        Some(spawn_audio_pass(
+            bundle.clone(),
+            OwnedAudioPass {
+                answers: answers.clone(),
+                fonts: shared_fonts.clone(),
+                props: config.props.clone(),
+                composition: config.composition.clone(),
                 scale: config.scale,
                 delay_timeout: config.delay_timeout,
             },
+            config.cancel.clone(),
+            profiler.clone(),
+        )?)
+    } else {
+        None
+    };
+    let (audio, audio_meta) = if needs_audio_pass && pending_audio.is_none() {
+        let audio_started = Instant::now();
+        let (clips, meta) = collect_audio_with_fonts(
+            &bundle,
+            AudioPass {
+                answers: answers.clone(),
+                props: config.props.as_ref(),
+                composition: config.composition.as_deref(),
+                system_fonts: config.system_fonts,
+                scale: config.scale,
+                delay_timeout: config.delay_timeout,
+            },
+            Some(shared_fonts.clone()),
             &config.cancel,
         )?;
         profiler.add_audio_prepass(audio_started.elapsed());
@@ -1063,7 +1122,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     let _ = events.send(Event::Decoders(decoders_killer.clone()));
     let cancel = config.cancel.clone();
     let step_start_started = Instant::now();
-    let mut stepper = Stepper::start(
+    let mut stepper = Stepper::start_sharing(
         &bundle,
         StepSetup {
             scale: config.scale,
@@ -1071,13 +1130,17 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             composition: config.composition.as_deref(),
             motion_blur: config.motion_blur,
             system_fonts: config.system_fonts,
-            decoders: decoders_killer,
+            decoders: decoders_killer.clone(),
             gpu: Some(gpu.clone()),
             gpu_views: true,
             warnings: true,
             delay_timeout: config.delay_timeout,
             images: images.clone(),
         },
+        answers,
+        Some(shared_fonts.get().clone()),
+        false,
+        config.frames,
         move || cancel.is_cancelled(),
     )?;
     profiler.add_step(step_start_started.elapsed());
@@ -1090,6 +1153,22 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     let assets = stepper.assets();
     let meta = stepper.meta().clone();
     let fonts = stepper.fonts();
+    let studio = match &config.studio {
+        Some((id, document)) if id == &meta.id => {
+            let root = studio_edits::project_root(&config.entry);
+            studio_edits::check_images(document, &root)
+                .map_err(|message| Error::invalid(format!("the studio document of {id}: {message}")))?;
+            let images = ImageCache::new(root);
+            Some((document, SkiaTextEngine::with_fonts(fonts.clone()).warnings(false), images))
+        }
+        Some((id, _)) => {
+            return Err(Error::invalid(format!(
+                "the studio document belongs to composition {id:?}, but {} is rendered",
+                meta.id
+            )));
+        }
+        None => None,
+    };
     let range = resolve_range(config.frames, &meta)?;
     if let Mode::Sequence { every, .. } = &config.mode
         && painted_frames(range, *every) == 0
@@ -1119,7 +1198,6 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
         _ => false,
     };
 
-    let silent = matches!(config.mode, Mode::Video { codec: Codec::Gif | Codec::WebpAnim | Codec::Apng, .. });
     let audio_left_out = silent && !audio.is_empty();
     let counts = match &config.mode {
         Mode::Video { codec, backend, hardware, null_encoder, .. } => {
@@ -1152,10 +1230,14 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
         Mode::Video { codec, hardware, .. } if planar_wanted => yuv_layout(*codec, *hardware),
         _ => FrameLayout::Rgba,
     };
+    let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let window = segment_window(config.segments, counts.len(), concurrency, cores);
+    let seg_threads = segment_threads(window, cores);
     let failures: FailureSlot = Arc::default();
     let mut partial: Option<PartialVideo> = None;
     let mut segment_dir: Option<PartialVideo> = None;
     let mut join: Option<JoinPlan> = None;
+    let mut pending_seg_audio: Option<PendingSegmentAudio> = None;
     let mut cached_lanes = vec![false; counts.len()];
     let mut cached_writes: Vec<(SegmentCacheEntry, PartialVideo)> = Vec::new();
     let target = match &config.mode {
@@ -1203,9 +1285,15 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                     }
                     let font_fp = font_fingerprint(&assets, &fonts)?;
                     let pix_fmt = effective_pixel_format(*codec, alpha_background, encoding.pixel_format);
+                    let mut studio_json = Vec::new();
+                    match &config.studio {
+                        Some((_, document)) => write_canonical_json(&document.to_value(), &mut studio_json),
+                        None => studio_json.extend_from_slice(b"null"),
+                    }
                     let key_params = SegmentKeyParams {
                         bundle_bytes: &bundle_bytes,
                         props_json: &props_json,
+                        studio_json: &studio_json,
                         composition_id: &meta.id,
                         width,
                         height,
@@ -1280,6 +1368,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 alpha_background,
                 layout,
                 loudness: meta.loudness,
+                segment_threads: seg_threads,
             };
             for ((file, &count), &cached) in files.iter().zip(&counts).zip(&cached_lanes) {
                 if !cached {
@@ -1288,19 +1377,53 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             }
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
-            let inputs = if silent {
+            let mut deferred_audio = pending_audio.take().map(|pending| {
+                Box::new(DeferredAudio {
+                    pending,
+                    expected_meta: meta.clone(),
+                    assets: assets.clone(),
+                    decoders: decoders_killer.clone(),
+                    range_start_s,
+                    range_duration_s,
+                })
+            });
+            let inputs = if silent || deferred_audio.is_some() {
                 Vec::new()
             } else {
                 audio_inputs(&audio, &assets, stepper.videos(), range_start_s, range_duration_s)?
             };
             if let Some(directory) = directory {
                 let mut joined = settings.encoder(&temp, range.count(), true);
+                joined.faststart = true;
+                joined.threads = None;
                 joined.validate().map_err(Error::Media)?;
+                let container = Container::from_path(output).map_err(Error::Media)?;
+                let audio_path = directory.join(format!("audio.{}", container.temp_audio_extension()));
+                if let Some(deferred) = deferred_audio.take() {
+                    pending_seg_audio = Some(spawn_segment_audio_from_deferred(
+                        deferred,
+                        audio_path,
+                        container,
+                        encoding.audio_bitrate,
+                        meta.loudness,
+                        config.cancel.clone(),
+                    )?);
+                } else if !inputs.is_empty() {
+                    pending_seg_audio = Some(spawn_segment_audio(
+                        inputs.clone(),
+                        audio_path,
+                        container,
+                        range_duration_s,
+                        encoding.audio_bitrate,
+                        meta.loudness,
+                        config.cancel.clone(),
+                    )?);
+                }
                 joined.audio = inputs.clone();
                 joined.loudness = meta.loudness;
                 join = Some(JoinPlan { config: joined, files: files.clone(), list: directory.join("segments.txt") });
             }
-            LaneTarget::Video { settings, files, inputs, segmented }
+            LaneTarget::Video { settings, files, inputs, segmented, deferred_audio }
         }
         Mode::Sequence { dir, format, pattern, .. } => LaneTarget::Frames {
             sink: Sink::Sequence {
@@ -1316,11 +1439,6 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     let every = match &config.mode {
         Mode::Sequence { every, .. } => *every,
         Mode::Video { .. } | Mode::Still { .. } => 1,
-    };
-    let window = match config.segments {
-        Segments::Off => 1,
-        Segments::Count(count) => count as usize,
-        Segments::Auto => concurrency,
     };
     let last_uncached = cached_lanes.iter().rposition(|&cached| !cached);
     let last_step_frame = last_uncached.map(|lane| first[lane] + counts[lane].saturating_sub(1));
@@ -1350,11 +1468,13 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
 
         let mut last_painted: Option<([u8; 32], u32)> = None;
         let stepped = (|| -> Result<(), Error> {
-            for frame in 0..=last_step_frame {
+            for frame in stepper.start_frame()..=last_step_frame {
                 if config.cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                if failures.failed.load(Ordering::Acquire) {
+                if failures.failed.load(Ordering::Acquire)
+                    || pending_seg_audio.as_ref().is_some_and(PendingSegmentAudio::has_failed)
+                {
                     return Err(Error::engine(PAINTERS_STOPPED));
                 }
                 let in_range = frame >= range.start && frame % every == 0;
@@ -1363,10 +1483,28 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 let step_started = Instant::now();
                 let stepped = stepper.step(frame, should_paint)?;
                 profiler.add_step(step_started.elapsed());
-                let (Some(lane), Some(Stepped { key, mut parts, total })) = (lane, stepped) else {
+                let (Some(lane), Some(Stepped { mut key, mut parts, total })) = (lane, stepped) else {
                     continue;
                 };
-                // why: the choice reads only this frame's lists, so a frame paints the same for any worker count.
+                if let Some((document, engine, images)) = &studio {
+                    let overlay = studio_edits::overlay(
+                        document,
+                        frame,
+                        meta.width as f32,
+                        meta.height as f32,
+                        config.scale,
+                        engine,
+                        images,
+                        &[],
+                    )
+                    .map_err(Error::invalid)?;
+                    if !overlay.is_empty() {
+                        for (list, _) in parts.iter_mut() {
+                            *list = studio_edits::composite(list, &overlay);
+                        }
+                        key = parts_key(parts.iter().map(|(list, _)| list.hash()), total);
+                    }
+                }
                 let on_gpu = should_use_gpu(config.renderer, &parts, total)?;
                 let opening = !lanes.is_open(lane);
                 if opening {
@@ -1387,18 +1525,31 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                         Task::Blend { sink, index: frame, key, parts, total, on_gpu }
                     }
                 };
-                lanes.dispatch(task)?;
+                // why: a lane may report its frame written at once, so the total is announced before the frame is dispatched.
                 let _ = events.send(Event::Stepped { frame, total: total_to_paint });
+                lanes.dispatch(lane, task, &failures, &config.cancel)?;
             }
             Ok(())
         })();
+        if stepped.is_err() || failures.failed.load(Ordering::Acquire) {
+            lanes.abort_audio();
+            if let Some(audio_job) = pending_seg_audio.as_ref() {
+                audio_job.abort();
+            }
+        }
         lanes.finish(&failures);
 
         let worker_failure = failures.first.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         let failure = match stepped.err() {
             Some(Error::Cancelled) => Some(Error::Cancelled),
             Some(Error::Engine(message)) if message == PAINTERS_STOPPED => {
-                worker_failure.or(Some(Error::Engine(message)))
+                if let Some(error) = worker_failure {
+                    Some(error)
+                } else if pending_seg_audio.as_ref().is_some_and(PendingSegmentAudio::has_failed) {
+                    pending_seg_audio.take().and_then(|audio_job| audio_job.finish().err())
+                } else {
+                    Some(Error::Engine(message))
+                }
             }
             Some(error) => Some(error),
             None => worker_failure,
@@ -1407,6 +1558,11 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             return Err(if config.cancel.is_cancelled() { Error::Cancelled } else { error });
         }
     }
+
+    let pre_encoded_audio = match pending_seg_audio.take() {
+        Some(audio_job) => audio_job.finish()?,
+        None => None,
+    };
 
     for (entry, mut seg_guard) in cached_writes {
         commit_cached_segment(&seg_guard.path, &entry.final_path)?;
@@ -1418,7 +1574,8 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     if let Some(mut guard) = partial.take() {
         if let Some(plan) = join.take() {
             let encode_started = Instant::now();
-            join_segments(&plan.config, &plan.files, &plan.list).map_err(Error::Media)?;
+            join_segments_with_audio(&plan.config, &plan.files, &plan.list, pre_encoded_audio.as_deref())
+                .map_err(Error::Media)?;
             profiler.add_encode(encode_started.elapsed());
         }
         guard.keep = true;
@@ -1465,7 +1622,171 @@ fn injected_failure(index: u32) -> Result<(), Error> {
     Ok(())
 }
 
-fn paint(work: Arc<Mutex<Receiver<Task>>>, shared: LaneShared) -> Result<(), Error> {
+struct InFlightGuard {
+    queue: Arc<SegmentQueue>,
+    lane: usize,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.queue.release(self.lane);
+    }
+}
+
+struct SegmentQueue {
+    state: Mutex<SegmentQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+struct SegmentQueueState {
+    lanes: Vec<VecDeque<Task>>,
+    in_flight: Vec<usize>,
+    max_in_flight: usize,
+    total_queued: usize,
+    max_queued: usize,
+    cursor: usize,
+    closed: bool,
+}
+
+impl SegmentQueue {
+    fn new(lane_count: usize, max_in_flight: usize, max_queued: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SegmentQueueState {
+                lanes: (0..lane_count).map(|_| VecDeque::new()).collect(),
+                in_flight: vec![0; lane_count],
+                max_in_flight: max_in_flight.max(1),
+                total_queued: 0,
+                max_queued: max_queued.max(max_in_flight.max(1)),
+                cursor: 0,
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        })
+    }
+
+    fn push(&self, lane: usize, task: Task, failures: &FailureSlot, cancel: &Cancel) -> Result<(), Error> {
+        let tight = task_has_eager_pixels(&task);
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let limit = if tight { state.max_in_flight } else { state.max_queued };
+        while !state.closed && state.total_queued >= limit {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if failures.failed.load(Ordering::Acquire) {
+                return Err(Error::engine(PAINTERS_STOPPED));
+            }
+            let (guard, _) =
+                self.not_full.wait_timeout(state, CANCEL_POLL).unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+        if state.closed {
+            return Err(Error::engine(PAINTERS_STOPPED));
+        }
+        state.lanes[lane].push_back(task);
+        state.total_queued += 1;
+        self.not_empty.notify_one();
+        Ok(())
+    }
+
+    fn pop(self: &Arc<Self>) -> Option<(Task, InFlightGuard)> {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            let count = state.lanes.len();
+            if count > 0 {
+                let mut best: Option<(usize, usize, usize)> = None;
+                let start = state.cursor;
+                for offset in 0..count {
+                    let lane = (start + offset) % count;
+                    let queued = state.lanes[lane].len();
+                    let flying = state.in_flight[lane];
+                    if queued == 0 || flying >= state.max_in_flight {
+                        continue;
+                    }
+                    let better = match best {
+                        None => true,
+                        Some((_, best_flying, best_queued)) => {
+                            flying < best_flying || (flying == best_flying && queued > best_queued)
+                        }
+                    };
+                    if better {
+                        best = Some((lane, flying, queued));
+                    }
+                }
+                if let Some((lane, _, _)) = best {
+                    let task = state.lanes[lane].pop_front().expect("checked non-empty");
+                    state.total_queued -= 1;
+                    state.in_flight[lane] += 1;
+                    state.cursor = (lane + 1) % count;
+                    self.not_full.notify_one();
+                    return Some((task, InFlightGuard { queue: Arc::clone(self), lane }));
+                }
+            }
+            if state.closed && state.total_queued == 0 {
+                return None;
+            }
+            state = self.not_empty.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn release(&self, lane: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.in_flight[lane] = state.in_flight[lane].saturating_sub(1);
+        self.not_empty.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
+fn task_has_eager_pixels(task: &Task) -> bool {
+    let check_list = |list: &DisplayList| {
+        let mut eager = false;
+        list.visit(&mut |item| {
+            if let DisplayItem::Image(image) = item
+                && image.key.starts_with("nsh-motion-video:")
+            {
+                eager = true;
+            }
+        });
+        eager
+    };
+    match task {
+        Task::Paint { list, .. } => check_list(list),
+        Task::Blend { parts, .. } => parts.iter().any(|(list, _)| check_list(list)),
+        Task::Duplicate { .. } => false,
+    }
+}
+
+#[derive(Clone)]
+enum WorkPool {
+    Channel(Arc<Mutex<Receiver<Task>>>),
+    Segmented(Arc<SegmentQueue>),
+}
+
+impl WorkPool {
+    fn next(&self) -> Option<(Task, Option<InFlightGuard>)> {
+        match self {
+            Self::Channel(rx) => {
+                let receiver = rx.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                receiver.recv().ok().map(|task| (task, None))
+            }
+            Self::Segmented(queue) => queue.pop().map(|(task, guard)| (task, Some(guard))),
+        }
+    }
+}
+
+enum WorkSender {
+    Channel(SyncSender<Task>),
+    Segmented(Arc<SegmentQueue>),
+}
+
+fn paint(work: WorkPool, shared: LaneShared) -> Result<(), Error> {
     let output = FrameOutput {
         layout: shared.layout,
         pool: shared.pool.clone(),
@@ -1478,14 +1799,7 @@ fn paint(work: Arc<Mutex<Receiver<Task>>>, shared: LaneShared) -> Result<(), Err
     let mut painters = LanePainters::default();
     let mut blur = BlurBuffers::default();
     let mut scratch = Vec::new();
-    loop {
-        let task = {
-            let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            receiver.recv()
-        };
-        let Ok(task) = task else {
-            return Ok(());
-        };
+    while let Some((task, in_flight)) = work.next() {
         if shared.cancel.is_cancelled() || shared.failures.failed.load(Ordering::Acquire) {
             continue;
         }
@@ -1494,19 +1808,20 @@ fn paint(work: Arc<Mutex<Receiver<Task>>>, shared: LaneShared) -> Result<(), Err
                 injected_failure(index)?;
                 let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
                 cached_frame(&output, key, || paint_list(painter, &list, &output, &mut scratch))
-                    .and_then(|frame| sink.store(index, frame, &shared.events))
+                    .and_then(|frame| sink.store(index, frame, &shared.events, in_flight))
             }
             Task::Blend { sink, index, key, parts, total, on_gpu } => {
                 let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
                 cached_frame(&output, key, || blend(painter, &mut blur, &parts, total, &output))
-                    .and_then(|frame| sink.store(index, frame, &shared.events))
+                    .and_then(|frame| sink.store(index, frame, &shared.events, in_flight))
             }
-            Task::Duplicate { sink, index } => sink.duplicate(index),
+            Task::Duplicate { sink, index } => sink.duplicate(index, in_flight),
         };
         if let Err(error) = outcome {
             return if writer_stopped(&error, PUMP_STOPPED) { Ok(()) } else { Err(error) };
         }
     }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1642,6 +1957,7 @@ fn paint_list(
     output: &FrameOutput,
     scratch: &mut Vec<u8>,
 ) -> Result<Frame, Error> {
+    crate::three::prepare_list(list, painter.gpu_context())?;
     let width = list.size().width.round().max(1.0) as u32;
     let height = list.size().height.round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
@@ -1684,6 +2000,7 @@ struct VideoSettings {
     alpha_background: bool,
     layout: FrameLayout,
     loudness: Option<f64>,
+    segment_threads: Option<u32>,
 }
 
 impl VideoSettings {
@@ -1708,6 +2025,8 @@ impl VideoSettings {
         }
         config.input = self.layout;
         config.loudness = if segment { None } else { self.loudness };
+        config.faststart = !segment;
+        config.threads = if segment { self.segment_threads } else { None };
         config
     }
 }
@@ -1718,10 +2037,27 @@ struct JoinPlan {
     list: PathBuf,
 }
 
+struct DeferredAudio {
+    pending: PendingAudio,
+    expected_meta: CompositionMeta,
+    assets: AssetResolver,
+    decoders: DecoderKill,
+    range_start_s: f64,
+    range_duration_s: f64,
+}
+
 enum LaneTarget {
-    Video { settings: VideoSettings, files: Vec<PathBuf>, inputs: Vec<AudioInput>, segmented: bool },
+    Video {
+        settings: VideoSettings,
+        files: Vec<PathBuf>,
+        inputs: Vec<AudioInput>,
+        segmented: bool,
+        deferred_audio: Option<Box<DeferredAudio>>,
+    },
     Null,
-    Frames { sink: Sink },
+    Frames {
+        sink: Sink,
+    },
 }
 
 #[derive(Clone)]
@@ -1771,8 +2107,9 @@ struct Lanes {
     window: usize,
     target: LaneTarget,
     shared: LaneShared,
-    queue: Option<SyncSender<Task>>,
+    queue: Option<WorkSender>,
     painters: Vec<thread::JoinHandle<()>>,
+    audio_abort: Option<Arc<AtomicBool>>,
 }
 
 impl Lanes {
@@ -1785,8 +2122,17 @@ impl Lanes {
         shared: LaneShared,
     ) -> Result<Self, Error> {
         let (done_sender, done_receiver) = mpsc::channel();
-        let (queue, work) = mpsc::sync_channel::<Task>(threads * 2);
-        let work = Arc::new(Mutex::new(work));
+        let segmented = first.len() > 1;
+        let (queue, work) = if segmented {
+            let max_in_flight = (threads * 2).max(4);
+            let window_frames: usize = total.iter().take(window).map(|&n| n as usize).sum();
+            let max_queued = window_frames.clamp(max_in_flight * 2, 1024);
+            let seg_queue = SegmentQueue::new(first.len(), max_in_flight, max_queued);
+            (WorkSender::Segmented(seg_queue.clone()), WorkPool::Segmented(seg_queue))
+        } else {
+            let (tx, rx) = mpsc::sync_channel::<Task>(threads * 2);
+            (WorkSender::Channel(tx), WorkPool::Channel(Arc::new(Mutex::new(rx))))
+        };
         let mut painters = Vec::with_capacity(threads);
         for index in 0..threads {
             let work = work.clone();
@@ -1815,6 +2161,7 @@ impl Lanes {
             shared,
             queue: Some(queue),
             painters,
+            audio_abort: None,
         })
     }
 
@@ -1861,24 +2208,10 @@ impl Lanes {
     fn spawn(&mut self, lane: usize) -> Result<Lane, Error> {
         let (first, total) = (self.first[lane], self.total[lane]);
         let (sink, pump) = match &mut self.target {
-            LaneTarget::Video { settings, files, inputs, segmented } => {
+            LaneTarget::Video { settings, files, inputs, segmented, deferred_audio } => {
                 let segmented = *segmented;
                 let mut encoder = settings.encoder(&files[lane], total, segmented);
-                if !segmented {
-                    encoder.audio = std::mem::take(inputs);
-                }
-                encoder.validate().map_err(Error::Media)?;
-                let spawned = Encoder::spawn(encoder)?;
-                #[cfg(target_os = "macos")]
-                if !segmented
-                    && !self.shared.flatten
-                    && self.shared.layout == FrameLayout::Rgba
-                    && let Some(pool) = spawned.zero_copy_pool()
-                {
-                    let _ = self.shared.apple_pool.set(pool);
-                }
-                let _ = self.shared.events.send(Event::Encoders(vec![spawned.cancel_handle()]));
-                let writer = OrderedWriter::new(spawned, 4)?;
+                let deferred = if !segmented { deferred_audio.take() } else { None };
                 let (job_sender, jobs) = mpsc::sync_channel::<FrameJob>(self.painters.len() * 2);
                 let done = LaneDone { lane, sender: self.done_sender.clone() };
                 let events = self.shared.events.clone();
@@ -1886,17 +2219,79 @@ impl Lanes {
                 let failures = self.shared.failures.clone();
                 let profiler = self.shared.profiler.clone();
                 let (hashes, flatten) = (self.shared.hashes, self.shared.flatten);
-                let pump = thread::Builder::new()
-                    .name(format!("nsh-motion-pump-{lane}"))
-                    .spawn(move || {
-                        let _done = done;
-                        if let Err(error) =
-                            pump_frames(writer, jobs, hashes, first, total, events, cancel, flatten, profiler)
-                        {
-                            record_failure(&failures, error);
-                        }
-                    })
-                    .map_err(|error| Error::io("spawning the frame pump thread", error))?;
+                let pump = if let Some(deferred) = deferred {
+                    self.audio_abort = Some(deferred.pending.abort.clone());
+                    #[cfg(target_os = "macos")]
+                    let apple_pool = self.shared.apple_pool.clone();
+                    #[cfg(target_os = "macos")]
+                    let layout = self.shared.layout;
+                    thread::Builder::new()
+                        .name(format!("nsh-motion-pump-{lane}"))
+                        .spawn(move || {
+                            let _done = done;
+                            let run = || -> Result<(), Error> {
+                                let (clips, audio_meta) = deferred.pending.finish()?;
+                                if audio_meta != deferred.expected_meta {
+                                    return Err(Error::Metadata(format!(
+                                        "composition `{}` resolved differently in the audio pre-pass and the frames",
+                                        audio_meta.id
+                                    )));
+                                }
+                                let mut videos = VideoFrames::new(deferred.assets.clone(), deferred.decoders);
+                                encoder.audio = audio_inputs(
+                                    &clips,
+                                    &deferred.assets,
+                                    &mut videos,
+                                    deferred.range_start_s,
+                                    deferred.range_duration_s,
+                                )?;
+                                encoder.validate().map_err(Error::Media)?;
+                                let spawned = Encoder::spawn(encoder)?;
+                                #[cfg(target_os = "macos")]
+                                if !segmented
+                                    && !flatten
+                                    && layout == FrameLayout::Rgba
+                                    && let Some(pool) = spawned.zero_copy_pool()
+                                {
+                                    let _ = apple_pool.set(pool);
+                                }
+                                let _ = events.send(Event::Encoders(vec![spawned.cancel_handle()]));
+                                let writer = OrderedWriter::new(spawned, 8)?;
+                                pump_frames(writer, jobs, hashes, first, total, events, cancel, flatten, profiler)
+                            };
+                            if let Err(error) = run() {
+                                record_failure(&failures, error);
+                            }
+                        })
+                        .map_err(|error| Error::io("spawning the frame pump thread", error))?
+                } else {
+                    if !segmented {
+                        encoder.audio = std::mem::take(inputs);
+                    }
+                    encoder.validate().map_err(Error::Media)?;
+                    let spawned = Encoder::spawn(encoder)?;
+                    #[cfg(target_os = "macos")]
+                    if !segmented
+                        && !self.shared.flatten
+                        && self.shared.layout == FrameLayout::Rgba
+                        && let Some(pool) = spawned.zero_copy_pool()
+                    {
+                        let _ = self.shared.apple_pool.set(pool);
+                    }
+                    let _ = self.shared.events.send(Event::Encoders(vec![spawned.cancel_handle()]));
+                    let writer = OrderedWriter::new(spawned, 8)?;
+                    thread::Builder::new()
+                        .name(format!("nsh-motion-pump-{lane}"))
+                        .spawn(move || {
+                            let _done = done;
+                            if let Err(error) =
+                                pump_frames(writer, jobs, hashes, first, total, events, cancel, flatten, profiler)
+                            {
+                                record_failure(&failures, error);
+                            }
+                        })
+                        .map_err(|error| Error::io("spawning the frame pump thread", error))?
+                };
                 (Sink::Pump(job_sender), Some(pump))
             }
             LaneTarget::Null => {
@@ -1926,13 +2321,23 @@ impl Lanes {
         self.open[lane].as_ref().and_then(|opened| opened.sink.clone()).ok_or_else(|| Error::engine(PAINTERS_STOPPED))
     }
 
-    fn dispatch(&self, task: Task) -> Result<(), Error> {
-        let queue = self.queue.as_ref().ok_or_else(|| Error::engine(PAINTERS_STOPPED))?;
-        queue.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED))
+    fn dispatch(&self, lane: usize, task: Task, failures: &FailureSlot, cancel: &Cancel) -> Result<(), Error> {
+        match self.queue.as_ref().ok_or_else(|| Error::engine(PAINTERS_STOPPED))? {
+            WorkSender::Channel(queue) => queue.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED)),
+            WorkSender::Segmented(queue) => queue.push(lane, task, failures, cancel),
+        }
+    }
+
+    fn abort_audio(&self) {
+        if let Some(abort) = &self.audio_abort {
+            abort.store(true, Ordering::Release);
+        }
     }
 
     fn finish(&mut self, failures: &FailureSlot) {
-        self.queue = None;
+        if let Some(WorkSender::Segmented(queue)) = self.queue.take() {
+            queue.close();
+        }
         for handle in self.painters.drain(..) {
             if handle.join().is_err() {
                 record_failure(failures, Error::engine("a paint thread panicked"));
@@ -1949,6 +2354,22 @@ impl Lanes {
             }
         }
     }
+}
+
+fn segment_window(segments: Segments, lane_count: usize, concurrency: usize, cores: usize) -> usize {
+    let cap = (cores / 4).clamp(2, 4);
+    match segments {
+        Segments::Off => 1,
+        Segments::Count(count) => (count as usize).min(lane_count).min(cap).max(1),
+        Segments::Auto => lane_count.min(concurrency).min(cap).max(1),
+    }
+}
+
+fn segment_threads(window: usize, cores: usize) -> Option<u32> {
+    if window <= 1 {
+        return None;
+    }
+    Some(((cores * 3 / 2) / window).clamp(2, cores.max(2)) as u32)
 }
 
 fn segment_frame_counts(segments: Segments, total: u32, fps: f64) -> Result<Vec<u32>, Error> {
@@ -2013,6 +2434,9 @@ fn blend(
     let Some((first, _)) = parts.first() else {
         return Err(Error::engine("a blended frame has no sub-frames"));
     };
+    for (list, _) in parts {
+        crate::three::prepare_list(list, painter.gpu_context())?;
+    }
     #[cfg(target_os = "macos")]
     if let Some(frame) = paint_into_pixel_buffer(painter, output, |painter, surface| {
         painter.paint_blended_into_io_surface(parts, total, surface)
@@ -2079,6 +2503,20 @@ impl SubFrames {
     }
 }
 
+fn parts_key(hashes: impl Iterator<Item = [u8; 32]>, samples: u32) -> [u8; 32] {
+    let mut hashes = hashes;
+    let Some(first) = hashes.next() else { return [0; 32] };
+    if samples == 1 {
+        return first;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&first);
+    for hash in hashes {
+        hasher.update(&hash);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 pub(crate) struct Stepped {
     pub(crate) key: [u8; 32],
     pub(crate) parts: Vec<(DisplayList, u32)>,
@@ -2109,6 +2547,8 @@ pub(crate) struct Stepper {
     preloader: Painter,
     videos: VideoFrames,
     three: Arc<crate::three::ThreeScenes>,
+    sksl: Arc<crate::sksl::SkslShaders>,
+    lottie: Arc<crate::lottie::LottieSlots>,
     webgpu: crate::webgpu_views::WebGpuCanvases,
     gpu_views: Option<GpuFrames>,
     seen_images: FxHashSet<Arc<str>>,
@@ -2116,6 +2556,7 @@ pub(crate) struct Stepper {
     meta: CompositionMeta,
     offsets: Vec<f64>,
     samples: u32,
+    start_frame: u32,
 }
 
 impl Stepper {
@@ -2124,9 +2565,21 @@ impl Stepper {
         setup: StepSetup<'_>,
         cancel: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, Error> {
+        Self::start_sharing(bundle, setup, KitAnswers::default(), None, false, None, cancel)
+    }
+
+    fn start_sharing(
+        bundle: &Bundle,
+        setup: StepSetup<'_>,
+        answers: KitAnswers,
+        shared_fonts: Option<Arc<FontRegistry>>,
+        audio_pass: bool,
+        frames: Option<FrameSpan>,
+        cancel: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, Error> {
         let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
         let viewport = Size::new(Points(1920.0), Points(1080.0));
-        let fonts = Arc::new(FontRegistry::new(setup.system_fonts));
+        let fonts = shared_fonts.unwrap_or_else(|| Arc::new(FontRegistry::new(setup.system_fonts)));
         let mut driver = Driver::start_with(
             bundle,
             viewport,
@@ -2135,12 +2588,21 @@ impl Stepper {
             DriverOptions { track_animations: false, delay_timeout: setup.delay_timeout },
         )?;
         driver.set_fonts(fonts.clone());
+        driver.share_kit_answers(answers);
         driver.set_cancel_check(cancel);
+        if audio_pass {
+            driver.set_audio_pass(true)?;
+        }
         if let Some(props) = setup.props {
             driver.set_props(props.clone())?;
         }
         let meta = driver.select(setup.composition)?;
-        let blur = setup.motion_blur.or(meta.motion_blur);
+        let start_frame = if !audio_pass && bundle.studio && bundle_can_direct_seek(bundle) {
+            resolve_range(frames, &meta)?.start
+        } else {
+            0
+        };
+        let blur = (!audio_pass).then(|| setup.motion_blur.or(meta.motion_blur)).flatten();
         let samples = blur.map_or(1, |blur| blur.samples);
         let shutter = blur.map_or(0.0, |blur| blur.shutter_angle / 360.0);
         let offsets = (0..samples).map(|index| f64::from(index) / f64::from(samples) * shutter).collect();
@@ -2155,7 +2617,9 @@ impl Stepper {
         preloader.set_image_store(setup.images.clone());
         let videos = VideoFrames::new(assets.clone(), setup.decoders);
         let three = driver.three_scenes();
-        Ok(Self {
+        let sksl = driver.sksl_shaders();
+        let lottie = driver.lottie_slots();
+        let mut stepper = Self {
             driver,
             scene,
             fonts,
@@ -2165,6 +2629,8 @@ impl Stepper {
             preloader,
             videos,
             three,
+            sksl,
+            lottie,
             webgpu: crate::webgpu_views::WebGpuCanvases::default(),
             gpu_views: setup.gpu_views.then(GpuFrames::default),
             seen_images: FxHashSet::default(),
@@ -2172,7 +2638,30 @@ impl Stepper {
             meta,
             offsets,
             samples,
-        })
+            start_frame,
+        };
+        if start_frame > 0 {
+            // why: nsh-core's Animator anchors timing animations on their first tick, so Composition's clock must anchor at t = 0 before jumping.
+            for batch in stepper.driver.take_pending() {
+                stepper.scene.apply(&batch);
+            }
+            let finished = stepper.scene.tick(0.0);
+            stepper.driver.report_finished(finished)?;
+            let mut cursor = 0u32;
+            while let Some(boundary) =
+                next_overlapping_sequence_start(&stepper.driver.studio().tracks, cursor, start_frame)
+            {
+                stepper.driver.seek_to(boundary);
+                stepper.step(boundary, false)?;
+                cursor = boundary;
+            }
+            stepper.driver.seek_to(start_frame);
+        }
+        Ok(stepper)
+    }
+
+    pub(crate) fn start_frame(&self) -> u32 {
+        self.start_frame
     }
 
     pub(crate) fn meta(&self) -> &CompositionMeta {
@@ -2205,7 +2694,8 @@ impl Stepper {
 
     pub(crate) fn step(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
         let mut subframes = SubFrames::new();
-        for &offset in &self.offsets {
+        let offsets = if paint { &self.offsets[..] } else { &self.offsets[..1] };
+        for &offset in offsets {
             let output = self.driver.step_at(frame, offset)?;
             for batch in &output.batches {
                 self.scene.apply(batch);
@@ -2233,6 +2723,8 @@ impl Stepper {
             list.set_fonts(self.fonts.version());
             crate::remote::resolve_images(&mut list)?;
             self.videos.resolve(&mut list)?;
+            self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
+            self.lottie.resolve(&mut list, output.time * self.meta.fps)?;
             self.three.resolve(&mut list)?;
             self.webgpu.resolve(&mut list)?;
             if let Some(views) = self.gpu_views.as_mut() {
@@ -2333,6 +2825,8 @@ fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
                     DisplayItem::Image(image) => {
                         image.key.starts_with(nsh_render::GPU_VIEW_FRAME)
                             || image.key.starts_with(crate::three::RESOLVED)
+                            || image.key.starts_with(crate::sksl::RESOLVED)
+                            || image.key.starts_with(crate::lottie::RESOLVED)
                             || image.key.starts_with(crate::webgpu_views::RESOLVED)
                     }
                     _ => false,
@@ -2384,7 +2878,21 @@ fn lane_painter(
     painter.set_gpu(gpu);
     painter.set_image_store(images.clone());
     painter.set_texture_source(Arc::new(KitTextures));
+    painter.set_skia_image_source(Arc::new(CompositeSkiaImages));
     Ok(painter)
+}
+
+struct CompositeSkiaImages;
+
+impl nsh_render::SkiaImageSource for CompositeSkiaImages {
+    fn image(
+        &self,
+        pixels: &Arc<nsh_scene::display::Pixels>,
+        ctx: &mut nsh_render::SkiaImageContext<'_>,
+    ) -> Option<Result<nsh_render::SkiaImage, String>> {
+        nsh_render::SkiaImageSource::image(&nsh_render::lottie::LottieImages, pixels, ctx)
+            .or_else(|| nsh_render::SkiaImageSource::image(&crate::sksl::SkslImages, pixels, ctx))
+    }
 }
 
 struct KitTextures;
@@ -2488,6 +2996,7 @@ struct SegmentCacheEntry {
 struct SegmentKeyParams<'a> {
     bundle_bytes: &'a [u8],
     props_json: &'a [u8],
+    studio_json: &'a [u8],
     composition_id: &'a str,
     width: u32,
     height: u32,
@@ -2649,6 +3158,7 @@ fn segment_cache_key(params: &SegmentKeyParams<'_>, start_frame: u32, end_frame:
     hasher.update(b"nsh-motion-segment-cache-v1");
     put_bytes(&mut hasher, params.bundle_bytes);
     put_bytes(&mut hasher, params.props_json);
+    put_bytes(&mut hasher, params.studio_json);
     put_str(&mut hasher, params.composition_id);
     hasher.update(&start_frame.to_le_bytes());
     hasher.update(&end_frame.to_le_bytes());
@@ -2710,45 +3220,32 @@ fn drain_ordered_frames(
     flatten: bool,
     mut emit: impl FnMut(u32, Frame, bool) -> Result<(), Error>,
 ) -> Result<bool, Error> {
-    let mut pending: BTreeMap<u32, FrameKind> = BTreeMap::new();
+    let mut pending: BTreeMap<u32, (FrameKind, Option<InFlightGuard>)> = BTreeMap::new();
     let mut next = first;
-    let mut held: Option<(u32, Frame)> = None;
-    let mut held_pixels: Option<Frame> = None;
+    let mut last: Option<Frame> = None;
     for job in jobs {
         if cancel.is_cancelled() {
             continue;
         }
-        pending.insert(job.index, job.kind);
-        while let Some(kind) = pending.remove(&next) {
+        pending.insert(job.index, (job.kind, job._in_flight));
+        while let Some((kind, _guard)) = pending.remove(&next) {
             match kind {
                 FrameKind::Paint(frame) => {
                     let frame = if flatten { flatten_over_black(&frame)? } else { frame };
-                    if let Some((index, previous)) = held.take() {
-                        emit(index, previous, false)?;
-                    }
-                    held = Some((next, frame));
-                    held_pixels = None;
+                    last = Some(frame.clone());
+                    emit(next, frame, false)?;
                 }
                 FrameKind::Duplicate => {
-                    if let Some((index, frame)) = held.take() {
-                        let copy = frame.clone();
-                        emit(index, frame, false)?;
-                        emit(next, copy.clone(), true)?;
-                        held_pixels = Some(copy);
-                    } else if let Some(pixels) = held_pixels.as_ref() {
-                        emit(next, pixels.clone(), true)?;
-                    } else {
+                    let Some(pixels) = last.as_ref() else {
                         return Err(Error::Media(nsh_media::MediaError::Writer(format!(
                             "frame {next} is held but no earlier frame was painted"
                         ))));
-                    }
+                    };
+                    emit(next, pixels.clone(), true)?;
                 }
             }
             next = next.saturating_add(1);
         }
-    }
-    if let Some((index, frame)) = held.take().filter(|_| !cancel.is_cancelled()) {
-        emit(index, frame, false)?;
     }
     Ok(next.saturating_sub(first) == total)
 }
@@ -2836,16 +3333,330 @@ fn write_frame(
 
 // why: Rolldown tree-shakes unused Audio, Video and Narration components but keeps postClip whenever audio is reachable.
 fn bundle_may_emit_audio(bundle: &Bundle) -> bool {
-    bundle.code().contains(crate::driver::AUDIO_POST)
+    let code = bundle.code();
+    let needle = crate::driver::AUDIO_POST;
+    code.match_indices(needle).any(|(start, _)| matches!(code.as_bytes().get(start + needle.len()), Some(b'"' | b'\'')))
+}
+
+fn any_user_line(bundle: &Bundle, mut check: impl FnMut(&str) -> bool) -> bool {
+    let code = bundle.code();
+    let mut in_internal = code.contains("//#region ");
+    for line in code.lines() {
+        if let Some(region) = line.strip_prefix("//#region ") {
+            in_internal = crate::bundle::is_internal_module_path(region.trim());
+            continue;
+        }
+        if line == "//#endregion" {
+            in_internal = false;
+            continue;
+        }
+        if !in_internal && check(line) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bundle_imports_nsh_list(bundle: &Bundle) -> bool {
+    bundle.code().lines().any(|line| {
+        line.contains("\"nsh:rt\"")
+            && line
+                .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
+                .any(|ident| ident == "list")
+    })
+}
+
+fn bundle_needs_layout_for_audio(bundle: &Bundle) -> bool {
+    bundle_imports_nsh_list(bundle)
+        || any_user_line(bundle, |line| {
+            line.contains("scrollTo")
+                || line.contains("requestAnimationFrame")
+                || line.contains("onLayout")
+                || line.contains("\"scroll\"")
+                || line.contains("'scroll'")
+        })
+}
+
+fn next_overlapping_sequence_start(tracks: &[crate::driver::TrackMeta], after: u32, target: u32) -> Option<u32> {
+    tracks
+        .iter()
+        .filter(|track| track.kind == "sequence")
+        .filter_map(|track| {
+            let from = track.from.ceil();
+            let end = track.end.unwrap_or(f64::INFINITY);
+            if !from.is_finite() || from < 0.0 || from >= f64::from(target) || f64::from(target) >= end {
+                return None;
+            }
+            let frame = from as u32;
+            (frame > after && frame < target).then_some(frame)
+        })
+        .min()
+}
+
+fn bundle_can_direct_seek(bundle: &Bundle) -> bool {
+    if bundle.extensions.ui_sets().len() > 2
+        || bundle.code().contains("gpuView")
+        || bundle.code().contains("font-register")
+        || bundle.code().contains("transitionSeries")
+        || bundle_imports_nsh_list(bundle)
+    {
+        return false;
+    }
+    !any_user_line(bundle, |line| {
+        line.contains("scrollTo")
+            || line.contains("onScroll")
+            || line.contains("\"scroll\"")
+            || line.contains("'scroll'")
+            || line.contains("setTimeout")
+            || line.contains("setInterval")
+            || line.contains("requestAnimationFrame")
+            || line.contains("registerFont")
+            || line.contains("Date.now")
+            || line.contains("new Date")
+            || line.contains("performance.now")
+            || line.contains("queueMicrotask")
+            || line.contains("Promise")
+            || line.contains("async ")
+            || line.contains("async(")
+            || line.contains("delayRender")
+            || line.contains("kitCall")
+            || line.contains("useKit")
+            || line.contains("effect(")
+            || line.contains("onCleanup(")
+            || line.contains("cleanup(")
+            || line.contains("createAnimatedValue")
+            || line.contains("onFinish")
+            || line.contains("onFirstFrame")
+            || line.contains("onReady")
+            || line.contains("shadertransition")
+            || line.contains("screentransition")
+            || line.contains("ShaderTransition")
+            || line.contains("ScreenTransition")
+            || line.contains("transition:")
+            || line.contains("layoutTransition")
+            || line.contains("LayoutAnimation")
+            || line.contains("Math.random")
+            || line.contains("nsh.time")
+            || line.contains("premountFor")
+            || line.contains("postmountFor")
+            || line.contains("_$cond(")
+    })
 }
 
 struct AudioPass<'a> {
+    answers: KitAnswers,
     props: Option<&'a Value>,
     composition: Option<&'a str>,
     system_fonts: bool,
-    motion_blur: Option<MotionBlur>,
     scale: f32,
     delay_timeout: Duration,
+}
+
+struct OwnedAudioPass {
+    answers: KitAnswers,
+    fonts: SharedFonts,
+    props: Option<Value>,
+    composition: Option<String>,
+    scale: f32,
+    delay_timeout: Duration,
+}
+
+type AudioPassOutput = Result<(Vec<crate::MixClip>, CompositionMeta), Error>;
+
+struct PendingAudio {
+    handle: Option<thread::JoinHandle<AudioPassOutput>>,
+    abort: Arc<AtomicBool>,
+}
+
+impl PendingAudio {
+    fn finish(mut self) -> AudioPassOutput {
+        match self.handle.take().expect("audio thread").join() {
+            Ok(result) => result,
+            Err(_) => Err(Error::engine("the audio pre-pass thread panicked")),
+        }
+    }
+}
+
+impl Drop for PendingAudio {
+    fn drop(&mut self) {
+        self.abort.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct PendingSegmentAudio {
+    handle: Option<thread::JoinHandle<Result<Option<PathBuf>, Error>>>,
+    abort: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    pass_abort: Option<Arc<AtomicBool>>,
+}
+
+impl PendingSegmentAudio {
+    fn abort(&self) {
+        self.abort.store(true, Ordering::Release);
+        if let Some(pass) = &self.pass_abort {
+            pass.store(true, Ordering::Release);
+        }
+    }
+
+    fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn finish(mut self) -> Result<Option<PathBuf>, Error> {
+        match self.handle.take().expect("segment audio thread").join() {
+            Ok(result) => result,
+            Err(_) => Err(Error::engine("the segment audio thread panicked")),
+        }
+    }
+}
+
+impl Drop for PendingSegmentAudio {
+    fn drop(&mut self) {
+        self.abort();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_segment_audio_from_deferred(
+    deferred: Box<DeferredAudio>,
+    output: PathBuf,
+    container: Container,
+    bitrate: Option<u64>,
+    loudness: Option<f64>,
+    cancel: Cancel,
+) -> Result<PendingSegmentAudio, Error> {
+    let abort = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicBool::new(false));
+    let thread_abort = abort.clone();
+    let thread_failed = failed.clone();
+    let pass_abort = Some(deferred.pending.abort.clone());
+    let handle = thread::Builder::new()
+        .name("nsh-motion-seg-audio".into())
+        .spawn(move || {
+            let result = (|| -> Result<Option<PathBuf>, Error> {
+                let (clips, audio_meta) = deferred.pending.finish()?;
+                if audio_meta != deferred.expected_meta {
+                    return Err(Error::Metadata(format!(
+                        "composition `{}` resolved differently in the audio pre-pass and the frames",
+                        audio_meta.id
+                    )));
+                }
+                let mut videos = VideoFrames::new(deferred.assets.clone(), deferred.decoders);
+                let inputs = audio_inputs(
+                    &clips,
+                    &deferred.assets,
+                    &mut videos,
+                    deferred.range_start_s,
+                    deferred.range_duration_s,
+                )?;
+                if inputs.is_empty() {
+                    return Ok(None);
+                }
+                encode_segment_audio(&output, container, &inputs, deferred.range_duration_s, bitrate, loudness, || {
+                    cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
+                })
+                .map_err(Error::Media)?;
+                Ok(Some(output))
+            })();
+            if result.is_err() {
+                thread_failed.store(true, Ordering::Release);
+            }
+            result
+        })
+        .map_err(|error| Error::io("spawning the segment audio thread", error))?;
+    Ok(PendingSegmentAudio { handle: Some(handle), abort, failed, pass_abort })
+}
+
+fn spawn_segment_audio(
+    inputs: Vec<AudioInput>,
+    output: PathBuf,
+    container: Container,
+    duration_s: f64,
+    bitrate: Option<u64>,
+    loudness: Option<f64>,
+    cancel: Cancel,
+) -> Result<PendingSegmentAudio, Error> {
+    let abort = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicBool::new(false));
+    let thread_abort = abort.clone();
+    let thread_failed = failed.clone();
+    let handle = thread::Builder::new()
+        .name("nsh-motion-seg-audio".into())
+        .spawn(move || {
+            let result = encode_segment_audio(&output, container, &inputs, duration_s, bitrate, loudness, || {
+                cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
+            })
+            .map_err(Error::Media)
+            .map(|()| Some(output));
+            if result.is_err() {
+                thread_failed.store(true, Ordering::Release);
+            }
+            result
+        })
+        .map_err(|error| Error::io("spawning the segment audio thread", error))?;
+    Ok(PendingSegmentAudio { handle: Some(handle), abort, failed, pass_abort: None })
+}
+
+fn spawn_audio_pass(
+    bundle: Arc<Bundle>,
+    pass: OwnedAudioPass,
+    cancel: Cancel,
+    profiler: Arc<Profiler>,
+) -> Result<PendingAudio, Error> {
+    let abort = Arc::new(AtomicBool::new(false));
+    let thread_abort = abort.clone();
+    let handle = thread::Builder::new()
+        .name("nsh-motion-audio".into())
+        .stack_size(ENGINE_STACK_BYTES)
+        .spawn(move || {
+            let started = Instant::now();
+            let check_cancel = cancel.clone();
+            let check_abort = thread_abort.clone();
+            let outcome = step_audio_pass_inner(
+                &bundle,
+                AudioPass {
+                    answers: pass.answers,
+                    props: pass.props.as_ref(),
+                    composition: pass.composition.as_deref(),
+                    system_fonts: pass.fonts.system_fonts(),
+                    scale: pass.scale,
+                    delay_timeout: pass.delay_timeout,
+                },
+                Some(pass.fonts),
+                move || check_cancel.is_cancelled() || check_abort.load(Ordering::Acquire),
+            );
+            profiler.add_audio_prepass(started.elapsed());
+            outcome.map(|audio| (audio.mix_clips(), audio.meta))
+        })
+        .map_err(|error| Error::io("spawning the audio pre-pass thread", error))?;
+    Ok(PendingAudio { handle: Some(handle), abort })
+}
+
+struct AudioStepper {
+    clips: Vec<crate::MixClip>,
+    studio: crate::driver::StudioInfo,
+    #[cfg(test)]
+    three: Arc<crate::three::ThreeScenes>,
+    #[cfg(test)]
+    sksl: Arc<crate::sksl::SkslShaders>,
+    #[cfg(test)]
+    lottie: Arc<crate::lottie::LottieSlots>,
+    meta: CompositionMeta,
+}
+
+impl AudioStepper {
+    fn mix_clips(&self) -> Vec<crate::MixClip> {
+        self.clips.clone()
+    }
+
+    fn studio(&self) -> crate::driver::StudioInfo {
+        self.studio.clone()
+    }
 }
 
 // why: ffmpeg takes its audio inputs when it starts, and a clip inside a Sequence or a list row posts only when it mounts.
@@ -2853,36 +3664,268 @@ fn collect_audio(
     bundle: &Bundle,
     pass: AudioPass<'_>,
     cancel: &Cancel,
-) -> Result<(Vec<crate::AudioClip>, CompositionMeta), Error> {
+) -> Result<(Vec<crate::MixClip>, CompositionMeta), Error> {
+    collect_audio_with_fonts(bundle, pass, None, cancel)
+}
+
+fn collect_audio_with_fonts(
+    bundle: &Bundle,
+    pass: AudioPass<'_>,
+    fonts: Option<SharedFonts>,
+    cancel: &Cancel,
+) -> Result<(Vec<crate::MixClip>, CompositionMeta), Error> {
     let check = cancel.clone();
-    let mut stepper = Stepper::start(
+    let audio = step_audio_pass_inner(bundle, pass, fonts, move || check.is_cancelled())?;
+    Ok((audio.clips, audio.meta))
+}
+
+fn step_audio_pass(bundle: &Bundle, pass: AudioPass<'_>, cancel: &Cancel) -> Result<AudioStepper, Error> {
+    let check = cancel.clone();
+    step_audio_pass_inner(bundle, pass, None, move || check.is_cancelled())
+}
+
+fn bundle_needs_clock_for_audio(bundle: &Bundle) -> bool {
+    let code = bundle.code();
+    code.contains(crate::video::CARRIER)
+        || any_user_line(bundle, |line| {
+            line.contains("setTimeout")
+                || line.contains("setInterval")
+                || line.contains("Date.now")
+                || line.contains("new Date")
+                || line.contains("performance.now")
+                || line.contains("queueMicrotask")
+                || line.contains("Promise")
+                || line.contains("async ")
+                || line.contains("async(")
+                || line.contains("onFinish")
+                || line.contains("onFirstFrame")
+                || line.contains("onReady")
+                || line.contains("createAnimatedValue(")
+                || line.contains("delayRender")
+                || line.contains("nsh-motion:delay-render")
+                || line.contains("useKit")
+                || line.contains("kitCall")
+                || line.contains("readGzipText")
+                || line.contains("useGzipText")
+                || line.contains("useMediaInfo")
+                || line.contains("useAudioData")
+                || line.contains("useBeats")
+                || line.contains("useSilences")
+                || line.contains("useWaveform")
+        })
+}
+
+fn bundle_needs_timers_for_audio(bundle: &Bundle) -> bool {
+    any_user_line(bundle, |line| {
+        line.contains("setTimeout")
+            || line.contains("setInterval")
+            || line.contains("Date.now")
+            || line.contains("new Date")
+            || line.contains("performance.now")
+            || line.contains("createAnimatedValue(")
+            || line.contains("onFinish")
+    })
+}
+
+#[derive(Clone, Copy)]
+enum AudioStepMode {
+    Sweep,
+    Lite { advance_clock: bool, track_animations: bool },
+    FullScene,
+}
+
+fn step_audio_pass_inner(
+    bundle: &Bundle,
+    pass: AudioPass<'_>,
+    fonts: Option<SharedFonts>,
+    cancelled: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<AudioStepper, Error> {
+    let shared_fonts = fonts.unwrap_or_else(|| SharedFonts::lazy(pass.system_fonts));
+    let needs_layout = bundle_needs_layout_for_audio(bundle);
+    let needs_clock = bundle_needs_clock_for_audio(bundle);
+    if needs_layout {
+        let engine = SkiaTextEngine::with_fonts(shared_fonts.get().clone()).warnings(false);
+        step_audio_pass_with_engine(bundle, pass, shared_fonts, engine, AudioStepMode::FullScene, cancelled)
+    } else if !needs_clock {
+        step_audio_pass_with_engine(
+            bundle,
+            pass,
+            shared_fonts,
+            nsh_core::ApproxTextEngine,
+            AudioStepMode::Sweep,
+            cancelled,
+        )
+    } else if any_user_line(bundle, |line| line.contains("onFirstFrame") || line.contains("onReady")) {
+        step_audio_pass_with_engine(
+            bundle,
+            pass,
+            shared_fonts,
+            nsh_core::ApproxTextEngine,
+            AudioStepMode::FullScene,
+            cancelled,
+        )
+    } else {
+        let track_animations =
+            any_user_line(bundle, |line| line.contains("createAnimatedValue(") || line.contains("onFinish"));
+        let advance_clock = bundle_needs_timers_for_audio(bundle);
+        step_audio_pass_with_engine(
+            bundle,
+            pass,
+            shared_fonts,
+            nsh_core::ApproxTextEngine,
+            AudioStepMode::Lite { advance_clock, track_animations },
+            cancelled,
+        )
+    }
+}
+
+fn step_audio_pass_with_engine<M: nsh_core::TextEngine + 'static>(
+    bundle: &Bundle,
+    pass: AudioPass<'_>,
+    shared_fonts: SharedFonts,
+    text_engine: M,
+    mode: AudioStepMode,
+    cancelled: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<AudioStepper, Error> {
+    let cancelled = Arc::new(cancelled);
+    let viewport = Size::new(Points(1920.0), Points(1080.0));
+    let track_animations = matches!(mode, AudioStepMode::Lite { track_animations: true, .. });
+    let mut driver = Driver::start_with(
         bundle,
-        StepSetup {
-            scale: pass.scale,
-            props: pass.props,
-            composition: pass.composition,
-            motion_blur: pass.motion_blur,
-            system_fonts: pass.system_fonts,
-            decoders: DecoderKill::default(),
-            gpu: None,
-            gpu_views: false,
-            warnings: false,
-            delay_timeout: pass.delay_timeout,
-            images: ImageStore::default(),
-        },
-        move || check.is_cancelled(),
+        viewport,
+        pass.scale,
+        text_engine,
+        DriverOptions { track_animations, delay_timeout: pass.delay_timeout },
     )?;
-    let meta = stepper.meta().clone();
-    if !bundle_may_emit_audio(bundle) {
-        return Ok((Vec::new(), meta));
+    driver.set_shared_fonts(shared_fonts);
+    driver.share_kit_answers(pass.answers);
+    let check_driver = cancelled.clone();
+    driver.set_cancel_check(move || check_driver());
+    driver.set_audio_pass(true)?;
+    if let Some(props) = pass.props {
+        driver.set_props(props.clone())?;
     }
-    for frame in 0..meta.duration_in_frames {
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
+    let meta = driver.select(pass.composition)?;
+    #[cfg(test)]
+    let three = driver.three_scenes();
+    #[cfg(test)]
+    let sksl = driver.sksl_shaders();
+    #[cfg(test)]
+    let lottie = driver.lottie_slots();
+    if bundle_may_emit_audio(bundle) {
+        let frames = meta.duration_in_frames;
+        match mode {
+            AudioStepMode::Sweep => {
+                const AUDIO_SWEEP_CHUNK: u32 = 256;
+                let mut start = 0;
+                while start < frames {
+                    if cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let end = (start + AUDIO_SWEEP_CHUNK).min(frames);
+                    driver.sweep_audio_frames(start, end)?;
+                    start = end;
+                }
+            }
+            AudioStepMode::Lite { advance_clock, .. } => {
+                for frame in 0..frames {
+                    if cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    driver.step_audio_frame(frame, advance_clock)?;
+                }
+            }
+            AudioStepMode::FullScene => {
+                let mut scene = Scene::new(meta.size(), pass.scale);
+                scene.set_background(meta.background);
+                for frame in 0..frames {
+                    if cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let output = driver.step_at(frame, 0.0)?;
+                    for batch in &output.batches {
+                        scene.apply(batch);
+                    }
+                    let finished = scene.tick(output.time);
+                    driver.report_finished(finished)?;
+                    report_scrolls(&mut driver, &mut scene, output.time)?;
+                    for (id, revision) in scene.take_new_shaders() {
+                        driver.report_shader_ready(id, revision);
+                    }
+                }
+            }
         }
-        stepper.step(frame, false)?;
     }
-    Ok((stepper.audio_clips(), meta))
+    Ok(AudioStepper {
+        clips: driver.mix_clips(),
+        studio: driver.studio(),
+        #[cfg(test)]
+        three,
+        #[cfg(test)]
+        sksl,
+        #[cfg(test)]
+        lottie,
+        meta,
+    })
+}
+
+fn collect_audio_and_studio(
+    bundle: &Bundle,
+    pass: AudioPass<'_>,
+    cancel: &Cancel,
+) -> Result<(Vec<crate::MixClip>, CompositionMeta, crate::driver::StudioInfo), Error> {
+    let audio = step_audio_pass(bundle, pass, cancel)?;
+    let clips = audio.mix_clips();
+    let studio = audio.studio();
+    Ok((clips, audio.meta, studio))
+}
+
+pub(crate) struct MixRequest<'a> {
+    pub(crate) entry: &'a Path,
+    pub(crate) extensions: &'a Extensions,
+    pub(crate) props: Option<&'a Value>,
+    pub(crate) composition: Option<&'a str>,
+    pub(crate) frames: Option<FrameSpan>,
+}
+
+pub(crate) struct MixPlan {
+    pub(crate) inputs: Vec<AudioInput>,
+    pub(crate) meta: CompositionMeta,
+    pub(crate) range: FrameRange,
+    pub(crate) studio: crate::driver::StudioInfo,
+}
+
+impl MixPlan {
+    pub(crate) fn start_s(&self) -> f64 {
+        f64::from(self.range.start) / self.meta.fps
+    }
+
+    pub(crate) fn duration_s(&self) -> f64 {
+        f64::from(self.range.end - self.range.start + 1) / self.meta.fps
+    }
+}
+
+pub(crate) fn mix_plan(request: MixRequest<'_>, cancel: &Cancel) -> Result<MixPlan, Error> {
+    let bundle = compile_with(
+        request.entry,
+        &CompileOptions { extensions: request.extensions.clone(), studio: true, ..CompileOptions::default() },
+    )?;
+    let pass = AudioPass {
+        answers: KitAnswers::default(),
+        props: request.props,
+        composition: request.composition,
+        system_fonts: false,
+        scale: 1.0,
+        delay_timeout: DriverOptions::default().delay_timeout,
+    };
+    let (clips, meta, studio) = collect_audio_and_studio(&bundle, pass, cancel)?;
+    let range = resolve_range(request.frames, &meta)?;
+    let start_s = f64::from(range.start) / meta.fps;
+    let duration_s = f64::from(range.end - range.start + 1) / meta.fps;
+    let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
+    let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
+    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
+    Ok(MixPlan { inputs, meta, range, studio })
 }
 
 pub(crate) fn audio_track(
@@ -2893,35 +3936,48 @@ pub(crate) fn audio_track(
     cancel: &Cancel,
     output: &Path,
 ) -> Result<bool, Error> {
-    write_audio(bundle, props, composition, system_fonts, cancel, output, DriverOptions::default().delay_timeout, None)
-        .map(|duration| duration.is_some())
+    let pass = AudioPass {
+        answers: KitAnswers::default(),
+        props,
+        composition,
+        system_fonts,
+        scale: 1.0,
+        delay_timeout: DriverOptions::default().delay_timeout,
+    };
+    write_audio(bundle, pass, cancel, output, AudioOutput::default()).map(|written| written.is_some())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AudioOutput {
+    frames: Option<FrameSpan>,
+    bitrate: Option<u64>,
 }
 
 fn write_audio(
     bundle: &Bundle,
-    props: Option<&Value>,
-    composition: Option<&str>,
-    system_fonts: bool,
+    pass: AudioPass<'_>,
     cancel: &Cancel,
     output: &Path,
-    delay_timeout: Duration,
-    bitrate: Option<u64>,
-) -> Result<Option<f64>, Error> {
-    let pass = AudioPass { props, composition, system_fonts, motion_blur: None, scale: 1.0, delay_timeout };
+    options: AudioOutput,
+) -> Result<Option<(u32, f64)>, Error> {
     let (clips, meta) = collect_audio(bundle, pass, cancel)?;
-    let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
+    let range = resolve_range(options.frames, &meta)?;
+    let frames = range.end - range.start + 1;
+    let start_s = f64::from(range.start) / meta.fps;
+    let duration_s = f64::from(frames) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
-    let inputs = audio_inputs(&clips, &assets, &mut videos, 0.0, duration_s)?;
+    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
     if inputs.is_empty() {
         return Ok(None);
     }
-    let encoded = nsh_media::encode_audio(output, &inputs, duration_s, bitrate, || cancel.is_cancelled());
+    let encoded =
+        nsh_media::encode_audio(output, &inputs, duration_s, options.bitrate, meta.loudness, || cancel.is_cancelled());
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
     encoded?;
-    Ok(Some(duration_s))
+    Ok(Some((frames, duration_s)))
 }
 
 pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
@@ -2942,23 +3998,22 @@ pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
         &job.entry,
         &CompileOptions { extensions: job.extensions.clone(), fps: job.fps, ..CompileOptions::default() },
     )?;
-    let Some(duration_s) = write_audio(
-        &bundle,
-        job.props.as_ref(),
-        job.composition.as_deref(),
-        job.system_fonts,
-        &job.cancel,
-        &temp,
-        job.delay_timeout,
-        job.encoding.audio_bitrate,
-    )?
-    else {
+    let pass = AudioPass {
+        answers: KitAnswers::default(),
+        props: job.props.as_ref(),
+        composition: job.composition.as_deref(),
+        system_fonts: job.system_fonts,
+        scale: 1.0,
+        delay_timeout: job.delay_timeout,
+    };
+    let options = AudioOutput { frames: job.frames, bitrate: job.encoding.audio_bitrate };
+    let Some((frames, duration_s)) = write_audio(&bundle, pass, &job.cancel, &temp, options)? else {
         return Err(Error::invalid(format!("the composition has no sound to write to {}", job.output.display())));
     };
     std::fs::rename(&temp, &job.output)
         .map_err(|error| Error::io(format!("moving the audio file to {}", job.output.display()), error))?;
     partial.keep = true;
-    Ok(AudioSummary { output: job.output.clone(), duration_s, elapsed: started.elapsed() })
+    Ok(AudioSummary { output: job.output.clone(), frames, duration_s, elapsed: started.elapsed() })
 }
 
 pub fn scale_to(
@@ -2970,13 +4025,17 @@ pub fn scale_to(
 ) -> Result<f32, Error> {
     let metas = compositions_with(entry, extensions)?;
     let meta = find_composition(&metas, entry, composition)?;
-    if u64::from(width) * u64::from(meta.height) != u64::from(height) * u64::from(meta.width) {
-        return Err(Error::invalid(format!(
+    size_scale(width, height, meta).ok_or_else(|| {
+        Error::invalid(format!(
             "--size {width}x{height} has different proportions from the composition's {}x{}; give a size with the same proportions, or use --scale",
             meta.width, meta.height
-        )));
-    }
-    Ok(width as f32 / meta.width as f32)
+        ))
+    })
+}
+
+pub(crate) fn size_scale(width: u32, height: u32, meta: &CompositionMeta) -> Option<f32> {
+    (u64::from(width) * u64::from(meta.height) == u64::from(height) * u64::from(meta.width))
+        .then(|| width as f32 / meta.width as f32)
 }
 
 pub(crate) fn draft_scale(
@@ -3046,14 +4105,14 @@ fn check_crop(crop: Crop, size: FrameSize) -> Result<(), Error> {
 }
 
 fn audio_inputs(
-    clips: &[crate::AudioClip],
+    clips: &[crate::MixClip],
     assets: &AssetResolver,
     videos: &mut VideoFrames,
     range_start_s: f64,
     range_duration_s: f64,
 ) -> Result<Vec<AudioInput>, Error> {
     let mut inputs = Vec::with_capacity(clips.len());
-    for clip in clips {
+    for crate::MixClip { clip, mix } in clips {
         let source_start = clip.trim_start_s.max(0.0);
         let source_end = match (clip.trim_end_s, clip.end_s) {
             _ if clip.looped => clip.trim_end_s,
@@ -3094,7 +4153,13 @@ fn audio_inputs(
         input.pitch_semitones = clip.pitch_semitones;
         input.lowpass_hz = clip.lowpass_hz;
         input.highpass_hz = clip.highpass_hz;
-        input.envelope = envelope_from(&clip.envelope, cut);
+        let repeats = clip.looped && mix.loop_curve == nsh_media::LoopCurve::Repeat;
+        input.envelope = if repeats { clip.envelope.clone() } else { envelope_from(&clip.envelope, cut) };
+        input.preserve_pitch = mix.preserve_pitch;
+        input.loop_curve = mix.loop_curve;
+        input.stream_index = mix.stream_index;
+        input.voice = mix.voice;
+        input.duck = mix.duck;
         input.looped = clip.looped;
         if clip.looped {
             input.loop_length_s = clip.end_s.map(|end| end - range_start_s - start_s);
@@ -3170,8 +4235,12 @@ fn resolve_range(frames: Option<FrameSpan>, meta: &CompositionMeta) -> Result<Fr
     }
 }
 
-fn default_concurrency() -> usize {
-    thread::available_parallelism().map(|cores| cores.get()).unwrap_or(1).clamp(1, 8)
+fn default_concurrency(renderer: Renderer) -> usize {
+    let cap = match renderer {
+        Renderer::Gpu => 4,
+        Renderer::Auto | Renderer::Cpu => 8,
+    };
+    thread::available_parallelism().map(|cores| cores.get()).unwrap_or(1).clamp(1, cap)
 }
 
 fn fps_from_f64(fps: f64) -> Result<Fps, Error> {
@@ -3237,6 +4306,53 @@ mod tests {
     }
 
     use super::*;
+
+    fn audio_inputs(
+        clips: &[crate::AudioClip],
+        assets: &AssetResolver,
+        videos: &mut VideoFrames,
+        range_start_s: f64,
+        range_duration_s: f64,
+    ) -> Result<Vec<AudioInput>, Error> {
+        let mixed: Vec<crate::MixClip> =
+            clips.iter().map(|clip| crate::MixClip { clip: clip.clone(), mix: crate::ClipMix::default() }).collect();
+        super::audio_inputs(&mixed, assets, videos, range_start_s, range_duration_s)
+    }
+
+    #[test]
+    fn the_mix_options_reach_the_audio_input_and_a_repeating_curve_is_not_shifted_by_a_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tone.wav"), b"RIFF").unwrap();
+        let clip = crate::AudioClip {
+            src: "tone.wav".into(),
+            start_s: 1.0,
+            end_s: Some(3.0),
+            trim_start_s: 0.0,
+            trim_end_s: Some(0.5),
+            volume: 1.0,
+            envelope: vec![(0.0, 0.0), (0.5, 1.0)],
+            looped: true,
+            from_video: false,
+            pan: 0.0,
+            playback_rate: 4.0,
+            pitch_semitones: 0.0,
+            lowpass_hz: None,
+            highpass_hz: None,
+        };
+        let mix = crate::ClipMix {
+            preserve_pitch: false,
+            loop_curve: nsh_media::LoopCurve::Repeat,
+            stream_index: 2,
+            voice: true,
+            duck: Some(nsh_media::Duck::default()),
+        };
+        let mixed = [crate::MixClip { clip, mix }];
+        let inputs = super::audio_inputs(&mixed, &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 2.0).unwrap();
+        let input = &inputs[0];
+        assert!(!input.preserve_pitch && input.voice && input.stream_index == 2, "{input:?}");
+        assert_eq!((input.loop_curve, input.duck), (nsh_media::LoopCurve::Repeat, Some(nsh_media::Duck::default())));
+        assert_eq!(input.envelope, [(0.0, 0.0), (0.5, 1.0)], "a repeating curve keeps its pass time");
+    }
     use crate::bundle::verbatim_text;
 
     #[test]
@@ -3300,16 +4416,156 @@ mod tests {
         let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/scroll-audio.tsx");
         let bundle = crate::bundle::compile(&entry).unwrap();
         let pass = AudioPass {
+            answers: KitAnswers::default(),
             props: None,
             composition: None,
             system_fonts: false,
-            motion_blur: None,
             scale: 1.0,
             delay_timeout: DriverOptions::default().delay_timeout,
         };
         let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("the pre-pass");
         assert_eq!(clips.len(), 1, "the row the scroll at frame 5 brings into view mounts its clip");
-        assert_eq!(clips[0].start_s, 0.0);
+        assert_eq!(clips[0].clip.start_s, 0.0);
+    }
+
+    #[test]
+    fn audio_prepass_skips_3d_scene_serialization_while_collecting_sequenced_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("scene3d-audio.tsx");
+        std::fs::write(
+            &entry,
+            r#"
+import { mount } from "nsh";
+import { Audio, Composition, Light, Mesh, Scene3D, Sequence, useCurrentFrame } from "nsh-motion";
+
+function Comp() {
+  const frame = useCurrentFrame();
+  return (
+    <Scene3D
+      width={320}
+      height={180}
+      camera={() => ({ position: [frame() * 0.1, 1, 5], target: [0, 0, 0] })}
+    >
+      <Light type="directional" position={[2, 4, 3]} intensity={1.5} />
+      <Mesh geometry="sphere" args={[0.8]} />
+      <Audio src="root.wav" />
+      <Sequence from={4} durationInFrames={6}>
+        <Audio src="late.wav" />
+      </Sequence>
+    </Scene3D>
+  );
+}
+
+mount(<Composition id="c" component={Comp} width={320} height={180} fps={30} durationInFrames={12} />);
+"#,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let stepper = step_audio_pass(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        let clips = stepper.mix_clips();
+        assert_eq!(clips.len(), 2, "collects both root and sequenced audio clips");
+        assert_eq!(stepper.three.description_count(), 0, "does not serialize 3D scenes during audio pre-pass");
+    }
+
+    #[test]
+    fn audio_prepass_skips_runtime_shader_serialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("sksl-audio.tsx");
+        std::fs::write(
+            &entry,
+            r#"
+import { mount, View } from "nsh";
+import { Audio, Composition, RuntimeShader, useCurrentFrame } from "nsh-motion";
+
+function Comp() {
+  const frame = useCurrentFrame();
+  return (
+    <View style={{ width: 64, height: 64 }}>
+      <RuntimeShader
+        source="uniform float uT; vec4 main(vec2 p) { return vec4(uT, 0, 0, 1); }"
+        width={64}
+        height={64}
+        uniforms={{ uT: frame() / 10 }}
+      />
+      <Audio src="root.wav" />
+    </View>
+  );
+}
+
+mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30} durationInFrames={6} />);
+"#,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let stepper = step_audio_pass(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(stepper.mix_clips().len(), 1);
+        assert_eq!(stepper.sksl.description_count(), 0, "does not post RuntimeShader payloads during audio pre-pass");
+    }
+
+    #[test]
+    fn audio_prepass_skips_lottie_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("lottie-audio.tsx");
+        std::fs::write(
+            &entry,
+            r#"
+import { mount, View } from "nsh";
+import { Audio, Composition, Lottie } from "nsh-motion";
+
+const animation = {
+  v: "5.7.4", fr: 30, ip: 0, op: 6, w: 64, h: 64, ddd: 0, assets: [], markers: [],
+  layers: [{
+    ddd: 0, ind: 1, ty: 4, nm: "Dot", sr: 1, ip: 0, op: 6, st: 0, bm: 0,
+    ks: { o: { a: 0, k: 100 }, r: { a: 0, k: 0 }, p: { a: 0, k: [32, 32] }, a: { a: 0, k: [0, 0] }, s: { a: 0, k: [100, 100] } },
+    shapes: [{ ty: "gr", it: [
+      { ty: "el", p: { a: 0, k: [0, 0] }, s: { a: 0, k: [20, 20] }, d: 1 },
+      { ty: "fl", c: { a: 0, k: [1, 1, 1] }, o: { a: 0, k: 100 }, r: 1 },
+      { ty: "tr", p: { a: 0, k: [0, 0] }, a: { a: 0, k: [0, 0] }, s: { a: 0, k: [100, 100] }, r: { a: 0, k: 0 }, o: { a: 0, k: 100 }, sk: { a: 0, k: 0 }, sa: { a: 0, k: 0 } }
+    ] }],
+  }],
+};
+
+function Comp() {
+  return (
+    <View style={{ width: 64, height: 64 }}>
+      <Lottie data={animation} />
+      <Audio src="root.wav" />
+    </View>
+  );
+}
+
+mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30} durationInFrames={6} />);
+"#,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let stepper = step_audio_pass(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(stepper.mix_clips().len(), 1);
+        assert_eq!(stepper.lottie.parse_count(), 0, "does not parse Lottie animations during audio pre-pass");
     }
 
     #[test]
@@ -3515,7 +4771,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             apple_pool: Arc::default(),
         };
-        let result = paint(Arc::new(Mutex::new(tasks)), shared);
+        let result = paint(WorkPool::Channel(Arc::new(Mutex::new(tasks))), shared);
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
 
@@ -3658,10 +4914,10 @@ mount(() => <Composition id="late" width={64} height={64} fps={30} durationInFra
         let late_bundle = crate::bundle::compile(&late_entry).unwrap();
         assert!(bundle_may_emit_audio(&late_bundle), "conditional late audio retains audio helper");
         let pass = AudioPass {
+            answers: KitAnswers::default(),
             props: None,
             composition: None,
             system_fonts: false,
-            motion_blur: None,
             scale: 1.0,
             delay_timeout: DriverOptions::default().delay_timeout,
         };
@@ -3710,6 +4966,7 @@ mount(() => <Composition id="late" width={64} height={64} fps={30} durationInFra
         let base = SegmentKeyParams {
             bundle_bytes: &bytes_a,
             props_json: br#"{"a":1,"b":2}"#,
+            studio_json: b"null",
             composition_id: "comp",
             width: 1280,
             height: 720,
@@ -3743,6 +5000,56 @@ mount(() => <Composition id="late" width={64} height={64} fps={30} durationInFra
         write_canonical_json(&serde_json::json!({"b": 2, "a": 1}), &mut canonical_a);
         write_canonical_json(&serde_json::json!({"a": 1, "b": 2}), &mut canonical_b);
         assert_eq!(canonical_a, canonical_b);
+    }
+
+    #[test]
+    fn the_segment_cache_key_changes_with_the_studio_document() {
+        let bytes = deterministic_bundle_bytes(
+            &crate::bundle::compile(
+                &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/animated.tsx"),
+            )
+            .unwrap(),
+        );
+        let base = SegmentKeyParams {
+            bundle_bytes: &bytes,
+            props_json: b"null",
+            studio_json: b"null",
+            composition_id: "animated",
+            width: 320,
+            height: 180,
+            scale: 1.0,
+            fps: 30.0,
+            codec: Codec::H264,
+            crf: None,
+            bitrate: None,
+            pixel_format: PixelFormat::Yuv420p,
+            encoding: &Encoding::default(),
+            alpha_background: false,
+            motion_blur: None,
+            extension: "mp4",
+            font_fingerprint: &[0; 32],
+        };
+        let plain = segment_cache_key(&base, 0, 11);
+        let document = crate::studio_edits::EditDocument::from_value(
+            &serde_json::json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "Hi" }] }),
+            30.0,
+        )
+        .unwrap();
+        let mut json = Vec::new();
+        write_canonical_json(&document.to_value(), &mut json);
+        let keyed = segment_cache_key(&SegmentKeyParams { studio_json: &json, ..base }, 0, 11);
+        assert_ne!(keyed, plain, "an edited render never reuses a plain segment");
+        let mut again = Vec::new();
+        write_canonical_json(&document.to_value(), &mut again);
+        assert_eq!(keyed, segment_cache_key(&SegmentKeyParams { studio_json: &again, ..base }, 0, 11));
+        let moved = crate::studio_edits::EditDocument::from_value(
+            &serde_json::json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "Hi", "x": 40 }] }),
+            30.0,
+        )
+        .unwrap();
+        let mut moved_json = Vec::new();
+        write_canonical_json(&moved.to_value(), &mut moved_json);
+        assert_ne!(keyed, segment_cache_key(&SegmentKeyParams { studio_json: &moved_json, ..base }, 0, 11));
     }
 
     #[test]
@@ -3908,6 +5215,21 @@ mod plane_tests {
     }
 
     #[test]
+    fn segment_window_and_threads_cap_parallel_encoder_oversubscription() {
+        assert_eq!(super::segment_window(Segments::Off, 1, 8, 16), 1);
+        assert_eq!(super::segment_window(Segments::Count(2), 2, 8, 16), 2);
+        assert_eq!(super::segment_window(Segments::Count(4), 4, 8, 16), 4);
+        assert_eq!(super::segment_window(Segments::Count(16), 16, 8, 16), 4);
+        assert_eq!(super::segment_window(Segments::Auto, 15, 8, 16), 4);
+        assert_eq!(super::segment_window(Segments::Auto, 2, 8, 16), 2);
+        assert_eq!(super::segment_window(Segments::Auto, 15, 1, 16), 1);
+        assert_eq!(super::segment_threads(1, 16), None);
+        assert_eq!(super::segment_threads(2, 16), Some(12));
+        assert_eq!(super::segment_threads(4, 16), Some(6));
+        assert_eq!(super::segment_threads(4, 4), Some(2));
+    }
+
+    #[test]
     fn segments_cut_at_lengths_that_depend_on_the_frame_count_only() {
         assert_eq!(segment_frame_counts(Segments::Off, 10, 30.0).unwrap(), vec![10]);
         assert_eq!(segment_frame_counts(Segments::Count(3), 10, 30.0).unwrap(), vec![4, 3, 3]);
@@ -4018,5 +5340,808 @@ mod plane_tests {
     #[test]
     fn the_cpu_renderer_never_asks_for_a_gpu() {
         assert!(!should_use_gpu(Renderer::Cpu, &one_list(3840.0, 2160.0, Vec::new()), 16).expect("no GPU needed"));
+    }
+
+    #[test]
+    fn overlapped_audio_prepass_muxes_sequenced_audio_and_reports_missing_files() {
+        if !nsh_media::ffmpeg_installed() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("tone.wav");
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/audio_data/tone-1k.wav"), &wav).unwrap();
+        let entry = dir.path().join("overlapped.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Audio, Composition, Light, Mesh, Scene3D, Sequence, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#101018" }}>
+      <Scene3D width={128} height={96} camera={() => ({ position: [frame() * 0.1, 0, 4], target: [0, 0, 0] })} antialias={1} environment="none">
+        <Light type="directional" position={[2, 4, 3]} intensity={1.5} />
+        <Mesh geometry="box" args={[1, 1, 1]} material={{ color: "#38bdf8" }} />
+      </Scene3D>
+      <Sequence from={3} durationInFrames={5}>
+        <Audio src="tone.wav" />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="ov" width={128} height={96} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+        )
+        .unwrap();
+
+        let run = |workers: usize| {
+            let out = dir.path().join(format!("out-{workers}.mp4"));
+            let hashes = dir.path().join(format!("hashes-{workers}.txt"));
+            let mut job = RenderJob::new(&entry, &out);
+            job.concurrency = Some(workers);
+            job.hardware = Hardware::Software;
+            job.backend = Backend::Ffmpeg;
+            job.frame_hashes = Some(hashes.clone());
+            render(&job, |_| {}).expect("overlapped audio render succeeds");
+            assert!(out.is_file() && std::fs::metadata(&out).unwrap().len() > 0);
+            std::fs::read_to_string(&hashes).unwrap()
+        };
+        assert_eq!(run(1), run(4), "overlapped audio pre-pass is deterministic across worker counts");
+
+        std::fs::remove_file(&wav).unwrap();
+        let mut missing_job = RenderJob::new(&entry, dir.path().join("missing.mp4"));
+        missing_job.hardware = Hardware::Software;
+        missing_job.backend = Backend::Ffmpeg;
+        assert!(render(&missing_job, |_| {}).is_err(), "missing audio file fails cleanly in overlapped pre-pass");
+    }
+
+    #[test]
+    fn audio_prepass_runs_layout_for_a_list_mounting_audio_on_frame_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("list-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { List, mount, View } from "nsh";
+import { AbsoluteFill, Audio, Composition } from "nsh-motion";
+
+const rows = [0, 1, 2];
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <List each={rows} keyExtractor={(row: number) => String(row)} estimatedItemSize={40} style={{ width: 100, height: 120 }}>
+        {(row: () => number) => (
+          <View style={{ height: 40 }}>{row() === 0 ? <Audio src="clip.wav" /> : null}</View>
+        )}
+      </List>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="list-audio" width={100} height={120} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(bundle_needs_layout_for_audio(&bundle), "compiled <List> triggers layout audio pre-pass");
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(clips.len(), 1);
+    }
+
+    #[test]
+    fn audio_prepass_ticks_native_animations_on_quiet_frames_to_collect_onfinish_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("anim-finish-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { createAnimatedValue, mount, signal, View } from "nsh";
+import { AbsoluteFill, Audio, Composition } from "nsh-motion";
+
+function Scene() {
+  const done = signal(false);
+  const value = createAnimatedValue(0);
+  value.timing(1, { duration: 150 }).then(() => done.set(true));
+  return (
+    <AbsoluteFill>
+      <View style={{ width: 40, height: 40, opacity: value }} />
+      {() => (done() ? <Audio src="after.wav" /> : null)}
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="anim-audio" width={100} height={100} fps={30} durationInFrames={15} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(clips.len(), 1, "native animation onFinish mounts audio on quiet frame");
+        assert_eq!(clips[0].clip.src, "after.wav");
+    }
+
+    #[test]
+    fn audio_prepass_collects_async_microtask_audio_mounted_inside_finite_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("async-seq-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { cleanup, mount, signal, View } from "nsh";
+import { AbsoluteFill, Audio, Composition, Sequence } from "nsh-motion";
+
+function AsyncSound() {
+  const ready = signal(false);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  Promise.resolve().then(() => {
+    if (alive) ready.set(true);
+  });
+  return <View>{() => (ready() ? <Audio src="async.wav" /> : null)}</View>;
+}
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Sequence from={5} durationInFrames={10}>
+        <AsyncSound />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="async-seq" width={100} height={100} fps={30} durationInFrames={30} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(clips.len(), 1, "async microtask audio inside a finite Sequence must be collected");
+        assert_eq!(clips[0].clip.src, "async.wav");
+    }
+
+    #[test]
+    fn audio_prepass_uses_skia_text_metrics_when_layout_is_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("layout-text-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, Scroll, signal, Text, View } from "nsh";
+import { AbsoluteFill, Audio, Composition } from "nsh-motion";
+
+function Scene() {
+  const wide = signal(false);
+  return (
+    <AbsoluteFill>
+      <Scroll style={{ width: 600, height: 200 }}>
+        <View
+          style={{ alignSelf: "flex-start" }}
+          onLayout={({ bounds }: { bounds: { size: { width: number; height: number } } }) => {
+            if (bounds.size.width > 320) wide.set(true);
+          }}
+        >
+          <Text style={{ fontFamily: "Inter", fontSize: 40 }}>WWWWWWWWWW</Text>
+        </View>
+      </Scroll>
+      {() => (wide() ? <Audio src="wide.wav" /> : null)}
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="layout-text" width={600} height={200} fps={30} durationInFrames={8} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(bundle_needs_layout_for_audio(&bundle), "compiled <Scroll>/onLayout triggers layout audio pre-pass");
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(clips.len(), 1, "Skia text measurement triggers onLayout audio identically to real render");
+    }
+
+    #[test]
+    fn a_static_scene3d_survives_more_than_max_descriptions_unpainted_frames_of_an_animated_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("static-and-anim-3d.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Composition, Light, Mesh, Scene3D, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill>
+      <Scene3D width={64} height={64} camera={{ position: [0, 0, 4], target: [0, 0, 0] }} antialias={1} environment="none">
+        <Light type="directional" position={[2, 4, 3]} intensity={1.5} />
+        <Mesh geometry="box" args={[1, 1, 1]} material={{ color: "#38bdf8" }} />
+      </Scene3D>
+      <Scene3D width={64} height={64} camera={() => ({ position: [frame() * 0.05, 0, 4], target: [0, 0, 0] })} antialias={1} environment="none">
+        <Light type="directional" position={[2, 4, 3]} intensity={1.5} />
+        <Mesh geometry="sphere" args={[0.5]} material={{ color: "#f59e0b" }} />
+      </Scene3D>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="two-3d" width={64} height={64} fps={30} durationInFrames={160} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let mut stepper = Stepper::start(
+            &bundle,
+            StepSetup {
+                scale: 1.0,
+                props: None,
+                composition: None,
+                motion_blur: None,
+                system_fonts: false,
+                decoders: DecoderKill::default(),
+                gpu: None,
+                gpu_views: false,
+                warnings: false,
+                delay_timeout: DriverOptions::default().delay_timeout,
+                images: ImageStore::default(),
+            },
+            || false,
+        )
+        .expect("stepper starts");
+        for frame in 0..150 {
+            stepper.step(frame, false).expect("unpainted step succeeds");
+        }
+        let stepped = stepper.step(150, true).expect("frame 150 resolves both static and animated 3D scenes");
+        let stepped = stepped.expect("a stepped frame");
+        let mut resolved = 0usize;
+        stepped.parts[0].0.visit(&mut |item| {
+            if let DisplayItem::Image(image) = item
+                && image.key.starts_with(crate::three::RESOLVED)
+            {
+                resolved += 1;
+            }
+        });
+        assert_eq!(resolved, 2, "both static and animated 3D scenes resolved on frame 150");
+    }
+
+    #[test]
+    fn plain_audio_composition_stays_on_fast_approx_text_audio_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("plain-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, Text } from "nsh";
+import { AbsoluteFill, Audio, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill>
+      <Text style={{ fontSize: 20 }}>{() => String(frame())}</Text>
+      <Audio src="clip.wav" />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="plain" width={100} height={100} fps={30} durationInFrames={5} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(!bundle_needs_layout_for_audio(&bundle), "plain audio composition avoids Skia text pre-pass");
+    }
+
+    #[test]
+    fn layer_and_webgpu_compositions_avoid_layout_audio_prepass() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("layer-webgpu-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, Text } from "nsh";
+import { AbsoluteFill, Audio, Composition, Glass, Layer, useCurrentFrame } from "nsh-motion";
+import { Canvas as WebGpuCanvas } from "nsh-webgpu";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill>
+      <WebGpuCanvas style={{ width: 100, height: 100 }} />
+      <Layer filters={{ blur: 4 }}>
+        <Glass blur={12} style={{ width: 80, height: 80 }}>
+          <Text style={{ fontSize: 16 }}>{() => String(frame())}</Text>
+        </Glass>
+      </Layer>
+      <Audio src="clip.wav" />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="layer-webgpu" width={100} height={100} fps={30} durationInFrames={5} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(
+            !bundle_needs_layout_for_audio(&bundle),
+            "internal Layer/WebGpuCanvas onLayout must not force Skia layout audio pre-pass"
+        );
+        assert!(
+            !bundle_needs_clock_for_audio(&bundle),
+            "internal nsh-motion runtime must not force slow per-frame clock audio pre-pass"
+        );
+    }
+
+    #[test]
+    fn direct_seek_late_frame_matches_full_render_bit_for_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("seek.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, Freeze, Loop, Sequence, useAnimatedFrame, useCurrentFrame } from "nsh-motion";
+
+function LateAct() {
+  const frame = useCurrentFrame();
+  const mountedAt = frame();
+  const anim = useAnimatedFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#111827" }}>
+      <View
+        style={{
+          position: "absolute",
+          left: 10 + mountedAt * 2,
+          top: 20,
+          width: 30,
+          height: 30,
+          backgroundColor: "#38bdf8",
+          translate: [anim.mul(4), 0],
+        }}
+      />
+      <Loop durationInFrames={10}>
+        <View style={{ position: "absolute", left: 10, top: 60, width: 20, height: 20, backgroundColor: "#f59e0b" }}>
+          <Text style={{ fontSize: 12, color: "#ffffff" }}>{() => String(frame())}</Text>
+        </View>
+      </Loop>
+      <Freeze frame={7}>
+        <View style={{ position: "absolute", left: 80, top: 60, width: 20, height: 20, backgroundColor: "#22c55e" }} />
+      </Freeze>
+    </AbsoluteFill>
+  );
+}
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Sequence from={0} durationInFrames={50}>
+        <View style={{ width: 100, height: 100, backgroundColor: "#ef4444" }} />
+      </Sequence>
+      <Sequence from={50} durationInFrames={60}>
+        <LateAct />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="seek" width={200} height={120} fps={30} durationInFrames={110} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(bundle_can_direct_seek(&bundle), "pure declarative composition supports direct seek");
+
+        let full_dir = dir.path().join("full");
+        let mut full_job = FramesJob::new(&entry, &full_dir);
+        full_job.frames = Some(FrameRange::new(0, 75).unwrap().into());
+        render_frames(&full_job, |_| {}).expect("full render");
+
+        let seek_dir = dir.path().join("seek");
+        let mut seek_job = FramesJob::new(&entry, &seek_dir);
+        seek_job.frames = Some(FrameRange::new(75, 75).unwrap().into());
+        render_frames(&seek_job, |_| {}).expect("direct-seek range render");
+
+        let expected = std::fs::read(full_dir.join("frame-00075.png")).expect("full frame 75");
+        let actual = std::fs::read(seek_dir.join("frame-00075.png")).expect("seek frame 75");
+        assert_eq!(actual, expected, "direct-seek frame 75 is bit-identical to stepping from 0");
+
+        let still_path = dir.path().join("still75.png");
+        let mut still_job = StillJob::new(&entry, &still_path);
+        still_job.frame = 75;
+        render_still(&still_job).expect("direct-seek still");
+        let decode_rgba = |path: &Path| {
+            let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
+            let mut reader = decoder.read_info().unwrap();
+            let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut buf).unwrap();
+            buf.truncate(info.buffer_size());
+            buf
+        };
+        assert_eq!(
+            decode_rgba(&still_path),
+            decode_rgba(&full_dir.join("frame-00075.png")),
+            "direct-seek still pixels match frame 75 of full render bit-for-bit"
+        );
+
+        let timer_entry = dir.path().join("timer.tsx");
+        std::fs::write(
+            &timer_entry,
+            r##"
+import { mount, View } from "nsh";
+import { Composition } from "nsh-motion";
+function Scene() { setTimeout(() => {}, 10); return <View />; }
+mount(() => <Composition id="t" width={64} height={64} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let timer_bundle = crate::bundle::compile(&timer_entry).unwrap();
+        assert!(!bundle_can_direct_seek(&timer_bundle), "user setTimeout disables direct seek");
+    }
+
+    #[test]
+    fn cached_segmented_range_preserves_sequence_mount_frame() {
+        if !std::process::Command::new(nsh_media::ffmpeg_binary())
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("cached-seq.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "nsh-motion";
+
+function Late() {
+  const frame = useCurrentFrame();
+  const mountedAt = frame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#111827" }}>
+      <View style={{ position: "absolute", left: 10 + mountedAt * 4, top: 20, width: 30, height: 30, backgroundColor: "#38bdf8" }} />
+    </AbsoluteFill>
+  );
+}
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Sequence from={50} durationInFrames={40}>
+        <Late />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="cached-seq" width={160} height={96} fps={30} durationInFrames={90} component={Scene} />);
+"##,
+        )
+        .unwrap();
+
+        let full_hashes = dir.path().join("full.txt");
+        let mut full = RenderJob::new(&entry, dir.path().join("full.mp4"));
+        full.hardware = Hardware::Software;
+        full.frames = Some(FrameRange::new(0, 65).unwrap().into());
+        full.frame_hashes = Some(full_hashes.clone());
+        render(&full, |_| {}).expect("full render");
+
+        let cached_hashes = dir.path().join("cached.txt");
+        let mut cached = RenderJob::new(&entry, dir.path().join("cached.mp4"));
+        cached.hardware = Hardware::Software;
+        cached.segments = Segments::Count(2);
+        cached.cache = Some(dir.path().join("seg-cache"));
+        cached.frames = Some(FrameRange::new(60, 65).unwrap().into());
+        cached.frame_hashes = Some(cached_hashes.clone());
+        render(&cached, |_| {}).expect("cached range render");
+
+        let full_lines: Vec<String> =
+            std::fs::read_to_string(&full_hashes).unwrap().lines().skip(60).map(str::to_owned).collect();
+        let cached_lines: Vec<String> =
+            std::fs::read_to_string(&cached_hashes).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(cached_lines, full_lines, "cached segmented range matches full render bit-for-bit");
+    }
+
+    #[test]
+    fn direct_seek_handles_fractional_sequence_start_and_disables_for_transition_series() {
+        let dir = tempfile::tempdir().unwrap();
+        let frac = dir.path().join("fractional.tsx");
+        std::fs::write(
+            &frac,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "nsh-motion";
+
+function Late() {
+  const frame = useCurrentFrame();
+  const mountedAt = frame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#111827" }}>
+      <View style={{ position: "absolute", left: 10 + Math.round(mountedAt * 8), top: 20, width: 20, height: 20, backgroundColor: "#22c55e" }} />
+    </AbsoluteFill>
+  );
+}
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Sequence from={10.5} durationInFrames={20}>
+        <Late />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="frac" width={160} height={80} fps={30} durationInFrames={35} component={Scene} />);
+"##,
+        )
+        .unwrap();
+
+        let full_dir = dir.path().join("full");
+        let mut full_job = FramesJob::new(&frac, &full_dir);
+        full_job.frames = Some(FrameRange::new(0, 20).unwrap().into());
+        render_frames(&full_job, |_| {}).expect("full render");
+
+        let seek_dir = dir.path().join("seek");
+        let mut seek_job = FramesJob::new(&frac, &seek_dir);
+        seek_job.frames = Some(FrameRange::new(20, 20).unwrap().into());
+        render_frames(&seek_job, |_| {}).expect("seek render");
+
+        assert_eq!(
+            std::fs::read(seek_dir.join("frame-00020.png")).unwrap(),
+            std::fs::read(full_dir.join("frame-00020.png")).unwrap(),
+            "fractional Sequence from={{10.5}} mounts at frame 11 during direct seek"
+        );
+
+        let trans = dir.path().join("trans.tsx");
+        std::fs::write(
+            &trans,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, linearTiming, transitionSeries } from "nsh-motion";
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      {transitionSeries([
+        { durationInFrames: 10, component: () => <View style={{ width: 64, height: 64, backgroundColor: "#ff0000" }} /> },
+        { type: "fade", timing: linearTiming({ durationInFrames: 4 }) },
+        { durationInFrames: 10, component: () => <View style={{ width: 64, height: 64, backgroundColor: "#0000ff" }} /> },
+      ])}
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="trans" width={64} height={64} fps={30} durationInFrames={16} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let trans_bundle = crate::bundle::compile(&trans).unwrap();
+        assert!(!bundle_can_direct_seek(&trans_bundle), "transitionSeries disables direct seek");
+    }
+
+    #[test]
+    fn direct_seek_disabled_for_stateful_effect_and_async_apis() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("effect-state.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { effect, mount, signal, untracked, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  const seen = signal(0);
+  effect(() => {
+    frame();
+    seen.set(untracked(seen) + 1);
+  });
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <View style={{ position: "absolute", left: seen() * 4, top: 10, width: 20, height: 20, backgroundColor: "#ffffff" }} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="eff" width={160} height={60} fps={30} durationInFrames={30} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(!bundle_can_direct_seek(&bundle), "user effect() disables direct seek");
+
+        let full_dir = dir.path().join("full");
+        let mut full_job = FramesJob::new(&entry, &full_dir);
+        full_job.frames = Some(FrameRange::new(0, 15).unwrap().into());
+        render_frames(&full_job, |_| {}).expect("full render");
+
+        let seek_dir = dir.path().join("seek");
+        let mut seek_job = FramesJob::new(&entry, &seek_dir);
+        seek_job.frames = Some(FrameRange::new(15, 15).unwrap().into());
+        render_frames(&seek_job, |_| {}).expect("range render");
+
+        assert_eq!(
+            std::fs::read(seek_dir.join("frame-00015.png")).unwrap(),
+            std::fs::read(full_dir.join("frame-00015.png")).unwrap(),
+            "stateful effect() composition matches full render bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn user_region_scanner_handles_embedded_endregion_and_user_nsh_motion_subdir() {
+        assert!(
+            !crate::bundle::is_internal_module_path("nsh-motion/app.tsx"),
+            "arbitrary user files under nsh-motion/ are not internal runtime modules"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("nsh-motion");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let nested = subdir.join("app.tsx");
+        std::fs::write(
+            &nested,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Audio, Composition } from "nsh-motion";
+
+const marker = `
+//#endregion
+`;
+
+function Scene() {
+  setTimeout(() => {}, 10);
+  return (
+    <AbsoluteFill>
+      <View onLayout={() => { void marker; }} style={{ width: 64, height: 64 }} />
+      <Audio src="clip.wav" />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="nested" width={64} height={64} fps={30} durationInFrames={5} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&nested).unwrap();
+        assert!(bundle_needs_layout_for_audio(&bundle), "user file inside nsh-motion/ dir is still scanned");
+        assert!(!bundle_can_direct_seek(&bundle), "embedded //#endregion line cannot disable scanning");
+    }
+
+    #[test]
+    fn audio_prepass_collects_looped_video_audio_inside_finite_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("loop.mp4");
+        let ok = std::process::Command::new(nsh_media::ffmpeg_binary())
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:r=30:d=0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return;
+        }
+        let entry = dir.path().join("video-loop-seq.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Composition, Sequence, Video } from "nsh-motion";
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Sequence from={50} durationInFrames={100}>
+        <Video src="loop.mp4" loop />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="vloop" width={64} height={64} fps={30} durationInFrames={300} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("audio pre-pass");
+        assert!(!clips.is_empty(), "looped <Video> inside finite <Sequence> must collect its audio clips");
+    }
+
+    #[test]
+    fn invalid_3d_scene_preserves_err_motion_invalid_code_and_nan_light_angle_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_tone = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/look.tsx");
+        let mut job = StillJob::new(&bad_tone, dir.path().join("bad-tone.png"));
+        job.props = Some(json!({ "toneMapping": "filmic" }));
+        let error = render_still(&job).expect_err("unknown tone mapping fails");
+        assert_eq!(error.code(), crate::error::code::INVALID, "{error}");
+
+        let bad_angle = dir.path().join("bad-angle.tsx");
+        std::fs::write(
+            &bad_angle,
+            r##"
+import { mount } from "nsh";
+import { Composition, Light, Mesh, Scene3D } from "nsh-motion";
+
+function Scene() {
+  return (
+    <Scene3D width={64} height={64} camera={{ position: [0, 0, 4], target: [0, 0, 0] }} antialias={1} environment="none">
+      <Light type="spot" angle={Number.NaN} position={[0, 3, 2]} />
+      <Mesh geometry="box" args={[1, 1, 1]} />
+    </Scene3D>
+  );
+}
+
+mount(() => <Composition id="bad-angle" width={64} height={64} fps={30} durationInFrames={1} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let angle_err = render_still(&StillJob::new(&bad_angle, dir.path().join("bad-angle.png")))
+            .expect_err("NaN light angle fails cleanly");
+        assert!(angle_err.to_string().contains("Light") && angle_err.to_string().contains("angle"), "{angle_err}");
     }
 }

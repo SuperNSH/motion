@@ -12,6 +12,9 @@ import {
   Watermark,
   useCurrentFrame,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -19,12 +22,16 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 420;
 
-const BACKGROUND = "#0b1220";
-const PAGE = "#f8fafc";
-const INK = "#0f172a";
-const MUTED = "#64748b";
-const ACCENT = "#2563eb";
-const PAID = "#16a34a";
+const STYLE: StyleId = "atelier-bloom";
+const S = stylePresets[STYLE];
+
+const BACKGROUND = S.palette.ground;
+const PAGE = S.palette.surface;
+const INK = S.palette.ink;
+const MUTED = S.palette.inkMuted;
+const ACCENT = S.palette.accent;
+const PAID = S.palette.status.positive;
+const DISPLAY = S.typography.displayFamily;
 const TITLE_FRAMES = 90;
 const STEPS_FRAMES = 90;
 const BROWSER_FRAMES = 120;
@@ -49,8 +56,8 @@ function PayButton() {
   const paid = () => frame() >= CLICK_FRAME;
   return (
     <View style={{ alignItems: "center" }}>
-      <View style={{ paddingLeft: 64, paddingRight: 64, paddingTop: 22, paddingBottom: 22, borderRadius: 16, backgroundColor: paid() ? PAID : ACCENT }}>
-        <Text style={{ color: "#ffffff", fontSize: 40, fontWeight: 800 }}>{paid() ? "Paid" : "Pay now"}</Text>
+      <View style={{ paddingLeft: 64, paddingRight: 64, paddingTop: 22, paddingBottom: 22, borderRadius: S.surface.radiusMd, backgroundColor: paid() ? PAID : ACCENT }}>
+        <Text style={{ color: S.palette.accentInk, fontFamily: S.typography.bodyFamily, fontSize: 40, fontWeight: 700 }}>{paid() ? "Paid" : "Pay now"}</Text>
       </View>
     </View>
   );
@@ -59,7 +66,7 @@ function PayButton() {
 function Checkout() {
   return (
     <AbsoluteFill style={{ backgroundColor: PAGE, padding: 72, flexDirection: "column", justifyContent: "center", gap: 36 }}>
-      <Text style={{ color: INK, fontSize: 52, fontWeight: 800 }}>Checkout</Text>
+      <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: 52, fontWeight: S.typography.displayWeight }}>Checkout</Text>
       {ORDER.map((line) => (
         <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
           <Text style={{ color: MUTED, fontSize: 36, fontWeight: 500 }}>{line.item}</Text>
@@ -113,6 +120,14 @@ function Video() {
   );
 }
 
+function Styled() {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Styled} />
 ));

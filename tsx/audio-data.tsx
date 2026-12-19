@@ -1,7 +1,7 @@
 import { Canvas, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
 
 import { useKit } from "./kit";
-import { ConfigContext, FrameContext } from "./host";
+import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { interpolateColors } from "./color";
 
 const BYTE = 255;
@@ -11,6 +11,9 @@ const RELEASE_SPAN = 4;
 const DEFAULT_PULSE_DECAY = 8;
 const MIN_BAR = 2;
 const TAU = Math.PI * 2;
+const DEFAULT_WAVEFORM_POINTS = 1024;
+const MAX_WAVEFORM_POINTS = 4096;
+const DEFAULT_RELEASE = 0.12;
 
 export type AudioSample = {
   readonly volume: number;
@@ -66,6 +69,83 @@ function sampleAt(analysis: Analysis, bands: number): AudioData {
       };
     },
   };
+}
+
+export type WaveformData = {
+  readonly points: number;
+  readonly seconds: number;
+  readonly peaks: readonly number[];
+};
+
+export type WaveformOptions = {
+  points?: number;
+};
+
+export function useWaveform(src: string, options: WaveformOptions = {}): () => WaveformData {
+  const points = wholeCount(options.points ?? DEFAULT_WAVEFORM_POINTS, "useWaveform", "points", MAX_WAVEFORM_POINTS);
+  const answer = useKit<WaveformAnswer>("audio-waveform", { src, points }, NO_WAVEFORM);
+  let view: { answer: WaveformAnswer; data: WaveformData } | undefined;
+  return () => {
+    const raw = answer();
+    if (view?.answer !== raw) {
+      const peaks = raw.peaks.map((level) => (level / BYTE) * 2 - 1);
+      view = { answer: raw, data: { points: raw.points, seconds: raw.seconds, peaks } };
+    }
+    return view.data;
+  };
+}
+
+export type WaveformBar = {
+  readonly index: number;
+  readonly low: number;
+  readonly high: number;
+  readonly amplitude: number;
+};
+
+export type WaveformPortion = {
+  startTimeInSeconds: number;
+  durationInSeconds: number;
+  numberOfSamples: number;
+};
+
+export function getWaveformPortion(waveform: WaveformData, portion: WaveformPortion): WaveformBar[] {
+  const count = wholeCount(portion.numberOfSamples, "getWaveformPortion", "numberOfSamples", MAX_WAVEFORM_POINTS);
+  const start = portion.startTimeInSeconds;
+  const duration = positive(portion.durationInSeconds, "getWaveformPortion", "durationInSeconds");
+  if (!Number.isFinite(start) || start < 0) {
+    throw new Error(`getWaveformPortion: startTimeInSeconds must be finite and not negative, got ${start}`);
+  }
+  const perSecond = waveform.seconds > 0 ? waveform.points / waveform.seconds : 0;
+  const bars: WaveformBar[] = [];
+  for (let index = 0; index < count; index++) {
+    const first = Math.max(0, Math.floor((start + (duration * index) / count) * perSecond));
+    const end = Math.min(waveform.points, Math.ceil((start + (duration * (index + 1)) / count) * perSecond));
+    let low = 0;
+    let high = 0;
+    for (let point = first; point < end; point++) {
+      low = Math.min(low, waveform.peaks[point * 2]);
+      high = Math.max(high, waveform.peaks[point * 2 + 1]);
+    }
+    bars.push({ index, low, high, amplitude: Math.max(-low, high) });
+  }
+  return bars;
+}
+
+export type SmoothingOptions = {
+  fps: number;
+  release?: number;
+};
+
+export function smoothedBands(data: AudioData, frame: number, options: SmoothingOptions): number[] {
+  const fps = positive(options.fps, "smoothedBands", "fps");
+  const release = positive(options.release ?? DEFAULT_RELEASE, "smoothedBands", "release");
+  return releasedBands(data, Math.floor(frame), fps, release, data.at(frame).bands.length);
+}
+
+export function smoothedVolume(data: AudioData, frame: number, options: SmoothingOptions): number {
+  const fps = positive(options.fps, "smoothedVolume", "fps");
+  const release = positive(options.release ?? DEFAULT_RELEASE, "smoothedVolume", "release");
+  return releasedLevel(data, Math.floor(frame), fps, release);
 }
 
 export type Beats = {
@@ -150,22 +230,26 @@ export type SpectrumProps = {
 const SPECTRUM_KINDS: readonly string[] = ["bars", "line", "circle", "mirror"];
 
 export function Spectrum(props: SpectrumProps): JSX.Element {
-  const kind = props.kind ?? "bars";
-  if (!SPECTRUM_KINDS.includes(kind)) {
-    throw new Error(`Spectrum: kind must be bars, line, circle or mirror, got "${kind}"`);
-  }
+  if (isAudioPass()) return null as unknown as JSX.Element;
+  const kindOf = (): SpectrumKind => {
+    const kind = props.kind ?? "bars";
+    if (!SPECTRUM_KINDS.includes(kind)) {
+      throw new Error(`Spectrum: kind must be bars, line, circle or mirror, got "${kind}"`);
+    }
+    return kind;
+  };
+  kindOf();
   const bands = wholeCount(props.bands ?? DEFAULT_BANDS, "Spectrum", "bands");
   const release = positive(props.release ?? 0.12, "Spectrum", "release");
   const data = useAudioData(props.src, { bands });
   const frame = FrameContext().frame;
   const fps = ConfigContext().fps;
-  const color = props.color ?? "#38bdf8";
   return (
     <Canvas
       style={{ width: 960, height: 320, ...props.style }}
       draw={(cx, size) => {
         const levels = releasedBands(data(), frame(), fps, release, bands);
-        drawSpectrum(cx, size, levels, kind, color);
+        drawSpectrum(cx, size, levels, kindOf(), props.color ?? "#38bdf8");
       }}
     />
   );
@@ -257,6 +341,7 @@ export type VolumeMeterProps = {
 const METER_HOLD_SECONDS = 0.6;
 
 export function VolumeMeter(props: VolumeMeterProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const orientation = props.orientation ?? "vertical";
   if (orientation !== "vertical" && orientation !== "horizontal") {
     throw new Error(`VolumeMeter: orientation must be vertical or horizontal, got "${orientation}"`);
@@ -265,7 +350,6 @@ export function VolumeMeter(props: VolumeMeterProps): JSX.Element {
   const data = useAudioData(props.src, { bands: 1 });
   const frame = FrameContext().frame;
   const fps = ConfigContext().fps;
-  const color = props.color ?? "#34d399";
   const size = orientation === "vertical" ? { width: 48, height: 360 } : { width: 360, height: 48 };
   return (
     <Canvas
@@ -274,7 +358,7 @@ export function VolumeMeter(props: VolumeMeterProps): JSX.Element {
         const now = Math.floor(frame());
         const level = releasedLevel(data(), now, fps, release);
         const peak = meterLevel(heldPeak(data(), now, fps, METER_HOLD_SECONDS));
-        drawMeter(cx, canvas, orientation, level, peak, color);
+        drawMeter(cx, canvas, orientation, level, peak, props.color ?? "#34d399");
       }}
     />
   );
@@ -353,15 +437,15 @@ type WaveformAnswer = { points: number; seconds: number; peaks: number[] };
 const NO_WAVEFORM: WaveformAnswer = { points: 0, seconds: 0, peaks: [] };
 
 export function Waveform(props: WaveformProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const points = wholeCount(props.points ?? 160, "Waveform", "points", 4096);
   const answer = useKit<WaveformAnswer>("audio-waveform", { src: props.src, points }, NO_WAVEFORM);
-  const color = props.color ?? "#38bdf8";
   return (
     <Canvas
       style={{ width: 960, height: 160, ...props.style }}
       draw={(cx, size) => {
         const played = props.progress ? Math.min(1, Math.max(0, props.progress())) : 1;
-        drawWaveform(cx, size, answer().peaks, played, color);
+        drawWaveform(cx, size, answer().peaks, played, props.color ?? "#38bdf8");
       }}
     />
   );
@@ -403,16 +487,16 @@ export type BeatPulseProps = {
 };
 
 export function BeatPulse(props: BeatPulseProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const size = positive(props.size ?? 240, "BeatPulse", "size");
   const beats = useBeats(props.src);
   const frame = FrameContext().frame;
-  const color = props.color ?? "#f472b6";
   return (
     <Canvas
       style={{ width: size, height: size, ...props.style }}
       draw={(cx, canvas) => {
         const pulse = beats.pulse(frame());
-        drawPulse(cx, canvas, pulse, color);
+        drawPulse(cx, canvas, pulse, props.color ?? "#f472b6");
       }}
     />
   );

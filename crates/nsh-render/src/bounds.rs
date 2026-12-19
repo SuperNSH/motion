@@ -106,6 +106,10 @@ fn join(a: Span, b: Span) -> Span {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
+fn intersect(a: Span, b: Span) -> Span {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
+
 fn grow(span: Span, by: f32) -> Span {
     [span[0] - by, span[1] - by, span[2] + by, span[3] + by]
 }
@@ -258,10 +262,13 @@ struct Walk {
     frames: Vec<Frame>,
     root: Span,
     clips: Vec<Span>,
+    clip_active: bool,
+    clip: Option<Span>,
 }
 
 struct Frame {
     saved: Option<Map>,
+    saved_clip: Option<Span>,
     layer: Option<Layer>,
 }
 
@@ -280,7 +287,31 @@ impl Walk {
             frames: Vec::new(),
             root: EMPTY,
             clips: Vec::new(),
+            clip_active: false,
+            clip: None,
         }
+    }
+
+    fn new_clipped(outer: Map, outer_least: f32) -> Self {
+        Self { clip_active: true, ..Self::new(outer, outer_least) }
+    }
+
+    fn apply_clip(&mut self, local: Span) -> Option<()> {
+        if !self.clip_active {
+            return Some(());
+        }
+        let Some(map) = self.map else {
+            return Some(());
+        };
+        let mapped_clip = grow(mapped(map, local), EDGE / self.outer_least.min(1.0));
+        if !mapped_clip.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        self.clip = Some(match self.clip {
+            Some(prev) => intersect(prev, mapped_clip),
+            None => mapped_clip,
+        });
+        Some(())
     }
 
     fn item(&mut self, item: &DisplayItem) -> Option<()> {
@@ -296,20 +327,27 @@ impl Walk {
             }
             DisplayItem::ClipRect(rect) => {
                 let map = self.map?;
+                let span = span_of(*rect);
                 if !self.outer.then(map).is_scale_translate() {
-                    self.clip_span(span_of(*rect))?;
+                    self.clip_span(span)?;
                 }
+                self.apply_clip(span)?;
             }
             DisplayItem::ClipRRect { rect, radii } => {
                 let map = self.map?;
+                let span = span_of(*rect);
                 if !radii.is_zero() || !self.outer.then(map).is_scale_translate() {
-                    self.clip_span(span_of(*rect))?;
+                    self.clip_span(span)?;
                 }
+                self.apply_clip(span)?;
             }
             DisplayItem::ClipPath { shape } => {
                 self.map?;
                 if let Some(span) = shape_span(shape) {
                     self.clip_span(span)?;
+                    self.apply_clip(span)?;
+                } else if self.clip_active {
+                    self.clip = Some(EMPTY);
                 }
             }
             DisplayItem::SaveLayerAlpha { alpha } => {
@@ -399,9 +437,17 @@ impl Walk {
     }
 
     fn draw(&mut self, local: Span) -> Option<()> {
-        let device = grow(mapped(self.map?, local), EDGE);
+        let mut device = grow(mapped(self.map?, local), EDGE);
         if !device.iter().all(|value| value.is_finite()) {
             return None;
+        }
+        if self.clip_active
+            && let Some(clip) = self.clip
+        {
+            device = intersect(device, clip);
+            if is_empty(device) {
+                return Some(());
+            }
         }
         self.add(device);
         Some(())
@@ -451,32 +497,62 @@ impl Walk {
     }
 
     fn save(&mut self) {
-        self.frames.push(Frame { saved: self.map, layer: None });
+        self.frames.push(Frame { saved: self.map, saved_clip: self.clip, layer: None });
     }
 
     fn open(&mut self, reach: f32) -> Option<()> {
         if !reach.is_finite() {
             return None;
         }
-        self.frames.push(Frame { saved: self.map, layer: Some(Layer { bounds: EMPTY, reach, adds: true }) });
+        self.frames.push(Frame {
+            saved: self.map,
+            saved_clip: self.clip,
+            layer: Some(Layer { bounds: EMPTY, reach, adds: true }),
+        });
         Some(())
     }
 
     fn mask(&mut self) {
-        self.frames.push(Frame { saved: self.map, layer: Some(Layer { bounds: EMPTY, reach: 0.0, adds: false }) });
+        self.frames.push(Frame {
+            saved: self.map,
+            saved_clip: self.clip,
+            layer: Some(Layer { bounds: EMPTY, reach: 0.0, adds: false }),
+        });
     }
 
     fn close(&mut self) -> Option<()> {
         let frame = self.frames.pop()?;
         self.map = frame.saved;
+        self.clip = frame.saved_clip;
         if let Some(layer) = frame.layer
             && layer.adds
             && !is_empty(layer.bounds)
         {
-            self.add(grow(layer.bounds, layer.reach));
+            let mut grown = grow(layer.bounds, layer.reach);
+            if self.clip_active
+                && let Some(clip) = self.clip
+            {
+                grown = intersect(grown, clip);
+                if is_empty(grown) {
+                    return Some(());
+                }
+            }
+            self.add(grown);
         }
         Some(())
     }
+}
+
+pub(crate) fn content_span(items: &[DisplayItem]) -> Option<Span> {
+    let identity = Map::translation(0.0, 0.0);
+    let mut walk = Walk::new_clipped(identity, 1.0);
+    for item in items {
+        walk.item(item)?;
+    }
+    if !walk.frames.is_empty() || is_empty(walk.root) {
+        return None;
+    }
+    walk.root.iter().all(|value| value.is_finite()).then_some(walk.root)
 }
 
 pub(crate) fn filtered_extent(filters: &[LayerFilter], content: &[DisplayItem], scale: (f32, f32)) -> Option<Span> {
@@ -486,7 +562,7 @@ pub(crate) fn filtered_extent(filters: &[LayerFilter], content: &[DisplayItem], 
         return None;
     }
     let outer = Map { a: x, b: 0.0, c: 0.0, d: y, e: 0.0, f: 0.0 };
-    let mut walk = Walk::new(outer, least);
+    let mut walk = Walk::new_clipped(outer, least);
     walk.item(&DisplayItem::SaveLayerFilter { filters: filters.to_vec() })?;
     for item in content {
         walk.item(item)?;
@@ -1103,6 +1179,32 @@ mod tests {
                 assert!(bounds.right < 40.0, "a matte adds nothing to its parent: {bounds:?}");
             }
         }
+    }
+
+    #[test]
+    fn filtered_extent_clips_oversized_shadow_to_enclosing_clip() {
+        let shadow = Shadow {
+            rect: SceneRect::new(0.0, 0.0, 200.0, 100.0),
+            radii: Radii::uniform(12.0),
+            offset_x: 0.0,
+            offset_y: 20.0,
+            blur: 60.0,
+            spread: 0.0,
+            color: Rgba::BLACK,
+            inset: false,
+        };
+        let content = [
+            DisplayItem::Save,
+            DisplayItem::ClipRect(SceneRect::new(10.0, 10.0, 180.0, 80.0)),
+            DisplayItem::BoxShadow(shadow),
+            fill(SceneRect::new(0.0, 0.0, 200.0, 100.0)),
+            DisplayItem::Restore,
+        ];
+        let filters = [LayerFilter::DropShadow { offset_x: 0.0, offset_y: 10.0, sigma: 8.0, color: Rgba::BLACK }];
+        let extent = super::filtered_extent(&filters, &content, (1.0, 1.0)).expect("extent");
+        let width = extent[2] - extent[0];
+        let height = extent[3] - extent[1];
+        assert!(width < 280.0 && height < 180.0, "expected clipped extent, got {extent:?} ({width}x{height})");
     }
 
     #[test]

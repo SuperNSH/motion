@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, path::PathBuf};
+use std::path::PathBuf;
 
 use nsh_motion::{Error, FrameRange, FramesJob, StillJob, render_frames, render_still};
 
@@ -249,15 +249,15 @@ fn a_glitch_seed_changes_the_bands() {
 }
 
 #[test]
-fn a_glitch_leaves_no_seam_between_its_bands() {
-    for id in ["glitch", "glitch-seed-2"] {
-        for frame in [12, 15, 18, 22] {
-            let pixels = still_at(TYPES, id, frame);
-            let colours: BTreeSet<[u8; 3]> =
-                (0..180).flat_map(|y| (0..WIDTH).map(move |x| (x, y))).map(|(x, y)| colour_at(&pixels, x, y)).collect();
-            assert!(colours.len() <= 2, "{id} at frame {frame} has a seam colour among {colours:?}");
-        }
-    }
+fn a_glitch_splits_the_channels_of_its_shifted_bands() {
+    let split = [12, 15, 18, 22].iter().any(|&frame| {
+        let pixels = still_at(TYPES, "glitch", frame);
+        (0..180).flat_map(|y| (0..WIDTH).map(move |x| (x, y))).any(|(x, y)| {
+            let [r, g, b] = colour_at(&pixels, x, y);
+            r > 200 && g < 80 && b > 200
+        })
+    });
+    assert!(split, "the white marker's red and blue are pulled apart into magenta somewhere");
 }
 
 #[test]
@@ -412,4 +412,95 @@ fn bad_transition_input_fails_the_composition_and_names_the_mistake() {
         let error = still("invalid.tsx", id, 0).expect_err(id);
         assert!(error.to_string().contains(message), "{id}: {error}");
     }
+}
+
+const SHADERS: &str = "shaders.tsx";
+
+fn shader_layers(entry: &str, id: &str, frame: u32) -> usize {
+    use nsh_core::{ApproxTextEngine, MountItem, Points, Size};
+    let bundle = nsh_motion::compile(&fixture(entry)).expect("compiles");
+    let mut driver = nsh_motion::Driver::start(&bundle, Size::new(Points(320.0), Points(180.0)), 1.0, ApproxTextEngine)
+        .expect("starts");
+    driver.select(Some(id)).expect("selects");
+    let mut layers = std::collections::BTreeMap::new();
+    for step in 0..=frame {
+        let output = driver.step(step).expect("steps");
+        for item in output.batches.iter().flat_map(|batch| batch.items.iter()) {
+            match item {
+                MountItem::Shader { id, layer } => {
+                    layers.insert(format!("{id:?}"), layer.is_some());
+                }
+                MountItem::Delete { id } => {
+                    layers.remove(&format!("{id:?}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    layers.values().filter(|on| **on).count()
+}
+
+#[test]
+fn a_shader_transition_mounts_its_program_only_while_it_runs() {
+    assert_eq!(shader_layers(TYPES, "dissolve", 5), 0, "before the transition");
+    assert_eq!(shader_layers(TYPES, "dissolve", 20), 2, "the outgoing and the incoming scene each run it");
+    assert_eq!(shader_layers(TYPES, "dissolve", 35), 0, "a settled scene draws without a shader pass");
+}
+
+#[test]
+fn a_glitch_mounts_the_incoming_scene_once() {
+    let pixels = still_at(SHADERS, "glitch-counted", 29);
+    assert_colour(&pixels, 10, 5, YELLOW, "the bar of the mount count");
+    assert_colour(&pixels, 30, 5, BLUE, "one mount draws a bar 20 points wide, so 30 points in is the scene");
+}
+
+#[test]
+fn a_dissolve_dissolves_the_outgoing_scene_under_a_transparent_one() {
+    let mid = still_at(SHADERS, "dissolve-onto-transparent", 20);
+    let row: Vec<[u8; 3]> = (0..WIDTH).map(|x| colour_at(&mid, x, 90)).collect();
+    assert!(row.iter().any(|c| c[0] > 200), "some grains are still the outgoing scene");
+    assert!(row.iter().any(|c| c[0] < 20), "some grains have dissolved to the background");
+    let late = still_at(SHADERS, "dissolve-onto-transparent", 28);
+    assert!((0..WIDTH).all(|x| colour_at(&late, x, 90)[0] < 20), "the outgoing scene has dissolved by the end");
+}
+
+#[test]
+fn a_burn_burns_the_outgoing_scene_away_under_a_transparent_one() {
+    let late = still_at(SHADERS, "burn-onto-transparent", 29);
+    let red = (0..WIDTH).filter(|&x| colour_at(&late, x, 170)[0] > 200 && colour_at(&late, x, 170)[1] < 60).count();
+    assert!(red < WIDTH as usize / 4, "most of the outgoing scene has burnt away, {red} red pixels remain");
+}
+
+fn blended(pixels: &[u8], points: impl Iterator<Item = (u32, u32)>) -> usize {
+    points
+        .filter(|&(x, y)| {
+            let [r, _, b] = colour_at(pixels, x, y);
+            r > 40 && b > 40
+        })
+        .count()
+}
+
+#[test]
+fn a_feathered_wipe_blends_across_its_edge() {
+    let mid = still_at(SHADERS, "wipe-feather", 20);
+    assert!(blended(&mid, (0..WIDTH).map(|x| (x, 90))) >= 20, "a quarter feather spreads the edge over many pixels");
+    assert_colour(&mid, 2, 90, BLUE, "the leading side is the incoming scene");
+    assert_colour(&mid, 317, 90, RED, "the far side is the outgoing scene");
+}
+
+#[test]
+fn a_feathered_clock_wipe_blinds_and_barn_door_blend_their_edges() {
+    let clock = still_at(SHADERS, "clock-feather", 20);
+    assert!(blended(&clock, (0..WIDTH).map(|x| (x, 170))) >= 40, "the clock hand is soft along the bottom row");
+    let blinds = still_at(SHADERS, "blinds-feather", 20);
+    assert!(blended(&blinds, (0..WIDTH).map(|x| (x, 90))) >= 40, "every slat has a soft edge");
+    let barn = still_at(SHADERS, "barn-feather", 20);
+    assert!(blended(&barn, (0..WIDTH).map(|x| (x, 90))) >= 20, "both doors have a soft edge");
+    assert_colour(&barn, 160, 90, BLUE, "the middle is open");
+}
+
+#[test]
+fn a_feather_on_a_transition_without_an_edge_fails() {
+    let error = still(SHADERS, "feather-on-fade", 15).expect_err("a fade has no edge to feather");
+    assert!(error.to_string().contains("takes no feather"), "{error}");
 }

@@ -1,4 +1,6 @@
-import { Canvas, Image, View, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
+import { Canvas, computed, Image, View, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
+
+import { isAudioPass } from "./host";
 
 import { random } from "./math";
 import {
@@ -54,7 +56,7 @@ export type MorphProps = ShapePaint & {
 };
 
 export type SvgProps = {
-  src: string;
+  src: string | (() => string);
   draw?: number | (() => number);
   width?: number;
   height?: number;
@@ -233,20 +235,23 @@ function styleOf(style: ViewStyle | undefined, box: Box): ViewStyle {
 }
 
 export function Path(props: PathProps) {
-  const paint = resolvePaint("Path", props);
-  const box = () => boxOf(dataOf(props.d), paint);
+  if (isAudioPass()) return null;
+  const paint = (): ResolvedPaint => resolvePaint("Path", props);
+  const box = () => boxOf(dataOf(props.d), paint());
   return (
     <Canvas
       style={styleOf(props.style, box())}
       draw={(cx) => {
         const data = dataOf(props.d);
-        paintPath(cx, data, paint, unitOf("Path", "draw", props.draw), boxOf(data, paint));
+        const resolved = paint();
+        paintPath(cx, data, resolved, unitOf("Path", "draw", props.draw), boxOf(data, resolved));
       }}
     />
   );
 }
 
 export function MotionPath(props: MotionPathProps) {
+  if (isAudioPass()) return <View>{props.children}</View>;
   const size = atLeast("MotionPath", "size", props.size ?? 0, 0);
   const placement = (): ViewStyle => {
     const data = segmentsOf("MotionPath", props.d);
@@ -276,6 +281,7 @@ function segmentsOf(name: string, input: PathInput): PathData {
 }
 
 export function Morph(props: MorphProps) {
+  if (isAudioPass()) return null;
   const morph = morphPath(props.from, props.to);
   return <Path {...props} d={() => morph(unitOf("Morph", "progress", props.progress))} />;
 }
@@ -311,50 +317,59 @@ function svgDataUri(source: string): string {
 }
 
 export function Svg(props: SvgProps) {
-  const scan = scanSvg(props.src);
-  const size: ViewStyle = {
-    ...(props.width === undefined ? {} : { width: props.width }),
-    ...(props.height === undefined ? {} : { height: props.height }),
-  };
-  if ("unsupported" in scan) {
-    if (props.draw !== undefined) {
-      throw new Error(`Svg: draw needs SVG that can be drawn on, got an unsupported source: ${scan.unsupported}`);
-    }
-    return <Image src={svgDataUri(props.src)} style={{ ...props.style, ...size }} />;
-  }
-  const fit = fitOf("Svg", props.width, props.height, scan.paths.viewBox);
-  const view = scan.paths.viewBox;
-  const pad = scan.paths.shapes.reduce(
-    (most, shape) => (shape.stroke === "none" ? most : Math.max(most, shape.strokeWidth * fit.scale)),
-    0,
-  );
-  const shapes = scan.paths.shapes.map((shape) => {
-    const scale = fit.scale;
-    const matrix: AffineMatrix = [scale, 0, 0, scale, fit.offsetX - scale * view.x + pad, fit.offsetY - scale * view.y + pad];
-    return {
-      data: transformPath(shape.data, matrix),
-      paint: {
-        stroke: shape.stroke,
-        fill: shape.fill,
-        strokeWidth: shape.strokeWidth * scale,
-        cap: shape.cap,
-        join: shape.join,
-        dash: [],
-      },
-    };
-  });
+  if (isAudioPass()) return null;
+  const source = computed(() => (typeof props.src === "function" ? props.src() : props.src));
   return (
-    <View style={{ ...props.style, width: fit.width, height: fit.height }}>
-      <Canvas
-        style={{ position: "absolute", left: -pad, top: -pad, width: fit.width + 2 * pad, height: fit.height + 2 * pad }}
-        draw={(cx) => {
-          const progress = unitOf("Svg", "draw", props.draw);
-          shapes.forEach((shape, index) => {
-            paintPath(cx, shape.data, shape.paint, strokeProgress(progress, index, shapes.length), NO_BOX);
-          });
-        }}
-      />
-    </View>
+    <>
+      {() => {
+        const src = source();
+        const scan = scanSvg(src);
+        const size: ViewStyle = {
+          ...(props.width === undefined ? {} : { width: props.width }),
+          ...(props.height === undefined ? {} : { height: props.height }),
+        };
+        if ("unsupported" in scan) {
+          if (props.draw !== undefined) {
+            throw new Error(`Svg: draw needs SVG that can be drawn on, got an unsupported source: ${scan.unsupported}`);
+          }
+          return <Image src={svgDataUri(src)} style={{ ...props.style, ...size }} />;
+        }
+        const fit = fitOf("Svg", props.width, props.height, scan.paths.viewBox);
+        const view = scan.paths.viewBox;
+        const pad = scan.paths.shapes.reduce(
+          (most, shape) => (shape.stroke === "none" ? most : Math.max(most, shape.strokeWidth * fit.scale)),
+          0,
+        );
+        const shapes = scan.paths.shapes.map((shape) => {
+          const scale = fit.scale;
+          const matrix: AffineMatrix = [scale, 0, 0, scale, fit.offsetX - scale * view.x + pad, fit.offsetY - scale * view.y + pad];
+          return {
+            data: transformPath(shape.data, matrix),
+            paint: {
+              stroke: shape.stroke,
+              fill: shape.fill,
+              strokeWidth: shape.strokeWidth * scale,
+              cap: shape.cap,
+              join: shape.join,
+              dash: [],
+            },
+          };
+        });
+        return (
+          <View style={{ ...props.style, width: fit.width, height: fit.height }}>
+            <Canvas
+              style={{ position: "absolute", left: -pad, top: -pad, width: fit.width + 2 * pad, height: fit.height + 2 * pad }}
+              draw={(cx) => {
+                const progress = unitOf("Svg", "draw", props.draw);
+                shapes.forEach((shape, index) => {
+                  paintPath(cx, shape.data, shape.paint, strokeProgress(progress, index, shapes.length), NO_BOX);
+                });
+              }}
+            />
+          </View>
+        );
+      }}
+    </>
   );
 }
 
@@ -690,13 +705,19 @@ export function RoughEllipse(props: EllipseOptions & ShapePaint & RoughOptions) 
   return <Outline data={sketched(makeEllipse(props), props)} paint={props} />;
 }
 
-export function RoughUnderline(props: { x: number; y: number; width: number } & ShapePaint & RoughOptions) {
-  const width = positiveOf("RoughUnderline", "width", props.width);
-  const seed = props.seed ?? 1;
-  const amplitude = atLeast("RoughUnderline", "roughness", props.roughness ?? ROUGHNESS, 0);
+type UnderlineOptions = { x: number; y: number; width: number } & RoughOptions;
+
+function underlineData(options: UnderlineOptions): PathData {
+  const width = positiveOf("RoughUnderline", "width", options.width);
+  const seed = options.seed ?? 1;
+  const amplitude = atLeast("RoughUnderline", "roughness", options.roughness ?? ROUGHNESS, 0);
   const points = [0, 1, 2, 3, 4].map((i) => ({
-    x: props.x + (width * i) / 4,
-    y: props.y + (random(`${seed}:${i}`) - 0.5) * 2 * amplitude,
+    x: options.x + (width * i) / 4,
+    y: options.y + (random(`${seed}:${i}`) - 0.5) * 2 * amplitude,
   }));
-  return <Outline data={catmullRom(points)} paint={props} />;
+  return catmullRom(points);
+}
+
+export function RoughUnderline(props: UnderlineOptions & ShapePaint) {
+  return <Outline data={underlineData(props)} paint={props} />;
 }

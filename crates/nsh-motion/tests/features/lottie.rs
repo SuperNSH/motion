@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use nsh_motion::{FrameRange, FramesJob, StillJob, render_frames, render_still};
+use nsh_motion::{FrameRange, FramesJob, Renderer, StillJob, render_frames, render_still};
 
 #[derive(Debug)]
 struct Still {
@@ -151,6 +151,46 @@ fn get_lottie_info_reads_the_frame_count_and_markers() {
 }
 
 #[test]
+fn use_lottie_info_reads_frame_count_and_markers_from_the_native_kit() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::copy(fixture("info_src.tsx"), dir.path().join("info_src.tsx")).expect("the entry");
+    std::fs::copy(fixture("bounce.json"), dir.path().join("bounce.json")).expect("the animation");
+    let out = dir.path().join("info.png");
+    render_still(&StillJob::new(dir.path().join("info_src.tsx"), &out)).expect("renders");
+    let still = decode(&out);
+    assert!(still.lit(119, 5) && !still.lit(120, 5), "the animation has 120 frames");
+    assert!(still.lit(19, 25) && !still.lit(20, 25), "the file has two markers");
+}
+
+#[test]
+fn lottie_renders_crisp_at_scale_two() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let one_out = dir.path().join("one.png");
+    let two_out = dir.path().join("two.png");
+    let mut one_job = StillJob::new(fixture("bounce.tsx"), &one_out);
+    one_job.frame = 15;
+    one_job.scale = 1.0;
+    render_still(&one_job).expect("1x");
+    let mut two_job = StillJob::new(fixture("bounce.tsx"), &two_out);
+    two_job.frame = 15;
+    two_job.scale = 2.0;
+    render_still(&two_job).expect("2x");
+    let one = decode(&one_out);
+    let two = decode(&two_out);
+    assert_eq!(two.width, one.width * 2, "scale 2 doubles the device width");
+    assert_eq!(two.pixels.len(), one.pixels.len() * 4, "scale 2 quadruples the pixel area");
+    let one_ball = one.matching(orange);
+    let two_ball = two.matching(orange);
+    let one_x = one_ball.iter().map(|point| point.0).min().expect("ball");
+    let two_x = two_ball.iter().map(|point| point.0).min().expect("ball");
+    assert!(
+        (two_x as i64 - (one_x * 2) as i64).abs() <= 2,
+        "the 2x edge lands at twice the 1x position: {one_x} vs {two_x}"
+    );
+    assert!(two_ball.len() > one_ball.len() * 3, "the 2x ball paints about four times the pixels");
+}
+
+#[test]
 fn a_text_layer_paints_its_glyphs_centred_on_its_anchor() {
     let glyphs = still("text.tsx", 20, None).expect("renders").matching(yellow);
     assert!(glyphs.len() > 500, "the title is painted");
@@ -279,4 +319,176 @@ fn an_embedded_image_is_written_out_and_drawn_at_its_size() {
     let red_count = picture.matching(red).len();
     assert!(red_count > 5_000, "the 8 by 8 picture is scaled to 80 by 80 pixels, got {red_count} red pixels");
     assert!(picture.at(320, 180)[0] > 200, "the picture is centred on x 320, y 180");
+}
+
+fn still_with(
+    entry: &str,
+    frame: u32,
+    props: Option<serde_json::Value>,
+    renderer: Renderer,
+) -> Result<Still, nsh_motion::Error> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("lottie.png");
+    let mut job = StillJob::new(fixture(entry), &out);
+    job.frame = frame;
+    job.props = props;
+    job.renderer = renderer;
+    render_still(&job)?;
+    Ok(decode(&out))
+}
+
+fn psnr_db(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mse = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| {
+            let d = f64::from(x) - f64::from(y);
+            d * d
+        })
+        .sum::<f64>()
+        / a.len() as f64;
+    if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0_f64 * 255.0 / mse).log10() }
+}
+
+fn sequence_pixels(
+    entry: &Path,
+    renderer: Renderer,
+    concurrency: usize,
+    props: Option<serde_json::Value>,
+) -> Vec<Vec<u8>> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let output = dir.path().join("frames");
+    let mut job = FramesJob::new(entry, &output);
+    job.frames = Some(FrameRange::new(12, 16).expect("a range").into());
+    job.concurrency = Some(concurrency);
+    job.renderer = renderer;
+    job.props = props;
+    render_frames(&job, |_| {}).expect("renders");
+    (12..=16).map(|index| decode(&output.join(format!("frame-{index:05}.png"))).pixels).collect()
+}
+
+#[test]
+fn native_lottie_features_render_cpu_and_gpu_with_determinism() {
+    let recolor = serde_json::json!({ "recolor": true });
+    let cpu = still_with("native_features.tsx", 15, Some(recolor.clone()), Renderer::Cpu).expect("renders");
+    let mul = cpu.at(20, 25);
+    assert!(mul[0] > 200 && mul[1] < 60 && mul[2] < 60, "multiply blend is red: {mul:?}");
+    let diff = cpu.at(60, 25);
+    assert!(diff[0] < 60 && diff[1] > 200 && diff[2] > 200, "difference blend is cyan: {diff:?}");
+    assert!(cpu.at(95, 15).iter().all(|c| *c > 200), "merge subtract keeps the outer rect");
+    assert!(cpu.at(120, 40).iter().all(|c| *c < 60), "merge subtract cuts the inner rect");
+    let grad = cpu.at(175, 40);
+    assert!(grad[0] > 200 && grad[2] < 60, "gradient start is opaque red: {grad:?}");
+    assert!(cpu.at(225, 40).iter().all(|c| *c < 60), "gradient end fades to transparent");
+    let ring = cpu.at(280, 22);
+    assert!(ring[0] > 200 && ring[1] < 60, "luma matte keeps the stroked ring: {ring:?}");
+    assert!(cpu.at(280, 40).iter().all(|c| *c < 60), "luma matte hides the ring centre");
+    let remapped = cpu.at(40, 140);
+    assert!(orange(remapped), "time remap moves the precomp dot to x 40: {remapped:?}");
+    assert!(!orange(cpu.at(15, 140)), "time remap moves the dot off its first position");
+    assert!(cpu.at(120, 120).iter().all(|c| *c > 200), "auto-orient turns the bar vertical");
+    let recolored = cpu.at(200, 150);
+    assert!(green(recolored), "colour override repaints the orange rect green: {recolored:?}");
+    assert!(cpu.at(280, 150).iter().all(|c| *c > 200), "merge intersect keeps the inner rect");
+    assert!(cpu.at(265, 150).iter().all(|c| *c < 60), "merge intersect cuts the outer rect");
+
+    let plain = still_with("native_features.tsx", 15, None, Renderer::Cpu).expect("renders");
+    assert!(orange(plain.at(200, 150)), "without overrides the rect stays orange");
+    assert!(!green(plain.at(200, 150)));
+
+    let entry = fixture("native_features.tsx");
+    let cpu_1t = sequence_pixels(&entry, Renderer::Cpu, 1, Some(recolor.clone()));
+    let cpu_4t = sequence_pixels(&entry, Renderer::Cpu, 4, Some(recolor.clone()));
+    assert_eq!(cpu_1t, cpu_4t, "CPU 1T and 4T are bit-identical");
+    assert_ne!(cpu_1t[0], cpu_1t[4], "the fixture animates across frames");
+
+    if let Ok(gpu) = still_with("native_features.tsx", 15, Some(recolor.clone()), Renderer::Gpu) {
+        let psnr = psnr_db(&cpu.pixels, &gpu.pixels);
+        assert!(psnr > 40.0, "CPU vs GPU PSNR too low: {psnr:.2} dB");
+        let gpu_1t = sequence_pixels(&entry, Renderer::Gpu, 1, Some(recolor.clone()));
+        let gpu_4t = sequence_pixels(&entry, Renderer::Gpu, 4, Some(recolor));
+        assert_eq!(gpu_1t, gpu_4t, "GPU 1T and 4T are bit-identical");
+    }
+}
+
+#[test]
+fn merge_path_modes_add_intersect_and_exclude_render() {
+    let frame = still("native_merge_modes.tsx", 0, None).expect("renders");
+    assert!(frame.at(30, 50)[0] > 200, "union keeps the left rect");
+    assert!(frame.at(55, 50)[0] > 200, "union keeps the overlap");
+    assert!(frame.at(80, 50)[0] > 200, "union keeps the right rect");
+    assert!(frame.at(150, 50)[0] > 200, "intersect keeps the shared area");
+    assert!(frame.at(135, 50)[0] < 60, "intersect cuts the outer area");
+    assert!(frame.at(230, 50)[0] > 200, "exclude keeps the left only area");
+    assert!(frame.at(250, 50)[0] < 60, "exclude cuts the overlap");
+    assert!(frame.at(270, 50)[0] > 200, "exclude keeps the right only area");
+}
+
+#[test]
+fn deep_precomp_nesting_and_invalid_json_fail_cleanly() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(dir.path().join("nsh.json"), "{}").expect("an app file");
+    std::fs::write(dir.path().join("bad.json"), b"{ nope").expect("bad json");
+    let bad_entry = dir.path().join("bad.tsx");
+    std::fs::write(
+        &bad_entry,
+        r#"import { mount } from "nsh";
+import { Composition, Lottie } from "nsh-motion";
+function Scene() { return <Lottie src="bad.json" />; }
+mount(() => <Composition id="bad" width={64} height={64} fps={30} durationInFrames={1} component={Scene} />);
+"#,
+    )
+    .expect("write entry");
+    let out = dir.path().join("bad.png");
+    let bad = render_still(&StillJob::new(&bad_entry, &out)).expect_err("invalid JSON fails");
+    let message = bad.to_string();
+    assert!(message.contains("JSON") || message.contains("json"), "{message}");
+
+    let transform = serde_json::json!({
+        "o": {"a": 0, "k": 100},
+        "r": {"a": 0, "k": 0},
+        "p": {"a": 0, "k": [32, 32]},
+        "a": {"a": 0, "k": [0, 0]},
+        "s": {"a": 0, "k": [100, 100]}
+    });
+    let mut assets = Vec::new();
+    for index in 0..18 {
+        let layer = if index == 17 {
+            serde_json::json!({
+                "ddd": 0, "ind": 1, "ty": 4, "nm": "Dot", "sr": 1, "ip": 0, "op": 1,
+                "st": 0, "ks": transform,
+                "shapes": [{"ty": "gr", "it": [
+                    {"ty": "el", "p": {"a": 0, "k": [0, 0]}, "s": {"a": 0, "k": [8, 8]}, "d": 1},
+                    {"ty": "fl", "c": {"a": 0, "k": [1, 1, 1]}, "o": {"a": 0, "k": 100}, "r": 1},
+                    {"ty": "tr", "p": {"a": 0, "k": [0, 0]}, "a": {"a": 0, "k": [0, 0]}, "s": {"a": 0, "k": [100, 100]}, "r": {"a": 0, "k": 0}, "o": {"a": 0, "k": 100}, "sk": {"a": 0, "k": 0}, "sa": {"a": 0, "k": 0}}
+                ]}]
+            })
+        } else {
+            serde_json::json!({
+                "ddd": 0, "ind": 1, "ty": 0, "nm": "Nested", "refId": format!("c{}", index + 1),
+                "sr": 1, "ip": 0, "op": 1, "st": 0, "ks": transform
+            })
+        };
+        assets.push(serde_json::json!({"id": format!("c{}", index), "layers": [layer]}));
+    }
+    let root = serde_json::json!({
+        "v": "5.7.4", "fr": 30, "ip": 0, "op": 1, "w": 64, "h": 64, "ddd": 0, "assets": assets,
+        "layers": [{"ddd": 0, "ind": 1, "ty": 0, "nm": "Nested", "refId": "c0", "sr": 1, "ip": 0, "op": 1, "st": 0, "ks": transform}]
+    });
+    std::fs::write(dir.path().join("deep.json"), serde_json::to_vec(&root).unwrap()).expect("deep json");
+    let deep_entry = dir.path().join("deep.tsx");
+    std::fs::write(
+        &deep_entry,
+        r#"import { mount } from "nsh";
+import { Composition, Lottie } from "nsh-motion";
+function Scene() { return <Lottie src="deep.json" />; }
+mount(() => <Composition id="deep" width={64} height={64} fps={30} durationInFrames={1} component={Scene} />);
+"#,
+    )
+    .expect("write deep entry");
+    let deep_out = dir.path().join("deep.png");
+    let deep = render_still(&StillJob::new(&deep_entry, &deep_out)).expect_err("depth is bounded");
+    let message = deep.to_string();
+    assert!(message.contains("nest") || message.contains("depth") || message.contains("precomp"), "{message}");
 }
