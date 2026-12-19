@@ -193,14 +193,22 @@ function parseCube(text: string): CubeTable {
   let wordCount = 0;
   for (let rowIndex = 0; rowIndex < expected; rowIndex++) {
     const line = data[rowIndex];
-    const len = line.length;
-    let pos = 0;
-    while (pos < len) {
-      while (pos < len && line.charCodeAt(pos) <= 32) pos++;
-      if (pos >= len) break;
-      const start = pos;
-      while (pos < len && line.charCodeAt(pos) > 32) pos++;
-      const token = line.slice(start, pos);
+    const parts = line.split(" ");
+    if (parts.length === 3) {
+      const a = Number(parts[0]);
+      const b = Number(parts[1]);
+      const c = Number(parts[2]);
+      if (Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c) && parts[0] !== "" && parts[1] !== "" && parts[2] !== "") {
+        rows[wordCount] = a;
+        rows[wordCount + 1] = b;
+        rows[wordCount + 2] = c;
+        wordCount += 3;
+        continue;
+      }
+    }
+    const words = line.split(/\s+/);
+    for (let index = 0; index < words.length; index++) {
+      const token = words[index];
       const value = Number(token);
       if (!Number.isFinite(value)) throw new Error(`Fx.lut: row ${rowIndex + 1} has ${token}, which is not a number`);
       if (wordCount < rows.length) rows[wordCount] = value;

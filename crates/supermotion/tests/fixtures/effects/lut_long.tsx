@@ -28,7 +28,7 @@ function inverted(size: number): string {
   return rows.join("\n");
 }
 
-const INVERTED = inverted(33);
+const INVERTED = inverted(17);
 
 const TINTS = Array.from({ length: 120 }, () => Fx.tint({ color: "#ffffff", amount: 0 }));
 
