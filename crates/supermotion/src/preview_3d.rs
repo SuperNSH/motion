@@ -369,6 +369,9 @@ pub(crate) fn file_url(path: &Path) -> Result<String, String> {
     }
     let text = path.to_str().ok_or_else(|| format!("Scene3D preview: non-UTF-8 output path {}", path.display()))?;
     let mut normalized = text.replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = rest.to_owned();
+    }
     let has_drive =
         normalized.len() >= 2 && normalized.as_bytes()[0].is_ascii_alphabetic() && normalized.as_bytes()[1] == b':';
     if !normalized.starts_with('/') {
@@ -536,14 +539,28 @@ mod tests {
     }
 
     fn file_url_to_path(url: &str) -> String {
-        #[cfg(windows)]
-        {
-            url.strip_prefix("file:///").expect("file url").to_owned()
+        let raw = if cfg!(windows) {
+            url.strip_prefix("file:///").expect("file url")
+        } else {
+            url.strip_prefix("file://").expect("file url")
+        };
+        let mut bytes = Vec::with_capacity(raw.len());
+        let src = raw.as_bytes();
+        let mut i = 0;
+        while i < src.len() {
+            if src[i] == b'%'
+                && i + 2 < src.len()
+                && let Ok(hex) = std::str::from_utf8(&src[i + 1..i + 3])
+                && let Ok(byte) = u8::from_str_radix(hex, 16)
+            {
+                bytes.push(byte);
+                i += 3;
+                continue;
+            }
+            bytes.push(src[i]);
+            i += 1;
         }
-        #[cfg(not(windows))]
-        {
-            url.strip_prefix("file://").expect("file url").to_owned()
-        }
+        String::from_utf8(bytes).expect("utf-8 path")
     }
 
     #[test]
