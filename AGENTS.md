@@ -29,7 +29,6 @@ Skia; `nsh-media` encodes the frames with ffmpeg, or with the platform's own enc
 - `skia-safe` is the vendored `nsh-skia-safe = "=0.158.0"` with `textlayout`, `svg` and `webp`; `nsh-render`
   adds `ganesh` and `metal` on macOS, and `ganesh` and `vulkan` on Linux and Windows. It stays vendored until
   the upstream fixes it carries are released ([docs/plans/upstream-switches.md](docs/plans/upstream-switches.md)).
-  The Windows leg has not had a green run yet.
 - NSH crates are pinned to `=0.10.1` from crates.io in the root `[workspace.dependencies]`, with no `[patch.crates-io]`:
   `cargo tree -i nsh-core` shows one copy and `cargo tree -i wgpu@29` finds nothing. `.github/workflows/nsh-main.yml`
   rewrites the pins to a checkout of `longbridge/nsh` main nightly and patches crates.io to it; it is not a required check.

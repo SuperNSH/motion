@@ -89,7 +89,15 @@ jobs:
         # Shader tests fail, not skip, without a GPU adapter: macOS has one, Linux has lavapipe.
         env:
           NSH_REQUIRE_GPU: ${{ runner.os != 'Windows' && '1' || '' }}
-        run: cargo test --workspace --no-fail-fast
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cargo test --workspace --exclude supermotion-3d --no-fail-fast
+            # why: Mesa lavapipe segfaults when test threads open and destroy Vulkan devices concurrently.
+            cargo test -p supermotion-3d --no-fail-fast -- --test-threads=1
+          else
+            cargo test --workspace --no-fail-fast
+          fi
       # Runs after the tests on every OS, with the debug binary they just built. Bash works on all three.
       - name: Render a scaffolded project
         shell: bash
