@@ -20,19 +20,19 @@ pub enum Backend {
 }
 
 pub enum Encoder {
-    Ffmpeg(FfmpegEncoder),
+    Ffmpeg(Box<FfmpegEncoder>),
     #[cfg(target_os = "macos")]
-    Apple(AppleEncoder),
+    Apple(Box<AppleEncoder>),
     #[cfg(target_os = "windows")]
     Windows(Box<WindowsEncoder>),
     #[cfg(target_os = "linux")]
-    GStreamer(GStreamerEncoder),
+    GStreamer(Box<GStreamerEncoder>),
 }
 
 impl Encoder {
     pub fn spawn(config: EncoderConfig) -> Result<Self, MediaError> {
         match config.backend {
-            Backend::Ffmpeg => FfmpegEncoder::spawn(config).map(Self::Ffmpeg),
+            Backend::Ffmpeg => FfmpegEncoder::spawn(config).map(|encoder| Self::Ffmpeg(Box::new(encoder))),
             Backend::Native => {
                 check_backend(Backend::Native, config.codec)?;
                 reject_ffmpeg_only(&config)?;
@@ -44,7 +44,7 @@ impl Encoder {
                 let mut fallback = config.clone();
                 fallback.input = FrameLayout::Rgba;
                 match FfmpegEncoder::spawn(config) {
-                    Ok(encoder) => Ok(Self::Ffmpeg(encoder)),
+                    Ok(encoder) => Ok(Self::Ffmpeg(Box::new(encoder))),
                     Err(MediaError::FfmpegNotFound { .. }) if native_supported && ffmpeg_path_unset() => {
                         if fallback.hardware == Hardware::Auto {
                             reject_ffmpeg_only(&fallback)?;
@@ -124,7 +124,7 @@ impl Encoder {
 
 impl From<FfmpegEncoder> for Encoder {
     fn from(encoder: FfmpegEncoder) -> Self {
-        Self::Ffmpeg(encoder)
+        Self::Ffmpeg(Box::new(encoder))
     }
 }
 
@@ -239,7 +239,7 @@ pub fn check_backend(backend: Backend, codec: Codec) -> Result<(), MediaError> {
 
 #[cfg(target_os = "macos")]
 fn native(config: EncoderConfig) -> Result<Encoder, MediaError> {
-    AppleEncoder::new(config).map(Encoder::Apple)
+    AppleEncoder::new(config).map(|encoder| Encoder::Apple(Box::new(encoder)))
 }
 
 #[cfg(target_os = "windows")]
@@ -249,7 +249,7 @@ fn native(config: EncoderConfig) -> Result<Encoder, MediaError> {
 
 #[cfg(target_os = "linux")]
 fn native(config: EncoderConfig) -> Result<Encoder, MediaError> {
-    GStreamerEncoder::new(config).map(Encoder::GStreamer)
+    GStreamerEncoder::new(config).map(|encoder| Encoder::GStreamer(Box::new(encoder)))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]

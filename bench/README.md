@@ -78,3 +78,8 @@ GPU against CPU, every 1/8th frame:
 `webgpu` gains little from the GPU painter: the WGSL pass runs on the GPU under either renderer, and on Apple's unified
 memory the CPU painter's one readback per frame is cheap. `three3d` and `blur16` are where the GPU painter pays off: the
 CPU path rasterizes the 3D scene and runs 16 blurred sub-frames on the CPU.
+
+Since commit `229f9bc` (2026-12-14), Ganesh draws glyphs at or above `128px` as vector paths with distance-field paths
+disabled so warm and cold GPU contexts match byte-for-byte. On a quick run after that change, `4k` (whose title is
+`184px`) measured 37.43 dB min PSNR / 0.99757 min SSIM against CPU, while the other six scenes stayed above 45 dB and
+0.997 SSIM and all 21 determinism checks passed.
