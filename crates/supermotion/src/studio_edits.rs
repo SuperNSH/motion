@@ -3196,9 +3196,10 @@ mod tests {
         let missing = missing_images(&doc, &cache);
         assert_eq!(missing.len(), 1, "only the vanished file is listed");
         assert_eq!(missing[0].id, "l_3");
-        assert_eq!(
-            missing[0].message,
-            "layers[2].src names no image in the project: assets/gone.png: No such file or directory (os error 2)"
+        assert!(
+            missing[0].message.starts_with("layers[2].src names no image in the project: assets/gone.png:"),
+            "{}",
+            missing[0].message
         );
         assert_eq!(check_images(&doc, &root), Err(missing[0].message.clone()), "render, still and check still refuse");
         let hidden: Vec<String> = missing.iter().map(|missing| missing.id.clone()).collect();

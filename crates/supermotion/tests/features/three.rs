@@ -1175,14 +1175,15 @@ fn a_weights_channel_plays_frame_by_frame_and_loops_or_holds() {
 #[test]
 fn a_morphed_gltf_renders_with_cpu_gpu_parity_and_determinism() {
     let (_, cpu) = morph_still("morph", 1, Renderer::Cpu).expect("CPU renders the morph");
-    match morph_still("morph", 1, Renderer::Gpu) {
+    let has_gpu = match morph_still("morph", 1, Renderer::Gpu) {
         Ok((_, gpu)) => {
             let db = psnr(&cpu, &gpu);
             assert!(db >= 35.0, "the morphed GPU still matches the CPU one: {db:.2} dB");
+            true
         }
-        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(_) if !cfg!(target_os = "macos") => false,
         Err(error) => panic!("a Mac has a Metal GPU: {error}"),
-    }
+    };
     let hashes = |composition: &str, workers: usize, renderer| {
         let (dir, entry) = morph_fixture();
         let hashes = dir.path().join("hashes.txt");
@@ -1200,9 +1201,11 @@ fn a_morphed_gltf_renders_with_cpu_gpu_parity_and_determinism() {
         assert_eq!(one.lines().count(), 4);
         assert_eq!(one, hashes(composition, 4, Renderer::Cpu), "{composition} is 1T == 4T on the CPU");
     }
-    for composition in ["morph", "morph-hold"] {
-        let one = hashes(composition, 1, Renderer::Gpu);
-        assert_eq!(one, hashes(composition, 4, Renderer::Gpu), "{composition} is 1T == 4T on the GPU");
+    if has_gpu {
+        for composition in ["morph", "morph-hold"] {
+            let one = hashes(composition, 1, Renderer::Gpu);
+            assert_eq!(one, hashes(composition, 4, Renderer::Gpu), "{composition} is 1T == 4T on the GPU");
+        }
     }
     let hashes_of = |composition: &str| -> Vec<String> {
         hashes(composition, 1, Renderer::Cpu)
@@ -1563,14 +1566,15 @@ fn height_fog_layers_near_floor_spares_high_surfaces_and_matches_gpu_and_threads
     let high_center = pixel_at(width, &high, 120, 90);
     assert!(high_center[2] > 190 && high_center[0] < 25, "high camera and surface stay clear: {high_center:?}");
 
-    match still_with_renderer("height_fog.tsx", None, None, 0, Renderer::Gpu) {
+    let has_gpu = match still_with_renderer("height_fog.tsx", None, None, 0, Renderer::Gpu) {
         Ok((_, gpu)) => {
             let db = psnr(&cpu, &gpu);
             assert!(db >= 50.0, "TSX height fog GPU matches CPU: {db:.2} dB");
+            true
         }
-        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(_) if !cfg!(target_os = "macos") => false,
         Err(error) => panic!("a Mac has a Metal GPU: {error}"),
-    }
+    };
 
     let one_cpu = video_hashes_with_renderer("height_fog.tsx", "height-fog-spin", 1, Renderer::Cpu);
     assert_eq!(one_cpu.lines().count(), 4);
@@ -1579,12 +1583,14 @@ fn height_fog_layers_near_floor_spares_high_surfaces_and_matches_gpu_and_threads
         video_hashes_with_renderer("height_fog.tsx", "height-fog-spin", 4, Renderer::Cpu),
         "height fog CPU video is 1T == 4T"
     );
-    let one_gpu = video_hashes_with_renderer("height_fog.tsx", "height-fog-spin", 1, Renderer::Gpu);
-    assert_eq!(
-        one_gpu,
-        video_hashes_with_renderer("height_fog.tsx", "height-fog-spin", 4, Renderer::Gpu),
-        "height fog GPU video is 1T == 4T"
-    );
+    if has_gpu {
+        let one_gpu = video_hashes_with_renderer("height_fog.tsx", "height-fog-spin", 1, Renderer::Gpu);
+        assert_eq!(
+            one_gpu,
+            video_hashes_with_renderer("height_fog.tsx", "height-fog-spin", 4, Renderer::Gpu),
+            "height fog GPU video is 1T == 4T"
+        );
+    }
 }
 
 #[test]

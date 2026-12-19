@@ -787,8 +787,8 @@ fn the_state_names_the_file_the_props_were_loaded_from() {
     let preview = spawn_preview(&entry, &["--props", &typed]);
     let state = wait_for(preview.port, |state| state["props"] == saved);
     assert_eq!(
-        state["propsSource"],
-        outside.display().to_string(),
+        state["propsSource"].as_str().map(|s| s.replace('\\', "/")),
+        Some(outside.display().to_string().replace('\\', "/")),
         "a file outside the project is named as typed: {state}"
     );
     preview.end();
@@ -3174,7 +3174,7 @@ fn ctrl_c_ends_the_exact_preview_with_a_clean_exit() {
     let dir = scratch("ctrl-c");
     let entry = entry_in(dir.path());
     let mut child = Command::new(env!("CARGO_BIN_EXE_supermotion"))
-        .args(["preview", "--exact", "--no-open", "--renderer", "gpu", "--port", "0"])
+        .args(["preview", "--exact", "--no-open", "--renderer", "auto", "--port", "0"])
         .arg(&entry)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -3226,7 +3226,7 @@ struct Preview {
 
 fn spawn_preview(entry: &Path, args: &[&str]) -> Preview {
     let mut child = Command::new(env!("CARGO_BIN_EXE_supermotion"))
-        .args(["preview", "--exact", "--no-open", "--renderer", "gpu", "--port", "0"])
+        .args(["preview", "--exact", "--no-open", "--renderer", "auto", "--port", "0"])
         .args(args)
         .arg(entry)
         .stdout(std::process::Stdio::piped())

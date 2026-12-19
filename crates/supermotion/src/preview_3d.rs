@@ -535,13 +535,35 @@ mod tests {
         assert!(scale_preview_size(320, 180, 0).is_err());
     }
 
+    fn file_url_to_path(url: &str) -> String {
+        #[cfg(windows)]
+        {
+            url.strip_prefix("file:///").expect("file url").to_owned()
+        }
+        #[cfg(not(windows))]
+        {
+            url.strip_prefix("file://").expect("file url").to_owned()
+        }
+    }
+
     #[test]
     fn file_url_encodes_spaces_and_unicode_and_rejects_relative_paths() {
-        assert_eq!(
-            file_url(Path::new("/tmp/my project/frame 1.png")).unwrap(),
-            "file:///tmp/my%20project/frame%201.png"
-        );
-        assert_eq!(file_url(Path::new("/tmp/café/f.png")).unwrap(), "file:///tmp/caf%C3%A9/f.png");
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                file_url(Path::new(r"C:\my project\frame 1.png")).unwrap(),
+                "file:///C:/my%20project/frame%201.png"
+            );
+            assert_eq!(file_url(Path::new(r"C:\café\f.png")).unwrap(), "file:///C:/caf%C3%A9/f.png");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                file_url(Path::new("/tmp/my project/frame 1.png")).unwrap(),
+                "file:///tmp/my%20project/frame%201.png"
+            );
+            assert_eq!(file_url(Path::new("/tmp/café/f.png")).unwrap(), "file:///tmp/caf%C3%A9/f.png");
+        }
         assert!(file_url(Path::new("relative/frame.png")).is_err());
     }
 
@@ -566,7 +588,7 @@ mod tests {
         assert_eq!(first["backend"], "cpu");
         assert_eq!(first["cached"], false);
         let url = first["url"].as_str().expect("url");
-        let path = url.strip_prefix("file://").expect("file url");
+        let path = file_url_to_path(url);
         let png_bytes = fs::read(path).expect("png exists");
         assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
 
@@ -705,10 +727,10 @@ mod tests {
             urls.push(reply["url"].as_str().unwrap().to_owned());
         }
         assert_eq!(session.cache.len(), MAX_DISK_FRAMES);
-        let oldest = urls[0].strip_prefix("file://").unwrap();
-        let newest = urls.last().unwrap().strip_prefix("file://").unwrap();
-        assert!(!Path::new(oldest).exists(), "oldest cached png was pruned");
-        assert!(Path::new(newest).exists(), "newest cached png remains");
+        let oldest = file_url_to_path(&urls[0]);
+        let newest = file_url_to_path(urls.last().unwrap());
+        assert!(!Path::new(&oldest).exists(), "oldest cached png was pruned");
+        assert!(Path::new(&newest).exists(), "newest cached png remains");
 
         let out_dir = session.ensure_out_dir().unwrap();
         let stale_tmp = out_dir.join(".tmp-999-1.png");
@@ -717,7 +739,7 @@ mod tests {
         fs::write(&pending_req, b"{}").unwrap();
         session.clean_stale_files();
         assert!(!stale_tmp.exists());
-        assert!(!Path::new(newest).exists());
+        assert!(!Path::new(&newest).exists());
         assert!(pending_req.exists(), "in-flight req file must not be removed on startup");
     }
 

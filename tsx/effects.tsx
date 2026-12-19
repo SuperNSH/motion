@@ -189,14 +189,25 @@ function parseCube(text: string): CubeTable {
     const label = size3 > 0 ? "LUT_3D_SIZE" : "LUT_1D_SIZE";
     throw new Error(`Fx.lut: ${label} ${size} needs ${expected} rows, got ${data.length}`);
   }
-  const words = data.join(" ").split(/\s+/);
-  if (words.length !== expected * 3) throw new Error(`Fx.lut: every row needs three numbers, got ${words.length} numbers for ${expected} rows`);
-  const rows = new Float64Array(words.length);
-  for (let index = 0; index < words.length; index++) {
-    const value = Number(words[index]);
-    if (!Number.isFinite(value)) throw new Error(`Fx.lut: row ${Math.floor(index / 3) + 1} has ${words[index]}, which is not a number`);
-    rows[index] = value;
+  const rows = new Float64Array(expected * 3);
+  let wordCount = 0;
+  for (let rowIndex = 0; rowIndex < expected; rowIndex++) {
+    const line = data[rowIndex];
+    const len = line.length;
+    let pos = 0;
+    while (pos < len) {
+      while (pos < len && line.charCodeAt(pos) <= 32) pos++;
+      if (pos >= len) break;
+      const start = pos;
+      while (pos < len && line.charCodeAt(pos) > 32) pos++;
+      const token = line.slice(start, pos);
+      const value = Number(token);
+      if (!Number.isFinite(value)) throw new Error(`Fx.lut: row ${rowIndex + 1} has ${token}, which is not a number`);
+      if (wordCount < rows.length) rows[wordCount] = value;
+      wordCount++;
+    }
   }
+  if (wordCount !== expected * 3) throw new Error(`Fx.lut: every row needs three numbers, got ${wordCount} numbers for ${expected} rows`);
   if (low.some((value, channel) => !(high[channel] - value >= MIN_DOMAIN))) {
     throw new Error(`Fx.lut: DOMAIN_MAX ${high.join(" ")} must be at least ${MIN_DOMAIN} above DOMAIN_MIN ${low.join(" ")}`);
   }

@@ -931,10 +931,14 @@ mod tests {
         assert!(target_url("https://exa mple.com").is_err());
         assert!(target_url("https://example.com/\u{7}").is_err());
         let dir = tempfile::tempdir().expect("temp dir");
-        let page = dir.path().join("a#b?c%d.html");
+        #[cfg(windows)]
+        let (name, suffix) = ("a#b%d.html", "/a%23b%25d.html");
+        #[cfg(not(windows))]
+        let (name, suffix) = ("a#b?c%d.html", "/a%23b%3Fc%25d.html");
+        let page = dir.path().join(name);
         std::fs::write(&page, "<p>hi</p>").expect("page");
         let url = target_url(&page.to_string_lossy()).expect("file");
-        assert!(url.ends_with("/a%23b%3Fc%25d.html"), "{url}");
+        assert!(url.ends_with(suffix), "{url}");
     }
 
     #[cfg(unix)]

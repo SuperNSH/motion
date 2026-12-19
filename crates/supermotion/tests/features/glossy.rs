@@ -20,12 +20,21 @@ fn require_gpu() -> bool {
 }
 
 fn have_gpu() -> bool {
-    if Gpu::lazy().available() {
-        return true;
+    if !Gpu::lazy().available() {
+        assert!(!require_gpu(), "NSH_REQUIRE_GPU is set, and this machine has no GPU adapter");
+        eprintln!("skipping: no GPU adapter on this machine");
+        return false;
     }
-    assert!(!require_gpu(), "NSH_REQUIRE_GPU is set, and this machine has no GPU adapter");
-    eprintln!("skipping: no GPU adapter on this machine");
-    false
+    match nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available()) {
+        Ok(()) => true,
+        Err(message) => {
+            if cfg!(target_os = "macos") {
+                panic!("a Mac has a Metal device: {message}");
+            }
+            eprintln!("skipping: {message}");
+            false
+        }
+    }
 }
 
 fn have_ffmpeg() -> bool {
