@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bin="$PWD/target/debug/nsh-motion"
+          bin="$PWD/target/debug/supermotion"
           if [ -f "$bin.exe" ]; then bin="$bin.exe"; fi
           work="$(mktemp -d)"
 
@@ -120,7 +120,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bin="$PWD/target/debug/nsh-motion"
+          bin="$PWD/target/debug/supermotion"
           if [ -f "$bin.exe" ]; then bin="$bin.exe"; fi
           work="$(mktemp -d)"
 

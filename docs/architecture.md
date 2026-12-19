@@ -5,7 +5,7 @@
     │  compile_tsx: rolldown bundle + QuickJS bytecode (seeded Math.random)
     ▼
  nsh-engine LocalEngine ── manual clock, pinned environment ──┐
-    │  one MountBatch per commit, per frame                   │  nsh-motion::Driver
+    │  one MountBatch per commit, per frame                   │  supermotion::Driver
     ▼                                                         │
  nsh-scene Scene ── retained tree + nsh_core Animator ────────┘
     │  Scene::apply(batch) → Scene::tick(t) → Scene::display_list()
@@ -32,16 +32,16 @@
 
 | thread | owns | notes |
 |---|---|---|
-| engine (`nsh-motion-engine`) | `LocalEngine`, `nsh_scene::Scene`, `SkiaTextEngine`, a preload-only `Painter` | Steps frames **in order from 0**, applies batches, ticks the scene at `k / fps`, builds the display list and sends it to the paint queue. Image decodes are checked here before painting. |
-| painters (`nsh-motion-paint-N`) | one `nsh_render::Painter` each, and one blend accumulator | Dequeue lists from the queue every segment shares, compute tight `SaveLayer*` device bounds (`bounds.rs`), draw filtered layers through a per-painter cache keyed by their content and scale (`layer_cache.rs`, 32 entries, 64 MB; a miss and a hit draw the same cached image, so output does not depend on hits), cache unchanged balanced display-item prefixes as `surface.image_snapshot()` (`PrefixSnapshot`, restoring via `BlendMode::Src` before painting trailing items), share decoded images (`ImageStore`, 512 MB) and fonts (64 MB cache), paint into a pooled buffer (straight RGBA, or BT.709 NV12 via NEON/AVX2 SIMD for opaque 4:2:0 video), or average a frame's sub-frame lists (on the GPU, a wgpu compute pass sums eight sub-frame textures at a time with the CPU blend's integer linear-light math from `nsh_render::blend`, and 4:2:0 output is converted on the GPU), and hand it to the sink. A repeated display list reuses the last 64 painted frames (up to 512 MB). A `Painter` owns Skia objects and is created inside the thread. |
-| pump (`nsh-motion-pump`) | `OrderedWriter` | Writes frames to the encoder (ffmpeg, or the platform's native encoder) strictly by output index. A frame whose display-list hash equals the previous painted frame's is not repainted: the pump repeats the previous pixels. |
+| engine (`supermotion-engine`) | `LocalEngine`, `nsh_scene::Scene`, `SkiaTextEngine`, a preload-only `Painter` | Steps frames **in order from 0**, applies batches, ticks the scene at `k / fps`, builds the display list and sends it to the paint queue. Image decodes are checked here before painting. |
+| painters (`supermotion-paint-N`) | one `nsh_render::Painter` each, and one blend accumulator | Dequeue lists from the queue every segment shares, compute tight `SaveLayer*` device bounds (`bounds.rs`), draw filtered layers through a per-painter cache keyed by their content and scale (`layer_cache.rs`, 32 entries, 64 MB; a miss and a hit draw the same cached image, so output does not depend on hits), cache unchanged balanced display-item prefixes as `surface.image_snapshot()` (`PrefixSnapshot`, restoring via `BlendMode::Src` before painting trailing items), share decoded images (`ImageStore`, 512 MB) and fonts (64 MB cache), paint into a pooled buffer (straight RGBA, or BT.709 NV12 via NEON/AVX2 SIMD for opaque 4:2:0 video), or average a frame's sub-frame lists (on the GPU, a wgpu compute pass sums eight sub-frame textures at a time with the CPU blend's integer linear-light math from `nsh_render::blend`, and 4:2:0 output is converted on the GPU), and hand it to the sink. A repeated display list reuses the last 64 painted frames (up to 512 MB). A `Painter` owns Skia objects and is created inside the thread. |
+| pump (`supermotion-pump`) | `OrderedWriter` | Writes frames to the encoder (ffmpeg, or the platform's native encoder) strictly by output index. A frame whose display-list hash equals the previous painted frame's is not repainted: the pump repeats the previous pixels. |
 | writer (`nsh-media-writer`) | ffmpeg's stdin, or the native encoder | Owned by `OrderedWriter`; drains ffmpeg's stderr on its own thread. The native encoder runs on this thread too and interleaves audio with video. Media Foundation starts COM and Media Foundation on this thread, with the first frame. |
 | caller | the progress callback | Receives an event per stepped frame and per written frame. |
 
 All handoffs are bounded channels, so a slow encoder back-pressures the painters and the engine
 instead of buffering a whole video in memory. With `--segments` the segments share the painter queue,
 the engine routes each frame to the encoder that owns it, and at most N encoders run at once; adding `--cache [DIR]`
-(default `.nsh-motion/cache/segments`) hashes normalized bundle bytes, canonical `props` JSON, composition id, segment
+(default `.supermotion/cache/segments`) hashes normalized bundle bytes, canonical `props` JSON, composition id, segment
 frame range, dimensions, scale, fps, codec, rate-control/encoding flags, background alpha, motion blur, container
 extension and a `fonts/` fingerprint (`segment_cache_key`) with `blake3`, reusing matching segment files directly and
 committing misses atomically via temp file + rename (bypassed when `--frame-hashes` is set). `--timings <PATH>`
@@ -126,8 +126,8 @@ on every machine, so `shadersAvailable()` says `true` there too; the render fail
 
 A GPU view is an app's `GpuRenderer` (`nsh-gpu`). `nsh-scene` keeps the source of each view's renderer and queues the
 changes in mount order (`Scene::take_gpu_changes`: `Set`, `Props`, `Number`, `Color`, `Remove`); an animated prop is queued
-when its value changes at a tick. The scene paints a `DisplayItem::Image` keyed `asset:/.nsh-motion-gpu/<id>` under the view's
-children. `crates/nsh-motion/src/gpu_views.rs` runs on the engine thread for every sub-frame, painted or not: it applies the
+when its value changes at a tick. The scene paints a `DisplayItem::Image` keyed `asset:/.supermotion-gpu/<id>` under the view's
+children. `crates/supermotion/src/gpu_views.rs` runs on the engine thread for every sub-frame, painted or not: it applies the
 changes, draws the due views with `nsh_render::GpuViews` (the frame time is the composition time since the renderer was set),
 reports their events to the engine, and replaces each picture with the view's last frame. Views draw on
 `SharedGpuContext`, holding its queue lock while their renderers run, into premultiplied RGBA8 textures. A frame's pixels
@@ -143,7 +143,7 @@ ffmpeg's inputs are fixed when it starts, so clips must be known before the firs
 encoder builds its audio composition at the same point.
 `<Audio>` registers a clip when the component mounts, which can be inside a `<Sequence>` that shows
 much later. Video renders first check `bundle_may_emit_audio(&bundle)` (whether Rolldown retained the
-`"nsh-motion:audio"` clip poster); only unmuted video renders whose bundle can emit audio run the cheap
+`"supermotion:audio"` clip poster); only unmuted video renders whose bundle can emit audio run the cheap
 engine-only `collect_audio` pre-pass over 0..duration-1 before painting starts from frame 0, while silent
 compositions skip the pre-pass completely.
 
@@ -159,11 +159,11 @@ the entry's app directory; `data:` sources are rejected with a clear error, and 
 
 ## Video clips
 
-`<Video>` renders an `<Image>` from an `asset:/` URL that the access check accepts: `asset:/.nsh-motion-video/<t>/<src>`,
+`<Video>` renders an `<Image>` from an `asset:/` URL that the access check accepts: `asset:/.supermotion-video/<t>/<src>`,
 `t` in whole microseconds and `src` the clip's source escaped into one path segment. On the engine thread,
-`crates/nsh-motion/src/video.rs` resolves each such item after `Scene::display_list()`: it finds the frame of the file
+`crates/supermotion/src/video.rs` resolves each such item after `Scene::display_list()`: it finds the frame of the file
 at that time, sets `ImageItem::pixels` and `natural_size`, and renames the key to the file and frame
-(`nsh-motion-video:<path>#<frame>@<len>-<mtime>`). Equal keys are equal pictures, so a composition frame that shows the same
+(`supermotion-video:<path>#<frame>@<len>-<mtime>`). Equal keys are equal pictures, so a composition frame that shows the same
 source frame hashes alike and repeats as a held frame.
 
 `nsh_media::Decoders` reads the frames. Each file is probed once: ffprobe lists the presentation time of every frame,
@@ -186,9 +186,9 @@ Skia and draws a pixel image smaller than it is with mipmaps.
 
 ## Preview window
 
-`nsh-motion preview <entry>` puts its files inside the entry's app: `.nsh-motion/nsh-motion/` holds the authoring
-modules, the player and `preview.ts`, and `.nsh-motion/preview-<hash>.tsx` imports the preview module and then the
-entry. The app's `nsh.json` gets two aliases, `nsh-motion` and `nsh-motion/player`, which point at those modules; nsh
+`supermotion preview <entry>` puts its files inside the entry's app: `.supermotion/supermotion/` holds the authoring
+modules, the player and `preview.ts`, and `.supermotion/preview-<hash>.tsx` imports the preview module and then the
+entry. The app's `nsh.json` gets two aliases, `supermotion` and `supermotion/player`, which point at those modules; nsh
 takes the user's directory as the app, so assets, theme, locales, packages and hot reload work as they do for it. The
 window's `<Composition>`s register instead of mounting: the first one registered shows the window (`previewOwner` in
 `tsx/host.ts`), and a composition that unmounts removes itself. The playhead is a top-level signal in `tsx/preview.ts`,
@@ -203,21 +203,21 @@ frames; they are not written back to the entry. `<Sequence>` adds its span to `p
 the app is the preview, which the dock shows as a row per sequence; a render never registers one.
 
 A render still builds its own scratch app. Its bundle carries no player code and no `nsh/base`: the player is reached
-only through the `nsh-motion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
+only through the `supermotion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
 and `index.tsx` gained the registry and the preview branch, which a render never runs.
 
 For audio playback, `preview::prepare` (`prepare_entry_audio`) scans the entry's compositions (`detect_all_audio`) and
-pre-mixes audible tracks into `.nsh-motion/audio/preview-<stem>-<index>.wav` via `mix_preview_audio` (using ffmpeg when
-installed, or `mix_wav_clips_to_file` at 48 kHz stereo PCM16 in Rust), writing `.nsh-motion/preview-audio-<stem>.ts` to
-register `globalThis.__nshMotionPreviewAudio` before the entry loads. Inside NSH, `tsx/player.tsx` plays that WAV (or
+pre-mixes audible tracks into `.supermotion/audio/preview-<stem>-<index>.wav` via `mix_preview_audio` (using ffmpeg when
+installed, or `mix_wav_clips_to_file` at 48 kHz stereo PCM16 in Rust), writing `.supermotion/preview-audio-<stem>.ts` to
+register `globalThis.__superMotionPreviewAudio` before the entry loads. Inside NSH, `tsx/player.tsx` plays that WAV (or
 an explicit `audioSrc`) via NSH's `AudioPlayer`, syncing seeks within `0.18 s` drift, `0.5..=2.0` playback rates, volume
 and mute controls; `preview.rs` also provides host-side `PreviewAudioPlayer` (`AudioBackend::{Afplay, Ffplay}`, slicing
 WAV frames for `afplay` seeks or using `-ss`/`-volume`/`atempo` for `ffplay`).
 
 ## Exact preview
 
-`nsh-motion preview <entry> --exact` runs the render's own pipeline behind a small HTTP server on 127.0.0.1
-(`crates/nsh-motion/src/exact.rs`; the page is `exact.html`). Each composition has a stage thread that manages a pool of
+`supermotion preview <entry> --exact` runs the render's own pipeline behind a small HTTP server on 127.0.0.1
+(`crates/supermotion/src/exact.rs`; the page is `exact.html`). Each composition has a stage thread that manages a pool of
 up to 8 `Engine` checkpoints (`Stepper` + `FramePainter`), an in-memory display-list cache (`SteppedCache`: up to 64 MiB
 / 512 `CachedStep` entries repainted directly via `cached_painter` without re-stepping JS), and an encoded frame LRU
 (`CACHE_BYTES`: 256 MB, keyed by version, composition, frame, scale and format). `Stepper::step` is the per-frame loop of
@@ -246,11 +246,11 @@ entry's directory. The watcher ignores the render's output and its partial file,
 ## Apps with Rust crates
 
 The binary links nsh/base only, so an entry that imports an app's own crate cannot bundle in it. For an app whose
-`nsh.json` has `"rust"`, `runner.rs` writes `<app>/.nsh-motion/runner`: a package with its own `[workspace]`, the app's
-crates as path dependencies named `app_<package>`, and nsh-motion by path. Its `main.rs` calls `nsh_motion::cli::run` with
+`nsh.json` has `"rust"`, `runner.rs` writes `<app>/.supermotion/runner`: a package with its own `[workspace]`, the app's
+crates as path dependencies named `app_<package>`, and supermotion by path. Its `main.rs` calls `supermotion::cli::run` with
 `Extensions::default()` and each crate's `__nsh_native_module()`, the UI set `#[native_module]` makes at the crate root.
 A command on such an entry builds that runner with `cargo build --release` (cargo's JSON messages name the binary), then
-runs the binary with the same arguments and `NSH_MOTION_RUNNER=1`, which stops it from building again. The runner's files
+runs the binary with the same arguments and `SUPERMOTION_RUNNER=1`, which stops it from building again. The runner's files
 are rewritten only when their text changes, so cargo's fingerprints hold.
 
 The UI sets reach the bundle (`CompileOptions::extensions`: the bytecode and the bundler's `ui_sets`) and the engine from
@@ -269,14 +269,14 @@ is read from its source path, and any other path from the app's directory. The r
 |---|---|---|
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
 | `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, tight layer bounds, static-prefix pixel snapshot cache, `ImageStore`) and `Gpu` (shader programs, wgpu per-submission waits) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
-| `crates/nsh-motion-3d` | CPU PBR rasterizer with a shadow map and, behind `gpu`, a wgpu renderer (2048² PCF shadow map, MSAA, ACES) whose texture Ganesh draws directly; glTF loader (PNG/JPEG/WebP textures, sampler wrap/filter, `alphaMode`, animation clips and skins posed by `ModelAsset::evaluate`), extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `image`, `image-webp`, `base64`, `skrifa`, `serde_json`, `rayon`, `wgpu` (`gpu`) |
+| `crates/supermotion-3d` | CPU PBR rasterizer with a shadow map and, behind `gpu`, a wgpu renderer (2048² PCF shadow map, MSAA, ACES) whose texture Ganesh draws directly; glTF loader (PNG/JPEG/WebP textures, sampler wrap/filter, `alphaMode`, animation clips and skins posed by `ModelAsset::evaluate`), extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `image`, `image-webp`, `base64`, `skrifa`, `serde_json`, `rayon`, `wgpu` (`gpu`) |
 | `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`) and master limiter (`master.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`; `symphonia` on Windows and Linux (and in the tests on macOS); on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
-| `crates/nsh-motion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 12-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
+| `crates/supermotion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 12-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
 
 Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` in `Cargo.toml`).
 
 The authoring module lives in `tsx/` and is embedded into the binary (`include_str!`) and extracted
-into a scratch app for every build, so a bare `import … from "nsh-motion"` resolves without a
+into a scratch app for every build, so a bare `import … from "supermotion"` resolves without a
 package install. `tsx/geo.tsx` bounds map/globe projections, country fills, graticule lines, `Path2D` country/globe
 outlines, routes and diagram layouts in deterministic LRU caches (normalizing `-0` keys, plus per-mount layout caches
 in `Gantt` and `CycleDiagram`) so repeated frames skip re-projection and path reconstruction. Fonts are bundled in

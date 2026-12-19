@@ -13,7 +13,7 @@ import {
   useCurrentFrame,
   useScene,
   type SceneSlot,
-} from "nsh-motion";
+} from "supermotion";
 
 import timings from "./assets/narration.json";
 

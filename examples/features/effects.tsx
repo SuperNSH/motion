@@ -27,8 +27,8 @@ import {
   useCurrentFrame,
   Voronoi,
   Waves,
-} from "nsh-motion";
-import type { RevealKind } from "nsh-motion";
+} from "supermotion";
+import type { RevealKind } from "supermotion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;

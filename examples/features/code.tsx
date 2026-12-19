@@ -11,12 +11,12 @@ import {
   interpolate,
   useCurrentFrame,
   type CodeTheme,
-} from "nsh-motion";
+} from "supermotion";
 
 const STAGE = "#0b1020";
 const MUTED = "#94a3b8";
 
-const SCAN = `import { useCurrentFrame } from "nsh-motion";
+const SCAN = `import { useCurrentFrame } from "supermotion";
 
 export function Card(props: { title: string }) {
   const frame = useCurrentFrame();
@@ -99,8 +99,8 @@ function Typing() {
           fontSize={26}
           cps={36}
           lines={[
-            { command: "nsh-motion render hero.tsx", output: ["rendering 360 frames", "wrote hero.mp4"] },
-            { command: "nsh-motion check hero.tsx", output: ["0 findings"] },
+            { command: "supermotion render hero.tsx", output: ["rendering 360 frames", "wrote hero.mp4"] },
+            { command: "supermotion check hero.tsx", output: ["0 findings"] },
           ]}
         />
       </CodeWindow>

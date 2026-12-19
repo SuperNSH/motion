@@ -28,11 +28,11 @@ CHAIN_EXIT=0
 |---|---|
 | nsh-media unit | 34 |
 | nsh-media `tests/ffmpeg_pipeline.rs` | 12 |
-| nsh-motion unit | 9 |
-| nsh-motion `src/main.rs` | 0 |
-| nsh-motion `tests/cli.rs` | 4 |
-| nsh-motion `tests/driver.rs` | 30 |
-| nsh-motion `tests/render.rs` | 16 |
+| supermotion unit | 9 |
+| supermotion `src/main.rs` | 0 |
+| supermotion `tests/cli.rs` | 4 |
+| supermotion `tests/driver.rs` | 30 |
+| supermotion `tests/render.rs` | 16 |
 | nsh-render unit | 2 |
 | nsh-render `tests/painter.rs` | 17 |
 | nsh-render `tests/text_engine.rs` | 6 |
@@ -61,7 +61,7 @@ CHAIN_EXIT=0
 
 ### 1. BLOCKER — render pipeline deadlock: fixed
 
-`crates/nsh-motion/src/render.rs:520` drops the engine's `Arc<Mutex<Receiver<Task>>>` after the
+`crates/supermotion/src/render.rs:520` drops the engine's `Arc<Mutex<Receiver<Task>>>` after the
 painters are spawned, so a failed sink or panic ends the painters and `work_sender.send` returns
 `Disconnected` (`:565`) instead of blocking forever. A first-wins `FailureSlot` (`:315-324`) records
 a paint/pump failure, `run` prefers it over the consequent "the paint workers stopped" (`:583-592`),
@@ -95,7 +95,7 @@ Held-frame dedupe is now `video && ...` (`render.rs:556`) and `last_painted` is 
 video (`:560`). PNG stills and sequences always dispatch `Task::Paint`.
 
 ```
-$ nsh-motion frames static.tsx -o static-out --frames 0-19
+$ supermotion frames static.tsx -o static-out --frames 0-19
 frame 1/20 ... frame 20/20
 static_png_files=20           (frame-00000.png ... frame-00019.png)
 ```
@@ -116,12 +116,12 @@ clips whose source range is exhausted. ffmpeg still receives validated `atrim`/`
 60-frame 30 fps composition, `<Audio src="clip.wav" from={30} volume={0.8}>`:
 
 ```
-$ nsh-motion render video.tsx -o part.mp4 --frames 30-59 --hardware software --quiet
+$ supermotion render video.tsx -o part.mp4 --frames 30-59 --hardware software --quiet
 part.mp4 - 30 frames (30 painted, 0 held)
 ffprobe: nb_read_frames=30, index=1 aac, duration=1.000000
 volumedetect whole file:  mean -26.0 dB, max -22.8 dB
 volumedetect first 0.1 s: mean -26.1 dB, max -22.8 dB
-$ nsh-motion render video.tsx -o full.mp4 --hardware software --quiet
+$ supermotion render video.tsx -o full.mp4 --hardware software --quiet
 volumedetect full:        mean -29.0 dB, max -23.0 dB
 ```
 
@@ -138,7 +138,7 @@ the range; filter leakage keeps the numbers close, the unit test pins the exact 
 ### 4. MAJOR (docs) — `<Sequence>` rebasing: fixed
 
 The rule is now the same in all user surfaces: `README.md:125-150`, `docs/api.md:37,60,63-80`,
-`tsx/index.tsx:107-112,146-150`, `crates/nsh-motion/templates/README.md:29-33`. Components inside a
+`tsx/index.tsx:107-112,146-150`, `crates/supermotion/templates/README.md:29-33`. Components inside a
 `<Sequence>` see the rebased frame when they call `useCurrentFrame()` in their own body; inline JSX
 expressions are evaluated in the parent scope (same as Remotion). The docs no longer contradict
 `tsx/index.tsx`, and `docs/architecture.md`'s dedupe claim now matches behaviour.
@@ -175,7 +175,7 @@ by `asset:/…` images. The TSX comment still advertises data URIs, which the re
 ### 8. MINOR — regression coverage: fixed, and genuinely pre-fix-failing
 
 I copied the working tree to `.../audit-FINAL-recheck/prefix`, restored only
-`crates/nsh-motion/src/{render,cli}.rs` from HEAD (keeping every new test), and ran the new tests:
+`crates/supermotion/src/{render,cli}.rs` from HEAD (keeping every new test), and ran the new tests:
 
 | test | pre-fix result | post-fix (final tree) |
 |---|---|---|
@@ -224,11 +224,11 @@ Error opening output files: No such file or directory
 pgrep ffmpeg: (none)
 
 CASE fake-start exit=1 wall=0s
-nsh-motion: ERR_MEDIA_FFMPEG_FAILED: ffmpeg failed (exit status: 1)
+supermotion: ERR_MEDIA_FFMPEG_FAILED: ffmpeg failed (exit status: 1)
 pgrep ffmpeg: (none)
 
 CASE fake-drain exit=1 wall=1s
-nsh-motion: ERR_MEDIA_FFMPEG_FAILED: ffmpeg failed (exit status: 1)
+supermotion: ERR_MEDIA_FFMPEG_FAILED: ffmpeg failed (exit status: 1)
 pgrep ffmpeg: (none)
 
 CASE static-png exit=0 wall=0s
@@ -246,12 +246,12 @@ Fast-fail message on the missing-parent case is ffmpeg's own stderr, as intended
 ### (b) Fresh project: `init` then render
 
 ```
-$ nsh-motion init
+$ supermotion init
 scaffolded video.tsx, nsh.json, README.md, .gitignore in .
-$ nsh-motion compositions video.tsx
+$ supermotion compositions video.tsx
 video.tsx:
   main             1920x1080  30 fps  150 frames  5.00s
-$ nsh-motion render video.tsx -o out.mp4
+$ supermotion render video.tsx -o out.mp4
 out.mp4 - 150 frames (150 painted, 0 held) in 0.84s (179.6 fps)
 $ ffprobe -v error -count_frames -show_entries stream=...,color_space,color_primaries,color_transfer:format=duration,format_name out.mp4
 index=0 codec_name=h264 codec_type=video width=1920 height=1080 pix_fmt=yuv420p
@@ -264,8 +264,8 @@ format_name=mov,mp4,m4a,3gp,3g2,mj2 duration=5.000000
 ### (c) Determinism, software, 1 vs 8 painters
 
 ```
-$ nsh-motion render video.tsx -o c1.mp4 --hardware software --concurrency 1 --frame-hashes h1.txt --quiet
-$ nsh-motion render video.tsx -o c8.mp4 --hardware software --concurrency 8 --frame-hashes h8.txt --quiet
+$ supermotion render video.tsx -o c1.mp4 --hardware software --concurrency 1 --frame-hashes h1.txt --quiet
+$ supermotion render video.tsx -o c8.mp4 --hardware software --concurrency 8 --frame-hashes h8.txt --quiet
 150 h1.txt / 150 h8.txt
 d6d9ad9122f1f02a2798ec1c9b5b798033035713  h1.txt
 d6d9ad9122f1f02a2798ec1c9b5b798033035713  h8.txt
@@ -281,7 +281,7 @@ cmp c1.mp4 c8.mp4 -> (empty)   MP4_IDENTICAL
 ### (d) `--frames 30-59` with an `<Audio>` starting at frame 30
 
 ```
-$ nsh-motion render video.tsx -o part.mp4 --frames 30-59 --hardware software --quiet
+$ supermotion render video.tsx -o part.mp4 --frames 30-59 --hardware software --quiet
 part.mp4 - 30 frames (30 painted, 0 held) in 0.14s (207.9 fps)
 index=0 h264 320x180 yuv420p 30/1 nb_read_frames=30
 index=1 aac 48000 Hz 2 ch
@@ -330,13 +330,13 @@ max_volume: -22.8 dB
 ### R1. minor — `tsx/index.tsx:178` advertises data-URI audio that the renderer rejects
 
 `AudioProps.src` now says "a path relative to the app directory (nearest `nsh.json`), `asset:/…`,
-or a data URI". `resolve_audio` (`crates/nsh-motion/src/render.rs:772-774`) rejects data URIs with
+or a data URI". `resolve_audio` (`crates/supermotion/src/render.rs:772-774`) rejects data URIs with
 `ERR_MOTION_INVALID: audio data URIs are not supported yet`, `docs/api.md:39` does not mention data
 URIs, and `README.md:219` says data audio is rejected. Reproduced:
 
 ```
-$ nsh-motion render data-audio.tsx -o data.mp4 --quiet
-nsh-motion: ERR_MOTION_INVALID: audio data URIs are not supported yet: use a file path or an asset import
+$ supermotion render data-audio.tsx -o data.mp4 --quiet
+supermotion: ERR_MOTION_INVALID: audio data URIs are not supported yet: use a file path or an asset import
 ```
 
 The clause predates this fix, but the line was rewritten here, so it is worth correcting now.
@@ -379,15 +379,15 @@ it with a comment stating it is unreachable by construction. No action is requir
 $ git status --short
  M Cargo.toml
  M README.md
- M crates/nsh-motion/src/cli.rs
- M crates/nsh-motion/src/render.rs
- M crates/nsh-motion/templates/README.md
- M crates/nsh-motion/tests/driver.rs
- M crates/nsh-motion/tests/render.rs
+ M crates/supermotion/src/cli.rs
+ M crates/supermotion/src/render.rs
+ M crates/supermotion/templates/README.md
+ M crates/supermotion/tests/driver.rs
+ M crates/supermotion/tests/render.rs
  M docs/api.md
  M tsx/index.tsx
-?? crates/nsh-motion/tests/cli.rs
-?? crates/nsh-motion/tests/fixtures/sequence-inline.tsx
+?? crates/supermotion/tests/cli.rs
+?? crates/supermotion/tests/fixtures/sequence-inline.tsx
 ?? docs/audits/FINAL-code.md
 ?? docs/audits/FINAL-recheck.md   (this report)
 ?? docs/evidence/e2e-*.png        (9 files, from the earlier verification)

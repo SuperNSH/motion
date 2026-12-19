@@ -26,7 +26,7 @@ cargo test --workspace
 |---|---|
 | fmt | exit 0 |
 | clippy | exit 0; one Cargo manifest warning: unused workspace dependency `nsh-testing` at `Cargo.toml:18` (pre-existing, not nsh-scene) |
-| test | **exit 101**. nsh-media 34 unit + 12 integration passed; nsh-motion 2 unit passed; nsh-motion `tests/driver.rs` 11 passed, 1 failed: `math_helpers_are_pure_functions_of_the_frame` at `crates/nsh-motion/tests/driver.rs:139` — "overshoot clamping", left `0.9998708160694085`, right `1.0`. The failing binary aborted the run before the nsh-scene and nsh-render test binaries ran. Out of scope (P1-D); the scoped runs below cover nsh-scene, and `cargo test -p nsh-render` passes (8 integration + 4 text-engine tests). |
+| test | **exit 101**. nsh-media 34 unit + 12 integration passed; supermotion 2 unit passed; supermotion `tests/driver.rs` 11 passed, 1 failed: `math_helpers_are_pure_functions_of_the_frame` at `crates/supermotion/tests/driver.rs:139` — "overshoot clamping", left `0.9998708160694085`, right `1.0`. The failing binary aborted the run before the nsh-scene and nsh-render test binaries ran. Out of scope (P1-D); the scoped runs below cover nsh-scene, and `cargo test -p nsh-render` passes (8 integration + 4 text-engine tests). |
 
 ### Scoped to nsh-scene
 
@@ -189,4 +189,4 @@ cargo test -p nsh-scene                           -> 20 passed, 0 failed; doc-te
   `inset` flag, so the painter can cut the hole.
 - `nsh-render`'s border stroke is inside the border box, which matches the display-list item; P1-B's
   "inset by width/2" note is the odd one out (finding 10).
-- The nsh-motion driver test failure above is in P1-D's crate; I did not change it.
+- The supermotion driver test failure above is in P1-D's crate; I did not change it.

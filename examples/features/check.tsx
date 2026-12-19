@@ -1,5 +1,5 @@
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Composition, Sequence, interpolate, spring, useCurrentFrame, useVideoConfig } from "nsh-motion";
+import { AbsoluteFill, Composition, Sequence, interpolate, spring, useCurrentFrame, useVideoConfig } from "supermotion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
@@ -32,7 +32,7 @@ function Stage(props: { label: string; children?: unknown }) {
       }}
     >
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-        <Text style={{ color: FAINT, fontSize: 20, letterSpacing: 5 }}>NSH-MOTION · REVIEW</Text>
+        <Text style={{ color: FAINT, fontSize: 20, letterSpacing: 5 }}>SUPERMOTION · REVIEW</Text>
         <Text style={{ color: SKY, fontSize: 20, fontWeight: 600, letterSpacing: 2 }}>{props.label}</Text>
       </View>
       {props.children}

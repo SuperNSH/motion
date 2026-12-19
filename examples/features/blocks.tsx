@@ -34,7 +34,7 @@ import {
   Milestones,
   Watermark,
   useCurrentFrame,
-} from "nsh-motion";
+} from "supermotion";
 
 const ACT = 32;
 const QR = 40;
@@ -170,7 +170,7 @@ function ListAct() {
       <ActLabel number={6} text="ListReveal · CallToAction" length={ACT} />
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
         <ListReveal items={["Lower thirds and titles", "Cards and stats", "Device frames"]} numbered {...EXIT} />
-        <CallToAction label="Start building" url="nsh.dev/motion" {...EXIT} />
+        <CallToAction label="Start building" url="supermotion.fyi" {...EXIT} />
       </View>
     </AbsoluteFill>
   );
@@ -280,7 +280,7 @@ function QrAct() {
     <AbsoluteFill style={{ alignItems: "center", justifyContent: "center", flexDirection: "row", gap: 160 }}>
       <ActLabel number={12} text="LogoReveal · QrCode" length={QR} />
       <LogoReveal name="Native Shell" tagline="Motion, from TSX" style={{ width: 900 }} durationInFrames={QR} />
-      <QrCode value="https://nsh.dev/motion" size={320} durationInFrames={QR} />
+      <QrCode value="https://supermotion.fyi" size={320} durationInFrames={QR} />
     </AbsoluteFill>
   );
 }
@@ -314,7 +314,7 @@ function Reel() {
   return (
     <AbsoluteFill style={{ backgroundColor: "#0b1220" }}>
       {series(SCENES)}
-      <Watermark text="nsh.dev" corner="top-right" opacity={0.6} />
+      <Watermark text="supermotion.fyi" corner="top-right" opacity={0.6} />
       <ProgressBar position="bottom" height={6} />
     </AbsoluteFill>
   );

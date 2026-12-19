@@ -1,11 +1,11 @@
 # TSX API
 
 A composition is a normal NSH TSX module: import `mount` from `nsh`, mount one `<Composition>`, and
-render it with `nsh-motion render video.tsx -o out.mp4`.
+render it with `supermotion render video.tsx -o out.mp4`.
 
 ```tsx
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Composition, interpolate, useCurrentFrame } from "nsh-motion";
+import { AbsoluteFill, Composition, interpolate, useCurrentFrame } from "supermotion";
 
 function Scene() {
   const frame = useCurrentFrame();
@@ -33,15 +33,15 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 
 | export | props | behaviour |
 |---|---|---|
-| `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number`, `background?: string`, `motionBlur?: { samples: number; shutterAngle?: number }`, `audio?: { loudness?: number }`, `schema?: SchemaType`, `calculateMetadata?: ({ props, media }) => …` | Registers the composition when it mounts and renders `component` only while the driver has selected this `id`. `defaultProps` are merged under the renderer's props (`nsh-motion render --props`, `Driver::set_props`), which win. `seed` reseeds `Math.random`; the last composition with a seed wins. `background` is what the scene is cleared to (default `"#000000"`; see [backgrounds and alpha](#backgrounds-and-alpha)). `motionBlur` averages sub-frames across the shutter (see [motion blur](#motion-blur)). `calculateMetadata` returns `durationInFrames`, `fps`, `width`, `height` and `props` before the first frame; `media(src)` probes a file. `audio.loudness` normalizes the whole mix to that integrated loudness in LUFS, from -70 to -5 (ffmpeg only; see the audio reference). `schema` checks the merged props and fills their defaults (see [data](../skills/nsh-motion/reference/api.md)). See [timing](../skills/nsh-motion/reference/api.md). |
-| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `trimBefore?: number`, `playbackRate?: number`, `premountFor?: number`, `postmountFor?: number`, `layout?: "absolute-fill" \| "none"`, `name?: string`, `children: JSX \| (frame: () => number) => JSX` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). A function child is called inside the sequence, untracked, with its frame accessor (read `frame()` inside JSX), so `{(frame) => <Text>{`${frame()}`}</Text>}` reads the local frame. `trimBefore` skips that many frames of the sequence's own timeline before its first frame, and `playbackRate` plays it that many times faster (2) or slower (0.5); nested rates multiply. `premountFor` mounts the children that many frames early and `postmountFor` keeps them that many frames late, transparent and on the sequence's first or last frame. `layout="none"` drops the full-size wrapper so the children take part in the parent's layout. See [timing](../skills/nsh-motion/reference/api.md#sequence-trim-and-speed). |
+| `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number`, `background?: string`, `motionBlur?: { samples: number; shutterAngle?: number }`, `audio?: { loudness?: number }`, `schema?: SchemaType`, `calculateMetadata?: ({ props, media }) => …` | Registers the composition when it mounts and renders `component` only while the driver has selected this `id`. `defaultProps` are merged under the renderer's props (`supermotion render --props`, `Driver::set_props`), which win. `seed` reseeds `Math.random`; the last composition with a seed wins. `background` is what the scene is cleared to (default `"#000000"`; see [backgrounds and alpha](#backgrounds-and-alpha)). `motionBlur` averages sub-frames across the shutter (see [motion blur](#motion-blur)). `calculateMetadata` returns `durationInFrames`, `fps`, `width`, `height` and `props` before the first frame; `media(src)` probes a file. `audio.loudness` normalizes the whole mix to that integrated loudness in LUFS, from -70 to -5 (ffmpeg only; see the audio reference). `schema` checks the merged props and fills their defaults (see [data](../skills/supermotion/reference/api.md)). See [timing](../skills/supermotion/reference/api.md). |
+| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `trimBefore?: number`, `playbackRate?: number`, `premountFor?: number`, `postmountFor?: number`, `layout?: "absolute-fill" \| "none"`, `name?: string`, `children: JSX \| (frame: () => number) => JSX` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). A function child is called inside the sequence, untracked, with its frame accessor (read `frame()` inside JSX), so `{(frame) => <Text>{`${frame()}`}</Text>}` reads the local frame. `trimBefore` skips that many frames of the sequence's own timeline before its first frame, and `playbackRate` plays it that many times faster (2) or slower (0.5); nested rates multiply. `premountFor` mounts the children that many frames early and `postmountFor` keeps them that many frames late, transparent and on the sequence's first or last frame. `layout="none"` drops the full-size wrapper so the children take part in the parent's layout. See [timing](../skills/supermotion/reference/api.md#sequence-trim-and-speed). |
 | `<AbsoluteFill>` | `style?: ViewStyle` | A view covering the whole composition, for stacking layers. |
-| `<Still>` | `id`, `width`, `height`, `component`, `defaultProps?`, `seed?`, `background?`, `motionBlur?` | A `<Composition>` of one frame at 30 fps (`durationInFrames={1}`), for a poster or a thumbnail. `nsh-motion still` renders it and `compositions` lists it. |
+| `<Still>` | `id`, `width`, `height`, `component`, `defaultProps?`, `seed?`, `background?`, `motionBlur?` | A `<Composition>` of one frame at 30 fps (`durationInFrames={1}`), for a poster or a thumbnail. `supermotion still` renders it and `compositions` lists it. |
 | `<Loop>` | `durationInFrames: number`, `times?: number`, `children` | Plays its children `times` passes (unset: for the whole enclosing range). Each pass has a local frame from 0 that wraps at `durationInFrames`; `useCurrentFrame()` and `useAnimatedFrame()` wrap with it. `durationInFrames` and `times` (when set) are positive integers. `<Audio>` and `<Video>` sound inside a loop posts one clip per pass, at most 1000 passes. |
 | `<Freeze>` | `frame: number`, `children` | Its children see `frame` (in the enclosing frame's terms) at every frame; `frame` is read from the prop on each use, so `frame={Math.min(frame(), 3)}` follows the frame. It does not change when they mount: wrap it in a `<Sequence>` to limit the range. A `frame` below 0 or not finite throws. |
 | `<Audio>` | `src: string`, `from?: number`, `trimStart?: number`, `trimEnd?: number`, `volume?: number \| (frame: number) => number`, `fadeIn?: number`, `fadeOut?: number`, `pan?: number`, `playbackRate?: number`, `pitch?: number`, `lowpass?: number`, `highpass?: number`, `loop?: boolean` | Registers one clip for the encoder and renders nothing. `from` is a composition frame shifted by enclosing sequences, and inside a `trimBefore` sequence the clip starts `trimBefore` frames into its source (a sequence `playbackRate` retimes the clip: its sound plays at `playbackRate` times the sequence rate, which must be 0.01 to 100); `trimStart`/`trimEnd` are seconds in the source; `volume` is `0..4`, or a function of the clip's own frame (0 where it starts) for a fade, such as `volume={(frame) => interpolate(frame, [0, 30], [0, 1])}`; it is read once, kept as at most 64 points and joined by straight lines. `loop` repeats the clip, or its trim, until its sequence or the composition ends. `src` is a path relative to the app directory (the entry's nearest `nsh.json` directory), an `asset:/…` URI, or an imported asset. `trimStart`/`trimEnd` must be finite and not negative, `trimEnd` after `trimStart`, and `volume` finite in `0..4`; a clip that fails is an `ERR_MOTION_COMPOSITION` error at registration. The sound options (`fadeIn`/`fadeOut` in frames, `pan` in -1 to 1, `playbackRate` in 0.01 to 100, `preservePitch`, `pitch` in semitones, `lowpass`/`highpass` in Hz, `loopVolumeCurveBehavior`, `audioStreamIndex`, `voice` and `duckUnderVoice`) are described in the audio reference. |
-| `<Video>` | `src: VideoSource`, `style?: ViewStyle`, `trimStart?`, `trimEnd?`, `playbackRate?: number \| (frame: number) => number`, `volume?: number \| (frame: number) => number`, `fadeIn?`, `fadeOut?`, `pan?`, `pitch?`, `lowpass?`, `highpass?`, `muted?`, `loop?`, `reverse?`, `freezeAt?: number`, `resizeMode?` | Shows the clip's frame at the composition's time: `trimStart` plus the clip's elapsed time, which `playbackRate` (a number or a function of the frame, integrated in whole frames) sets. `loop` repeats the span, `reverse` plays it backwards, `freezeAt` holds the picture from a frame on. The picture is the last frame of the clip that has started by that time, on the file's own timeline. Sound is posted as `<Audio>`'s is (with its sound options) unless `muted`, `reverse` or `freezeAt` is set; without `loop` it plays once, with `loop` once per pass, and inside a `<Loop>` once per loop pass. A constant `playbackRate` times the rate of the enclosing `<Sequence>`s retimes the sound (the product 0.01 to 100, pitch kept unless `preservePitch` is false; another product throws unless `muted`); a `playbackRate` function needs `muted`. Inside a `trimBefore` sequence the sound starts `trimBefore / fps × playbackRate` seconds further into the clip, and a sound that starts before the composition's first frame throws. `src` is an imported video (`import clip from "./clip.mp4"`, which takes `.mp4`, `.mov`, `.m4v` or `.webm`), a path string, or an `asset:/…` URI. `<Freeze>` holds the picture only; the sound keeps the clip's timing. Without a `style` size the picture fills its parent's box. In the preview window the video frame is NSH's `Video`, paused and seeked to that time, while audible audio tracks are mixed per composition into the preview track. Rules and limits: `skills/nsh-motion/reference/media-fx.md`. |
-| `<AnimatedImage>` | `src: VideoSource`, `style?: ViewStyle`, `trimStart?`, `trimEnd?`, `playbackRate?`, `loop?` (default `true`), `reverse?`, `freezeAt?`, `resizeMode?` | Plays an animated `.gif`, `.webp` or `.apng` file with each frame shown for its own delay. Muted. `src` is an imported `.gif` or `.webp` or a path string such as `"./anim.apng"`. Limits and the `useMediaInfo` accessor: `skills/nsh-motion/reference/media-fx.md`. |
+| `<Video>` | `src: VideoSource`, `style?: ViewStyle`, `trimStart?`, `trimEnd?`, `playbackRate?: number \| (frame: number) => number`, `volume?: number \| (frame: number) => number`, `fadeIn?`, `fadeOut?`, `pan?`, `pitch?`, `lowpass?`, `highpass?`, `muted?`, `loop?`, `reverse?`, `freezeAt?: number`, `resizeMode?` | Shows the clip's frame at the composition's time: `trimStart` plus the clip's elapsed time, which `playbackRate` (a number or a function of the frame, integrated in whole frames) sets. `loop` repeats the span, `reverse` plays it backwards, `freezeAt` holds the picture from a frame on. The picture is the last frame of the clip that has started by that time, on the file's own timeline. Sound is posted as `<Audio>`'s is (with its sound options) unless `muted`, `reverse` or `freezeAt` is set; without `loop` it plays once, with `loop` once per pass, and inside a `<Loop>` once per loop pass. A constant `playbackRate` times the rate of the enclosing `<Sequence>`s retimes the sound (the product 0.01 to 100, pitch kept unless `preservePitch` is false; another product throws unless `muted`); a `playbackRate` function needs `muted`. Inside a `trimBefore` sequence the sound starts `trimBefore / fps × playbackRate` seconds further into the clip, and a sound that starts before the composition's first frame throws. `src` is an imported video (`import clip from "./clip.mp4"`, which takes `.mp4`, `.mov`, `.m4v` or `.webm`), a path string, or an `asset:/…` URI. `<Freeze>` holds the picture only; the sound keeps the clip's timing. Without a `style` size the picture fills its parent's box. In the preview window the video frame is NSH's `Video`, paused and seeked to that time, while audible audio tracks are mixed per composition into the preview track. Rules and limits: `skills/supermotion/reference/media-fx.md`. |
+| `<AnimatedImage>` | `src: VideoSource`, `style?: ViewStyle`, `trimStart?`, `trimEnd?`, `playbackRate?`, `loop?` (default `true`), `reverse?`, `freezeAt?`, `resizeMode?` | Plays an animated `.gif`, `.webp` or `.apng` file with each frame shown for its own delay. Muted. `src` is an imported `.gif` or `.webp` or a path string such as `"./anim.apng"`. Limits and the `useMediaInfo` accessor: `skills/supermotion/reference/media-fx.md`. |
 | `useMediaInfo` | `(src: string) => () => MediaInfo \| null` | The file's length and streams (`duration`, `hasAudio`, `hasVideo`, `width`, `height`, `fps`), read once per file. Throws when the file cannot be read; `null` in the live preview. |
 | `<Img>` | `src: string`, `style?: ViewStyle` | NSH's `Image` with the same props; `src` may be an imported image asset. |
 
@@ -50,7 +50,7 @@ registers nothing.
 
 ## Player
 
-`import { Player } from "nsh-motion/player"` plays a composition inside an NSH app: the stage scales the frame to fit
+`import { Player } from "supermotion/player"` plays a composition inside an NSH app: the stage scales the frame to fit
 with its aspect ratio kept, with a scrub bar and transport controls below it. Each `<Player>` has its own state.
 
 | prop | type | behaviour |
@@ -61,9 +61,9 @@ with its aspect ratio kept, with a scrub bar and transport controls below it. Ea
 | `inputProps?` | `P` | The component's props. |
 | `autoPlay?` | `boolean` | Starts playing when shown. Default `false`. |
 | `loop?` | `boolean` | Wraps at the end instead of stopping. Read when the player is made. |
-| `muted?` | `boolean` | Mutes audio playback (defaults to `globalThis.__nshMotionPreviewMuted ?? false`). Updates reactively when changed. |
+| `muted?` | `boolean` | Mutes audio playback (defaults to `globalThis.__superMotionPreviewMuted ?? false`). Updates reactively when changed. |
 | `volume?` | `number` | Output volume in `0..1` (default `1`). Throws if non-finite or outside `0..1`. Updates reactively when changed. |
-| `audioSrc?` | `string` | Audio file or URI to play in sync; when unset, `<Player>` falls back to `globalThis.__nshMotionPreviewAudio[id]` prepared by `nsh-motion preview`. |
+| `audioSrc?` | `string` | Audio file or URI to play in sync; when unset, `<Player>` falls back to `globalThis.__superMotionPreviewAudio[id]` prepared by `supermotion preview`. |
 | `controls?` | `boolean` | Shows the scrub bar and the transport. Default `true`. |
 | `initialFrame?` | `number` | The frame it starts at. |
 | `style?` | `ViewStyle` | The outer view. |
@@ -91,8 +91,8 @@ sequence: the preview does not seed it the way a render does, and its values fol
 the same frame can differ from a render, and from one preview to the next. A composition that needs the same numbers in
 both computes them from the frame.
 
-`nsh-motion/player` resolves through the package's `exports`, or, in a project that ran `nsh-motion preview`, through the
-`nsh.json` aliases that preview adds. `nsh-motion preview` shows the entry's compositions in the native studio window
+`supermotion/player` resolves through the package's `exports`, or, in a project that ran `supermotion preview`, through the
+`nsh.json` aliases that preview adds. `supermotion preview` shows the entry's compositions in the native studio window
 (`tsx/native-studio.tsx`), whose stage renders through this module's `CompositionStage`; `<Player>` is unchanged.
 
 ## Hooks
@@ -172,7 +172,7 @@ at 30 fps. Never compare it for equality. A `<Sequence>` derives its own value (
 wraps it; neither starts a new animation. The value holds after the last frame. Text is set from JS, so a
 counter that shows the number reads `useCurrentFrame()` instead.
 
-`interpolate` and the arithmetic are NSH's node methods, not `nsh-motion`'s. `add`, `sub`, `mul`, `div` and `mod`
+`interpolate` and the arithmetic are NSH's node methods, not `supermotion`'s. `add`, `sub`, `mul`, `div` and `mod`
 take a number or a node. `interpolate({ inputRange, outputRange, extrapolate?, extrapolateLeft?, extrapolateRight?,
 easing? })` takes numbers or colors as `outputRange`, and clamps by default.
 
@@ -215,7 +215,7 @@ Types are exported for every prop and option: `CompositionProps`, `StillProps`, 
 `FreezeProps`, `AudioProps`, `VideoProps`, `ImgProps`, `AbsoluteFillProps`, `SeriesItem`, `VideoConfig`, `FrameInfo`,
 `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, and
 `AnimatedNode` (the type of `useAnimatedFrame()`), `Transition`, `TransitionItem`, `TransitionDirection` and
-`TransitionStyle` (the transition types). `PlayerProps`, `PlayerController` and `AudioStatus` are exported from `nsh-motion/player`.
+`TransitionStyle` (the transition types). `PlayerProps`, `PlayerController` and `AudioStatus` are exported from `supermotion/player`.
 
 ## Backgrounds and alpha
 
@@ -241,7 +241,7 @@ with `ERR_MOTION_COMPOSITION`.
 
 Frame `k` is the average of `samples` sub-frames at the times `(k + i / samples * shutterAngle / 360) / fps`, for
 `i` from 0 to `samples - 1`: the shutter opens at the frame. `samples` is an integer from 1 to 64 and
-`shutterAngle` is above 0 and at most 360 (default 180). It is off unless set. `nsh-motion render --motion-blur N
+`shutterAngle` is above 0 and at most 360 (default 180). It is off unless set. `supermotion render --motion-blur N
 [--shutter DEG]` overrides the composition's setting, and `still` and `frames` take the same flags.
 
 The average is taken in linear light with premultiplied alpha, using fixed integer tables, so the frames do not
@@ -264,7 +264,7 @@ Its `transition` overlaps the two items by the transition's length: `durationInF
 `fps` is needed for a spring timing. `useTransitionProgress()` gives an item its transition's progress, and an item's
 `transition.overlay` is drawn over the cut while it runs. The types, timing, directions and the camera (`Camera`,
 `CameraLayer`, `cameraPath`, `shake`, `KenBurns`, `Trail`, `MotionBlurTrail`) are described in
-[the transitions reference](../skills/nsh-motion/reference/api.md).
+[the transitions reference](../skills/supermotion/reference/api.md).
 
 | `transition.type` | entering item | leaving item |
 |---|---|---|
@@ -290,7 +290,7 @@ const items = [
 ## Captions
 
 ```tsx
-import { Captions, parseSrt } from "nsh-motion";
+import { Captions, parseSrt } from "supermotion";
 
 const words = parseSrt(`1
 00:00:00,500 --> 00:00:02,000
@@ -312,11 +312,11 @@ Every word lights up`);
   `maxWords`. Word mode shows one word at a time, and no mode reflows a line as its active word moves.
 - `chunkCaptions(words, { maxChars, maxMs, gapMs })` groups words into cues, `serializeSrt(cues)` and `serializeVtt(cues)`
   write them, and `captionsFromWhisper`, `captionsFromOpenAi` and `captionsFromElevenLabs` read speech-to-text JSON. See
-  `skills/nsh-motion/reference/audio-captions.md`.
+  `skills/supermotion/reference/audio-captions.md`.
 
 ## Voice
 
-Narration reads the WAV and timings that `nsh-motion voice` writes (see [voice](../skills/nsh-motion/reference/audio-captions.md)).
+Narration reads the WAV and timings that `supermotion voice` writes (see [voice](../skills/supermotion/reference/audio-captions.md)).
 
 | export | signature | behaviour |
 |---|---|---|
@@ -332,7 +332,7 @@ Types: `VoiceTimings`, `VoiceSceneTiming`, `SceneWindow`, `SceneSlot`, `Narratio
 ## Audio analysis
 
 ```tsx
-import { BeatPulse } from "nsh-motion";
+import { BeatPulse } from "supermotion";
 
 <BeatPulse src="assets/groove.m4a" size={160} style={{ position: "absolute", left: 96, top: 80 }} />;
 ```
@@ -344,12 +344,12 @@ import { BeatPulse } from "nsh-motion";
 - `<Spectrum>` (`kind`: `bars`, `line`, `circle` or `mirror`), `<Waveform>`, `<VolumeMeter>` and `<BeatPulse>`
   draw them; `style` sets the canvas size and, on `<BeatPulse>`, its position.
 - Decoding needs `ffmpeg`. Sounds longer than 20 minutes fail the render. The limits and the beat tracking are in
-  `skills/nsh-motion/reference/audio-captions.md`.
+  `skills/supermotion/reference/audio-captions.md`.
 
 ## Blocks
 
 ```tsx
-import { Badge, LowerThird, StatCard, TitleCard } from "nsh-motion";
+import { Badge, LowerThird, StatCard, TitleCard } from "supermotion";
 
 <TitleCard title="Launch day" subtitle="Ready in one file" eyebrow="NEW" durationInFrames={90} />;
 <LowerThird name="Ada Lovelace" title="Analytical engine, 1843" durationInFrames={90} />;
@@ -358,7 +358,7 @@ import { Badge, LowerThird, StatCard, TitleCard } from "nsh-motion";
 
 Ready-made pieces with one theme object (`accent`, `foreground`, `background`, `fontFamily`): titles, lower thirds, cards,
 stats, lists, a countdown, a progress bar, device frames, a cursor and connector, chat, notifications, a QR code and more.
-Each takes `durationInFrames` and fades out over its last 12 frames. `skills/nsh-motion/reference/blocks.md` lists every
+Each takes `durationInFrames` and fades out over its last 12 frames. `skills/supermotion/reference/blocks.md` lists every
 export, its props and its limits.
 
 ## Shaders
@@ -381,7 +381,7 @@ draws `maxSampleOffset` points beyond its box, and so does its picture. A fill i
 
 ```tsx
 import { mount, Shader, ShaderEffect, View } from "nsh";
-import { AbsoluteFill, Composition } from "nsh-motion";
+import { AbsoluteFill, Composition } from "supermotion";
 
 const WAVE = `
 struct Uniforms { color: vec4f }
@@ -422,7 +422,7 @@ Behaviour:
 
 ## Effects
 
-`import { Effects, Layer, Fx, Glass, Reveal, ClipTo, Plasma, Confetti } from "nsh-motion"`: compositing layers, effects and generative layers, all a
+`import { Effects, Layer, Fx, Glass, Reveal, ClipTo, Plasma, Confetti } from "supermotion"`: compositing layers, effects and generative layers, all a
 pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
 
 - `<Layer clip? matte? filters? outline? blend? opacity? style?>children</Layer>` unifies clipping, masking, filtering, compositing and outer outlines (`inner -> clip -> matte -> filters -> outer`):
@@ -441,11 +441,11 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
   `Waves`, `NoiseFill` (`colors` of one to four, `speed`).
 - Particles on `Canvas`: `Confetti`, `Snow`, `Rain`, `Sparks`, `Bubbles`, `Fireworks`, `Embers` (`count`, `seed`, `speed`).
 
-The builders, their options and the WGSL details are in [effects.md](../skills/nsh-motion/reference/media-fx.md).
+The builders, their options and the WGSL details are in [effects.md](../skills/supermotion/reference/media-fx.md).
 
 ## Morph
 
-`import { MagicMove, TextMorph, CrossMorph, Flip, CountFlip, Ticker, Marker, ZoomTo, FocusBox, Scrolly, Parallax, LogoGrid, DeviceShowcase } from "nsh-motion"`: motion between the states you give. Boxes, glyphs and cards move between explicit states, and every export is a pure function of the frame. Props, defaults and limits are in [morph.md](../skills/nsh-motion/reference/api.md).
+`import { MagicMove, TextMorph, CrossMorph, Flip, CountFlip, Ticker, Marker, ZoomTo, FocusBox, Scrolly, Parallax, LogoGrid, DeviceShowcase } from "supermotion"`: motion between the states you give. Boxes, glyphs and cards move between explicit states, and every export is a pure function of the frame. Props, defaults and limits are in [morph.md](../skills/supermotion/reference/api.md).
 
 ## Fonts
 
@@ -456,7 +456,7 @@ families are Inter (400, 600, 700), JetBrains Mono (400, 700), Newsreader (400, 
   registered before the first frame. `.ttf`, `.otf`, `.woff` and `.woff2` files are accepted.
 - `registerFont(url)`, from `nsh`, registers a font while the composition runs (`url` is an `asset:/` file of the
   app). Frames from the frame that mounts the call use the font.
-- `loadFont(family, { weights?, italic? })`, `useFont` and `loadFontFile(src)`, from `nsh-motion`, register a font by name: the app's `fonts/` folder, then the installed fonts, then Google Fonts with `--allow-network`. The render stops with the family and the places it looked when none has it. See [fonts.md](../skills/nsh-motion/reference/review.md).
+- `loadFont(family, { weights?, italic? })`, `useFont` and `loadFontFile(src)`, from `supermotion`, register a font by name: the app's `fonts/` folder, then the installed fonts, then Google Fonts with `--allow-network`. The render stops with the family and the places it looked when none has it. See [fonts.md](../skills/supermotion/reference/review.md).
 - A family usually ships as several files. Files registered under one family name are its faces: the
   weight and the style pick one, and a weight with no face takes the nearest one. Bundled Inter has
   400, 600 and 700, so 500 takes 400 or 600, 800 takes 700, and `italic` slants the upright face.
@@ -487,9 +487,9 @@ import "./fonts/Brand-Bold.ttf";
 
 ## 3D scenes
 
-`Scene3D`, `Mesh`, `Group3D`, `Light`, `Surface3D`, `Line3D`, `Text3D`, `projectToScreen`, `orbit`, `turntable` and `materials` draw a 3D scene per frame with `nsh-motion-3d`: on the GPU when the GPU painter paints the frame (`--renderer gpu`, or `auto` on a frame that shows a scene), otherwise with its CPU rasterizer. Either way a frame is the same bytes at any painter count on one machine; GPU and CPU frames are close, not byte-identical (see the reference page for what differs across machines). Props are read when the scene paints, so an expression such as `frame()` animates. The exports, their props and the geometry arguments are in [three.md](../skills/nsh-motion/reference/three.md).
+`Scene3D`, `Mesh`, `Group3D`, `Light`, `Surface3D`, `Line3D`, `Text3D`, `projectToScreen`, `orbit`, `turntable` and `materials` draw a 3D scene per frame with `supermotion-3d`: on the GPU when the GPU painter paints the frame (`--renderer gpu`, or `auto` on a frame that shows a scene), otherwise with its CPU rasterizer. Either way a frame is the same bytes at any painter count on one machine; GPU and CPU frames are close, not byte-identical (see the reference page for what differs across machines). Props are read when the scene paints, so an expression such as `frame()` animates. The exports, their props and the geometry arguments are in [three.md](../skills/supermotion/reference/three.md).
 
-`nsh-motion-3d` decodes glTF base-color textures from PNG, JPEG and WebP (embedded GLB `bufferView` images, `data:` URIs and external URIs via `load_gltf_from_path`/`load_gltf_with_base`) as well as PNG, JPEG and WebP textures on `material.map` (both `data:` URIs in `nsh-motion-3d` and resolved asset/file paths in `ThreeScenes`' `Loader::texture` via `Texture::from_encoded`), applying glTF sampler wrap modes (`Repeat`, `ClampToEdge`, `MirroredRepeat`), filters (`Linear`, `Nearest`) and `alphaMode` (`Auto`, `Opaque`, `Mask { cutoff }`, `Blend`). `load_gltf_asset` parses a model into a `ModelAsset` whose `evaluate(clip, time, looping)` poses its node TRS clips (`LINEAR` with slerp, `STEP`, `CUBICSPLINE`) and skins (linear-blend skinning) at any time, looping into `[0, duration)` or clamping; `Assets::animated_model` serves it to the scene JSON's `animation` / `animationTime` / `animationLoop` fields, and `nsh-motion` caches one `Arc<ModelAsset>` per `src`. Its `FontBook` (`register_bytes`, `register_named`, `load_file` backed by `skrifa`) and `text_contours` / `text_mesh` support multiline text (`\n`, `line_height`, `align`) and custom TTF/OTF fonts in `nsh-motion-3d`; TSX `<Text3D>` and `three-text` support multiline strings (`lineHeight` default `1.25`, `align`: `"left" | "center" | "right"`), registered families via `font` / `fontFamily`, local/asset font files via `fontPath` / `fontSrc`, and inline base64 / `data:` URIs via `fontData`.
+`supermotion-3d` decodes glTF base-color textures from PNG, JPEG and WebP (embedded GLB `bufferView` images, `data:` URIs and external URIs via `load_gltf_from_path`/`load_gltf_with_base`) as well as PNG, JPEG and WebP textures on `material.map` (both `data:` URIs in `supermotion-3d` and resolved asset/file paths in `ThreeScenes`' `Loader::texture` via `Texture::from_encoded`), applying glTF sampler wrap modes (`Repeat`, `ClampToEdge`, `MirroredRepeat`), filters (`Linear`, `Nearest`) and `alphaMode` (`Auto`, `Opaque`, `Mask { cutoff }`, `Blend`). `load_gltf_asset` parses a model into a `ModelAsset` whose `evaluate(clip, time, looping)` poses its node TRS clips (`LINEAR` with slerp, `STEP`, `CUBICSPLINE`) and skins (linear-blend skinning) at any time, looping into `[0, duration)` or clamping; `Assets::animated_model` serves it to the scene JSON's `animation` / `animationTime` / `animationLoop` fields, and `supermotion` caches one `Arc<ModelAsset>` per `src`. Its `FontBook` (`register_bytes`, `register_named`, `load_file` backed by `skrifa`) and `text_contours` / `text_mesh` support multiline text (`\n`, `line_height`, `align`) and custom TTF/OTF fonts in `supermotion-3d`; TSX `<Text3D>` and `three-text` support multiline strings (`lineHeight` default `1.25`, `align`: `"left" | "center" | "right"`), registered families via `font` / `fontFamily`, local/asset font files via `fontPath` / `fontSrc`, and inline base64 / `data:` URIs via `fontData`.
 
 ## WebGPU canvases
 
@@ -556,10 +556,10 @@ return <Canvas ref={canvas} style={{ width: 1920, height: 1080 }} />;
 The binary is a thin layer over the library:
 
 ```rust
-use nsh_motion::{RenderJob, render};
+use supermotion::{RenderJob, render};
 
 let mut job = RenderJob::new("video.tsx", "out.mp4");
-job.frames = Some(nsh_motion::FrameRange::new(0, 59)?.into());
+job.frames = Some(supermotion::FrameRange::new(0, 59)?.into());
 let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progress.total))?;
 ```
 
@@ -582,5 +582,5 @@ let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progre
   `DriverOptions { track_animations: false }` leaves the animation graph to the caller, which then calls
   `report_finished` with its own `Animator`'s finished list.
 
-`render` returns `nsh_motion::Error`, whose `code()` is a stable `ERR_MOTION_*` (or the inner
+`render` returns `supermotion::Error`, whose `code()` is a stable `ERR_MOTION_*` (or the inner
 `ERR_MEDIA_*` / `ERR_RENDER_*`); the codes are listed in [Errors](../README.md#errors).

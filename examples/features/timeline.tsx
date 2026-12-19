@@ -8,7 +8,7 @@ import {
   makeTimeline,
   useCurrentFrame,
   useTimeline,
-} from "nsh-motion";
+} from "supermotion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
@@ -59,7 +59,7 @@ function Title() {
   });
   return (
     <AbsoluteFill style={{ opacity: tl.stage.o(), alignItems: "center", justifyContent: "center", gap: 26 }}>
-      <Text style={{ color: ACCENTS.sky, fontSize: 26, fontWeight: 700, letterSpacing: 8 }}>NSH-MOTION · TIMELINE</Text>
+      <Text style={{ color: ACCENTS.sky, fontSize: 26, fontWeight: 700, letterSpacing: 8 }}>SUPERMOTION · TIMELINE</Text>
       <Text style={{ color: "#f8fafc", fontSize: 170, fontWeight: 800, letterSpacing: -5, opacity: tl.word.o(), transform: "translateY(" + tl.word.y() + "px)" }}>Timeline</Text>
       <Text style={{ color: "#94a3b8", fontSize: 34, opacity: tl.sub.o() }}>Generators, verbs and markers, sampled at any frame</Text>
     </AbsoluteFill>

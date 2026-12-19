@@ -1,0 +1,72 @@
+[package]
+name = "supermotion"
+description = "Headless video for Native Shell (NSH) apps: frame driver, worker pool and CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "supermotion"
+path = "src/main.rs"
+
+[features]
+# why: nsh-core keeps the source paths of an app's asset files in a release build only with this feature, and the runner needs them.
+declarations = ["nsh-core/declarations"]
+
+[dependencies]
+base64 = { workspace = true }
+blake3 = { workspace = true }
+flate2 = { workspace = true }
+mimalloc = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+glam = "0.30"
+ctrlc = { workspace = true }
+log = { workspace = true }
+nsh-base = { workspace = true, features = ["math"] }
+nsh-bundler = { workspace = true }
+nsh-core = { workspace = true, features = ["shader"] }
+nsh-engine = { workspace = true }
+nsh-js = { workspace = true }
+supermotion-3d = { path = "../supermotion-3d", features = ["gpu"] }
+nsh-media = { path = "../nsh-media" }
+nsh-render = { path = "../nsh-render" }
+nsh-scene = { path = "../nsh-scene" }
+nsh-webgpu = { workspace = true }
+rustc-hash = { workspace = true }
+png = { workspace = true }
+ratex-font = { workspace = true }
+ratex-layout = { workspace = true }
+ratex-parser = { workspace = true }
+ratex-types = { workspace = true }
+same-file = { workspace = true }
+serde_json = { workspace = true }
+skrifa = { workspace = true }
+syntect = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
+rustls = { workspace = true }
+ureq = { workspace = true }
+wgpu = { workspace = true }
+two-face = { workspace = true }
+zstd = { workspace = true }
+
+[build-dependencies]
+serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-io-surface = { workspace = true, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
+
+[dev-dependencies]
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
+nsh-gpu = { workspace = true }
+skia-safe = { workspace = true }

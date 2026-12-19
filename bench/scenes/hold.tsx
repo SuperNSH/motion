@@ -1,5 +1,5 @@
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Composition, Easing, interpolate, Sequence, useCurrentFrame } from "nsh-motion";
+import { AbsoluteFill, Composition, Easing, interpolate, Sequence, useCurrentFrame } from "supermotion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
@@ -77,7 +77,7 @@ function HoldDeck() {
       }}
     >
       <View style={{ position: "absolute", left: 96, top: 88, right: 96, flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-        <Text style={{ color: "#f8fafc", fontSize: 34, fontWeight: 700 }}>NSH MOTION · BENCH DECK</Text>
+        <Text style={{ color: "#f8fafc", fontSize: 34, fontWeight: 700 }}>SUPER MOTION · BENCH DECK</Text>
         <Text style={{ color: "#64748b", fontSize: 24, fontWeight: 600 }}>HELD FRAME CACHE TEST</Text>
       </View>
       <View style={{ position: "absolute", left: 96, bottom: 72, right: 96, flexDirection: "row", justifyContent: "space-between" }}>

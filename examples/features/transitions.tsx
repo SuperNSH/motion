@@ -17,7 +17,7 @@ import {
   useCurrentFrame,
   useTransitionProgress,
   type TransitionItem,
-} from "nsh-motion";
+} from "supermotion";
 
 const FPS = 30;
 

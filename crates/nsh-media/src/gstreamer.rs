@@ -551,7 +551,7 @@ fn spawn_pipeline(arguments: &[String]) -> Result<std::process::Child, MediaErro
     use std::os::unix::process::CommandExt;
     let mut command = Command::new("gst-launch-1.0");
     command.args(["-e", "-q"]).args(arguments).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    // A terminal Ctrl-C must reach nsh-motion only: the pipeline is stopped by closing its stdin.
+    // A terminal Ctrl-C must reach supermotion only: the pipeline is stopped by closing its stdin.
     command.process_group(0);
     command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {

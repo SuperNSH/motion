@@ -235,7 +235,7 @@ const COUNT_LIMIT = 1e15;
 const SYMBOL_WIDTH = 0.3;
 const SIGN_WIDTH = 0.5;
 const DEFAULT_GLYPH_STAGGER = 0.6;
-// why: nsh-motion check warns about text under 2% of the frame height, so a flap thinner than that is hidden.
+// why: supermotion check warns about text under 2% of the frame height, so a flap thinner than that is hidden.
 const MIN_TEXT_SHARE = 0.02;
 
 function fail(component: string, message: string): never {

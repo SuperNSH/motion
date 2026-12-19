@@ -1,5 +1,5 @@
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Composition, Easing, interpolate, spring, useCurrentFrame, useVideoConfig } from "nsh-motion";
+import { AbsoluteFill, Composition, Easing, interpolate, spring, useCurrentFrame, useVideoConfig } from "supermotion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;

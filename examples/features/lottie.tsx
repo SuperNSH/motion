@@ -1,9 +1,9 @@
 import { mount, Text, View, type JSX } from "nsh";
-import { AbsoluteFill, Composition, Lottie, useLottieInfo } from "nsh-motion";
-import bounce from "../../crates/nsh-motion/tests/fixtures/lottie/bounce.json";
-import burst from "../../crates/nsh-motion/tests/fixtures/lottie/burst.json";
-import precomp from "../../crates/nsh-motion/tests/fixtures/lottie/precomp.json";
-import trim from "../../crates/nsh-motion/tests/fixtures/lottie/trim.json";
+import { AbsoluteFill, Composition, Lottie, useLottieInfo } from "supermotion";
+import bounce from "../../crates/supermotion/tests/fixtures/lottie/bounce.json";
+import burst from "../../crates/supermotion/tests/fixtures/lottie/burst.json";
+import precomp from "../../crates/supermotion/tests/fixtures/lottie/precomp.json";
+import trim from "../../crates/supermotion/tests/fixtures/lottie/trim.json";
 
 const INK = "#f8fafc";
 const MUTED = "#94a3b8";
@@ -35,7 +35,7 @@ function Scene() {
   const badge = useLottieInfo("assets/lottie/badge.json");
   return (
     <AbsoluteFill style={{ backgroundColor: "#0b1120" }}>
-      <Text style={{ position: "absolute", left: 80, top: 56, color: INK, fontSize: 56, fontWeight: 700 }}>Lottie in NSH Motion</Text>
+      <Text style={{ position: "absolute", left: 80, top: 56, color: INK, fontSize: 56, fontWeight: 700 }}>Lottie in Super Motion</Text>
       <Text style={{ position: "absolute", left: 80, top: 124, color: MUTED, fontSize: 26, fontWeight: 500 }}>Playing Lottie JSON on the composition clock, frame by frame</Text>
       <Panel panel={PANELS.bounce}>
         <Lottie data={bounce} loop resizeMode="contain" style={{ position: "absolute", left: 0, top: 0, width: PANEL_WIDTH, height: PANEL_HEIGHT - 100 }} />

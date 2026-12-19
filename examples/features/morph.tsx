@@ -16,7 +16,7 @@ import {
   Ticker,
   useCurrentFrame,
   ZoomTo,
-} from "nsh-motion";
+} from "supermotion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;

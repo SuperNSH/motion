@@ -1,30 +1,30 @@
 # P1-D — TSX authoring API (M1) + engine frame driver (M2 engine half)
 
 Status: **done**. Date: 2026-12-10. Owner: `motion-driver`. Repo `/Users/hmziq/nsh/motion`, not committed.
-Gates: `cargo fmt -p nsh-motion -- --check`, `cargo clippy -p nsh-motion --all-targets -- -D warnings`,
-`cargo test -p nsh-motion` all pass: 6 unit tests in `bundle`/`driver` (plus 2 in `render`), 29 driver
+Gates: `cargo fmt -p supermotion -- --check`, `cargo clippy -p supermotion --all-targets -- -D warnings`,
+`cargo test -p supermotion` all pass: 6 unit tests in `bundle`/`driver` (plus 2 in `render`), 29 driver
 integration tests, and motion-integrate's 12 render tests.
 
 ## What was built
 
 - `tsx/` — the authoring module (`index.tsx`, `host.ts`, `math.ts`), embedded into the binary with
-  `include_str!` and extracted into a scratch app on every build by `nsh-motion`.
-- `crates/nsh-motion/src/bundle.rs` — `compile`/`compile_with`: bundling, the deterministic `Math.random`
+  `include_str!` and extracted into a scratch app on every build by `supermotion`.
+- `crates/supermotion/src/bundle.rs` — `compile`/`compile_with`: bundling, the deterministic `Math.random`
   prelude, QuickJS bytecode and capability merge.
-- `crates/nsh-motion/src/driver.rs` — `Driver<M: TextEngine>`: one `LocalEngine` on a manual clock, host
+- `crates/supermotion/src/driver.rs` — `Driver<M: TextEngine>`: one `LocalEngine` on a manual clock, host
   channel frame delivery, `Animator` tick and finish feedback, the ready gate.
-- `crates/nsh-motion/src/error.rs` — `Error` with stable `ERR_MOTION_*` codes.
-- `crates/nsh-motion/src/cli.rs` — the `dev` subcommand (moved out of `main.rs` by motion-integrate)
+- `crates/supermotion/src/error.rs` — `Error` with stable `ERR_MOTION_*` codes.
+- `crates/supermotion/src/cli.rs` — the `dev` subcommand (moved out of `main.rs` by motion-integrate)
   that prints compositions and the texts each frame committed; the render subcommands and `render.rs`
   are motion-integrate's P1-C work.
-- `crates/nsh-motion/tests/` — 24 fixtures (23 TSX files and the `app/` directory) and 29 integration
+- `crates/supermotion/tests/` — 24 fixtures (23 TSX files and the `app/` directory) and 29 integration
   tests.
 
 ## Part A — the TSX API
 
 ```tsx
 import { mount, Text } from "nsh";
-import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "nsh-motion";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "supermotion";
 
 function Card() {
   const frame = useCurrentFrame();          // an accessor: read it in JSX
@@ -46,10 +46,10 @@ level; this was verified with nested sequences (test `frames_deliver_relative_of
 
 | export | props | behaviour |
 |---|---|---|
-| `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number` | Posts its metadata to the driver when it mounts (`nsh-motion:composition`) and renders `component` with `defaultProps`, overridden by the renderer's `nsh-motion:props`, only while the driver has selected this id. `seed` also reseeds `Math.random` when it mounts; the last composition with a seed wins, so use one seed per file. |
+| `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number` | Posts its metadata to the driver when it mounts (`supermotion:composition`) and renders `component` with `defaultProps`, overridden by the renderer's `supermotion:props`, only while the driver has selected this id. `seed` also reseeds `Math.random` when it mounts; the last composition with a seed wins, so use one seed per file. |
 | `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `name?: string` | Provides a child frame context (`frame - from`, start/end) and mounts its children under `<If when={from <= frame < from + duration}>`, so mounting and unmounting are reactive. Children sit in an absolutely positioned, full-size `View`, like Remotion's sequence box. |
 | `<AbsoluteFill>` | `style?: ViewStyle` | A `View` with `position: "absolute"`, zero insets, merged over `style`. |
-| `<Audio>` | `src: string`, `from?: number` (frames), `trimStart?: number`, `trimEnd?: number` (seconds), `volume?: number` (0..1) | Posts one clip (`nsh-motion:audio`) with its absolute start and its enclosing sequence's end, accounting for nested sequences; renders nothing. Register it where it mounts at the composition's start, or the driver only sees it once that sequence shows. |
+| `<Audio>` | `src: string`, `from?: number` (frames), `trimStart?: number`, `trimEnd?: number` (seconds), `volume?: number` (0..1) | Posts one clip (`supermotion:audio`) with its absolute start and its enclosing sequence's end, accounting for nested sequences; renders nothing. Register it where it mounts at the composition's start, or the driver only sees it once that sequence shows. |
 | `<Img>` | `src: string`, `style?: ViewStyle` | NSH `Image` passthrough; the renderer's image preloads gate frames later. |
 
 ### Hooks
@@ -79,8 +79,8 @@ Types are exported for every prop and option: `CompositionProps`, `SequenceProps
 ## Part B — the driver
 
 ```rust
-let bundle = nsh_motion::compile(Path::new("video.tsx"))?;
-let mut driver = nsh_motion::Driver::start(&bundle, viewport, 1.0, ApproxTextEngine)?;
+let bundle = supermotion::compile(Path::new("video.tsx"))?;
+let mut driver = supermotion::Driver::start(&bundle, viewport, 1.0, ApproxTextEngine)?;
 let meta = driver.select(Some("main"))?;     // or None: the first registered
 for k in 0..meta.duration_in_frames {
     let output = driver.step(k)?;            // FrameOutput { frame, time, batches }
@@ -92,10 +92,10 @@ for k in 0..meta.duration_in_frames {
   pinned: manual clock at `UNIX_EPOCH + 1_700_000_000 s`, `Locale::EN_US`, `TimeZone::UTC`,
   `reduce_motion: false`, zero safe area, the given pixel ratio and `ColorScheme::Light`; content culling off.
 - `select(id)` resizes the root view to the composition's width and height (the viewport passed to
-  `start` only matters before selection), sends `nsh-motion:select`, settles, then takes the first
+  `start` only matters before selection), sends `supermotion:select`, settles, then takes the first
   Animator tick at `t = 0` so every animation starts there.
 - `step(k)` is G1 §4.2 with the frame index over the host channel: for `k > 0` `advance_clock` to
-  `k / fps` and pump; `host.send("nsh-motion:frame", k)`; `control.frame()`; settle until flush reports
+  `k / fps` and pump; `host.send("supermotion:frame", k)`; `control.frame()`; settle until flush reports
   idle; drain batches; apply them to an `Animator` mirror; `tick(k / fps)`; feed `finished` back with
   `control.animations_finished` and settle/tick again (64 rounds; more is an engine error). Frames must
   be stepped in order from 0.
@@ -121,28 +121,28 @@ for k in 0..meta.duration_in_frames {
 
 | message | direction | payload |
 |---|---|---|
-| `nsh-motion:frame` | driver → app | frame index (number) |
-| `nsh-motion:select` | driver → app | composition id (string) |
-| `nsh-motion:props` | driver → app | the renderer's props object, merged over `defaultProps` |
-| `nsh-motion:composition` | app → driver | `{ id, width, height, fps, durationInFrames, seed }` |
-| `nsh-motion:audio` | app → driver | `{ src, start, end, trimStart, trimEnd, volume }` (seconds; `end` null when unbounded) |
-| `nsh-motion:delay-render` | app → driver | `{ id, label }` |
-| `nsh-motion:continue-render` | app → driver | `{ id }` |
+| `supermotion:frame` | driver → app | frame index (number) |
+| `supermotion:select` | driver → app | composition id (string) |
+| `supermotion:props` | driver → app | the renderer's props object, merged over `defaultProps` |
+| `supermotion:composition` | app → driver | `{ id, width, height, fps, durationInFrames, seed }` |
+| `supermotion:audio` | app → driver | `{ src, start, end, trimStart, trimEnd, volume }` (seconds; `end` null when unbounded) |
+| `supermotion:delay-render` | app → driver | `{ id, label }` |
+| `supermotion:continue-render` | app → driver | `{ id }` |
 
 ## Decisions (and why)
 
-- **Bare `nsh-motion` imports resolve through a scratch app.** In 0.9.0 the bundler resolves bare
+- **Bare `supermotion` imports resolve through a scratch app.** In 0.9.0 the bundler resolves bare
   specifiers only from `nsh.json` `resolve.alias` and `nsh.lock`, for the directory of the entry's
   nearest `nsh.json`. `compile` therefore writes the embedded TSX into a temp app
-  (`nsh-motion/index.tsx`, `host.ts`, `math.ts`), writes `nsh.json` there with
-  `resolve.alias["nsh-motion"] = "./nsh-motion/index.tsx"`, and bundles a `wrapper.tsx` that imports the
+  (`supermotion/index.tsx`, `host.ts`, `math.ts`), writes `nsh.json` there with
+  `resolve.alias["supermotion"] = "./supermotion/index.tsx"`, and bundles a `wrapper.tsx` that imports the
   user's entry by relative path. The user's `nsh.json` is merged in with path values made absolute
   (`resolve.alias`'s `./` and `../` paths, a relative `theme`), their `locales/` copied into the scratch
   app and their `nsh.lock` copied with absolute package paths, so aliases, theme, translations and
   installed nshm TSX still resolve. `asset_root_from` keeps their app as the asset root.
 - **Capabilities.** NSH never grants `host` calls without a declaration (`Capabilities::all()` leaves
   `host` empty), so the merged config always declares capabilities: the app's own when it has them, else
-  `Capabilities::all()`, with `nsh-motion:*` appended to `host`. A declared app keeps every restriction it
+  `Capabilities::all()`, with `supermotion:*` appended to `host`. A declared app keeps every restriction it
   had; an undeclared one gets exactly the default reach plus host.
 - **UI sets.** The build passes `nsh_base::registry()` to the bundler and bytecode compiler, and the
   driver puts the same registry on the engine, so `nsh/base` components (Button, Input, …) compile and
@@ -158,22 +158,22 @@ for k in 0..meta.duration_in_frames {
 - **The mirror Animator.** G1 §4.2 needs `finished` events from *an* Animator to resolve JS promises.
   The driver keeps its own so it is self-contained and testable; `nsh-scene` can own the real one (it does
   layout and display lists) and pass `track_animations: false`, reporting its finishes instead.
-- **`dev` subcommand.** `nsh-motion dev <file.tsx> [--frames N] [--select ID]` prints the registered
+- **`dev` subcommand.** `supermotion dev <file.tsx> [--frames N] [--select ID]` prints the registered
   compositions and the text items committed per frame. It uses `ApproxTextEngine` (text metrics are not
   the final ones) because `nsh-render`'s Skia engine is not a dependency of this crate yet.
 
 ## Evidence (commands actually run)
 
 ```
-cargo fmt -p nsh-motion -- --check                                    pass
-cargo clippy -p nsh-motion --all-targets -- -D warnings               pass
-cargo test -p nsh-motion
+cargo fmt -p supermotion -- --check                                    pass
+cargo clippy -p supermotion --all-targets -- -D warnings               pass
+cargo test -p supermotion
   unit tests (bundle, driver, render):  8 passed
   driver integration tests:            29 passed (0.29 s)
   render integration tests:            12 passed (1.5 s)
 ```
 
-Integration tests (`crates/nsh-motion/tests/driver.rs`): metadata registration; `nsh/base` Button
+Integration tests (`crates/supermotion/tests/driver.rs`): metadata registration; `nsh/base` Button
 renders; frames 0..60 with
 `hello frame K of 60` at every K, `inside K-10` only for 10..30 and `nested K-15` only for 15..20 (nested
 sequence); `Img` produces an Image item; math helpers (`interp 25` at 15, `interp 100` at 30 clamped,
@@ -182,7 +182,7 @@ equal and Math.random is seeded; `<Composition seed>` changes the draws and is s
 selection until a 40 ms timer continues it and `ready 0` is the frame-0 text; an unreleased handle times
 out with its label; audio registers at frame 10 with `start_s 0.5`, `end_s 1.0`, trims 1/3 and volume 0.5;
 multi-composition default and by-id selection; misuse errors; duplicate composition ids;
-app-directory entry with a restricted `nsh.json` (network `example.com` kept, `nsh-motion:*` host added, viewport resized 100×100 → 320×180);
+app-directory entry with a restricted `nsh.json` (network `example.com` kept, `supermotion:*` host added, viewport resized 100×100 → 320×180);
 missing entry is `ERR_MOTION_IO`.
 
 The audit added the behaviours that used to be untested: the ready hook's real-time wait, two
@@ -195,11 +195,11 @@ own checks and their typed rejections.
 Cross-process determinism of the seeded stream:
 
 ```
-nsh-motion dev .../random.tsx --frames 40 > run1.json
-nsh-motion dev .../random.tsx --frames 40 > run2.json
+supermotion dev .../random.tsx --frames 40 > run1.json
+supermotion dev .../random.tsx --frames 40 > run2.json
 diff -q run1.json run2.json   ->  IDENTICAL
-nsh-motion dev .../gated-timer.tsx --frames 4 > g1.json
-nsh-motion dev .../gated-timer.tsx --frames 4 > g2.json
+supermotion dev .../gated-timer.tsx --frames 4 > g1.json
+supermotion dev .../gated-timer.tsx --frames 4 > g2.json
 diff -q g1.json g2.json       ->  IDENTICAL (a timer-driven gate is deterministic too)
 ```
 
@@ -233,7 +233,7 @@ Frame delivery sample (`basic.tsx`, frames 8–11):
 ## Fixes after audit (2026-12-10)
 
 `docs/audits/P1-D.md`'s ten findings, in order. Everything below is covered by `cargo test -p
-nsh-motion` (6 unit tests in `bundle`/`driver`, 29 driver integration) and the three gates.
+supermotion` (6 unit tests in `bundle`/`driver`, 29 driver integration) and the three gates.
 
 1. **Gate clock drift (major).** `settle_ready` now re-anchors `epoch = clock.now() - frame_duration(frame)`
    after every wait that moved the clock, so `advance_to` never saturates and frames are exactly one
@@ -269,7 +269,7 @@ nsh-motion` (6 unit tests in `bundle`/`driver`, 29 driver integration) and the t
    `set_props`, the math helpers). `math-check.tsx` runs the math checks inside the engine (`ok` or the
    failures as text): interpolation boundaries and rejections, bezier/easing values, spring endpoints,
    50 000 random draws in `0..1` with mean 0.5, noise bounds/continuity.
-7. **Stale report.** Gates, component/props table, host protocol (`nsh-motion:props`), `select`'s order,
+7. **Stale report.** Gates, component/props table, host protocol (`supermotion:props`), `select`'s order,
    the gate description, the alias/theme claim, the 10-line prelude, the 64 finish rounds and the test
    counts are fixed here; `docs/api.md` gets the props override, the validation and the gate semantics.
 8. **Source map offset.** `compile` prepends the prelude and shifts the bundle map's `mappings` by its
@@ -291,5 +291,5 @@ nsh-motion` (6 unit tests in `bundle`/`driver`, 29 driver integration) and the t
 tolerance): `math_helpers_are_pure_functions_of_the_frame` asserts `stretched == 1.0` at frame 30 instead
 of the old `0.99987`, and `math-check.tsx` checks frames 20 and 40.
 
-Not changed: `Cargo.toml`'s unused `nsh-testing` dependency and `crates/nsh-motion/Cargo.toml`'s "worker
+Not changed: `Cargo.toml`'s unused `nsh-testing` dependency and `crates/supermotion/Cargo.toml`'s "worker
 pool" description are outside this task's files (the worker pool is motion-integrate's).

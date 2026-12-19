@@ -78,7 +78,7 @@ type Internals = {
 const internals = new WeakMap<StudioStore, Internals>();
 
 function studioPaths(): StudioPaths {
-  const raw = (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths;
+  const raw = (globalThis as { __superMotionStudioPaths?: unknown }).__superMotionStudioPaths;
   const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
   const text = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null);
   return { entry: text(record.entry), sidecar: text(record.sidecar) };
@@ -391,7 +391,7 @@ export function exportStudioMp4(store: StudioStore, outputPath: string): Promise
         const slash = outputPath.lastIndexOf("/");
         if (slash > 0) await makeDirectory(outputPath.slice(0, slash));
         const process = await import("process");
-        const child = process.spawn("nsh-motion", ["render", entry, "--composition", compId, "--studio", sidecar, "--renderer", "gpu", "-o", outputPath], {
+        const child = process.spawn("supermotion", ["render", entry, "--composition", compId, "--studio", sidecar, "--renderer", "gpu", "-o", outputPath], {
           cwd: entryDirectory(entry),
           lines: true,
         });
@@ -406,7 +406,7 @@ export function exportStudioMp4(store: StudioStore, outputPath: string): Promise
             resolve();
             return;
           }
-          const message = stderr.trim() || result.error || `nsh-motion render exited with code ${String(result.code)}`;
+          const message = stderr.trim() || result.error || `supermotion render exited with code ${String(result.code)}`;
           io.mp4Status.set("error");
           io.mp4Message.set(message);
           reject(new Error(message));

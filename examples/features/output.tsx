@@ -1,5 +1,5 @@
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Composition, interpolate, spring, useCurrentFrame, useVideoConfig } from "nsh-motion";
+import { AbsoluteFill, Composition, interpolate, spring, useCurrentFrame, useVideoConfig } from "supermotion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
@@ -37,7 +37,7 @@ function Header() {
   const frame = useCurrentFrame();
   return (
     <View style={{ position: "absolute", left: 96, top: 84, width: CONTENT_WIDTH, gap: 14, opacity: interpolate(frame(), [0, 24], [0, 1], { extrapolateRight: "clamp" }) }}>
-      <Text style={{ color: "#7dd3fc", fontSize: 20, fontWeight: 600, letterSpacing: 6 }}>NSH-MOTION · OUTPUT</Text>
+      <Text style={{ color: "#7dd3fc", fontSize: 20, fontWeight: 600, letterSpacing: 6 }}>SUPERMOTION · OUTPUT</Text>
       <Text style={{ color: "#f8fafc", fontSize: 58, fontWeight: 700, letterSpacing: -1.5 }}>One composition, every output</Text>
     </View>
   );

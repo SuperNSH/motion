@@ -11,8 +11,8 @@ enableLive();
 export type AudioStatus = "none" | "ready" | "playing" | "paused" | "muted" | "unavailable" | "error";
 
 type PreviewAudioGlobals = {
-  __nshMotionPreviewAudio?: Record<string, string>;
-  __nshMotionPreviewMuted?: boolean;
+  __superMotionPreviewAudio?: Record<string, string>;
+  __superMotionPreviewMuted?: boolean;
 };
 
 export type PlayerOptions = {
@@ -99,7 +99,7 @@ function frameToSeconds(frameIndex: number, fpsValue: number): number {
 function previewAudioSrc(entry: CompositionEntry | undefined, custom: PlayerOptions["audioSrc"]): string | undefined {
   const direct = typeof custom === "function" ? custom() : custom;
   if (typeof direct === "string" && direct.length > 0) return direct;
-  const map = (globalThis as PreviewAudioGlobals).__nshMotionPreviewAudio;
+  const map = (globalThis as PreviewAudioGlobals).__superMotionPreviewAudio;
   if (!map || !entry) return undefined;
   const matched = map[entry.id] ?? map["*"];
   return typeof matched === "string" && matched.length > 0 ? matched : undefined;
@@ -119,7 +119,7 @@ export function createPlayer(options: PlayerOptions): PlayerState {
   const frame = signal(clampFrame(options.start ?? options.inFrame ?? 0, untracked(duration)));
   const playing = signal(false);
   const loop = signal(options.loop ?? false);
-  const muted = signal(options.muted ?? (globalThis as PreviewAudioGlobals).__nshMotionPreviewMuted === true);
+  const muted = signal(options.muted ?? (globalThis as PreviewAudioGlobals).__superMotionPreviewMuted === true);
   const volume = signal(checkVolume(options.volume ?? 1));
   const inPoint = signal<number | null>(initialMarks.inPoint);
   const outPoint = signal<number | null>(initialMarks.outPoint);

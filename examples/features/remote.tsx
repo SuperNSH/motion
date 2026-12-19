@@ -9,7 +9,7 @@ import {
   loadFontFile,
   useCurrentFrame,
   useFont,
-} from "nsh-motion";
+} from "supermotion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
@@ -142,16 +142,16 @@ function Network() {
         <Label>REMOTE MEDIA · GOOGLE FONTS</Label>
       </View>
       <View style={{ paddingVertical: 36, paddingHorizontal: 64, borderRadius: 999, backgroundColor: PANEL, opacity: interpolate(frame(), [8, 28], [0, 1], fade) }}>
-        <Text style={{ color: COMMAND, fontFamily: FAMILY, fontSize: 54, fontWeight: 600 }}>nsh-motion render remote.tsx --allow-network</Text>
+        <Text style={{ color: COMMAND, fontFamily: FAMILY, fontSize: 54, fontWeight: 600 }}>supermotion render remote.tsx --allow-network</Text>
       </View>
       <View style={{ opacity: interpolate(frame(), [22, 44], [0, 1], fade) }}>
         <Text style={{ color: MUTED, fontFamily: FAMILY, fontSize: 36, fontWeight: 400 }}>
-          Without the flag, remote sources are refused. With it, each downloads once into .nsh-motion/cache.
+          Without the flag, remote sources are refused. With it, each downloads once into .supermotion/cache.
         </Text>
       </View>
       <View style={{ flexDirection: "row", gap: 28, opacity: interpolate(frame(), [40, 60], [0, 1], fade) }}>
-        <Command text="nsh-motion fonts add Poppins --weights 400,700" />
-        <Command text="nsh-motion cache info" />
+        <Command text="supermotion fonts add Poppins --weights 400,700" />
+        <Command text="supermotion cache info" />
       </View>
     </AbsoluteFill>
   );

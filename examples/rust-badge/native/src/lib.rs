@@ -1,5 +1,5 @@
 //! A native component for a motion composition (`examples/rust-badge`): `video.tsx` imports `Badge` from
-//! `motion-badge/native`, and the runner nsh-motion builds for the app links this crate's UI set in.
+//! `motion-badge/native`, and the runner supermotion builds for the app links this crate's UI set in.
 
 use nsh_base::theme;
 use nsh_core::prelude::*;

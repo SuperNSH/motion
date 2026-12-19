@@ -1,11 +1,11 @@
-# Motion
+# Super Motion
 
-Headless video for [Native Shell](https://github.com/SuperNSH/nsh) (NSH) apps, authored in TSX.
+Headless video for [Native Shell](https://github.com/SuperNSH/nsh) (NSH) apps, authored in TSX. Website: [supermotion.fyi](https://supermotion.fyi).
 
 ```sh
-nsh-motion init demo
+supermotion init demo
 cd demo
-nsh-motion render video.tsx -o out.mp4
+supermotion render video.tsx -o out.mp4
 ```
 
 A render compiles the TSX to QuickJS bytecode, steps the composition on an NSH engine with a pinned
@@ -16,38 +16,38 @@ Status: **in development**, with no release yet. It is tested on macOS; the Linu
 
 ## What it does
 
-Each area has a page in [skills/nsh-motion/reference](skills/nsh-motion/reference).
+Each area has a page in [skills/supermotion/reference](skills/supermotion/reference).
 
 | area | what is in it |
 |---|---|
-| Animation | springs, keyframes, easing, seeded noise, colour spaces, a generator timeline, motion blur ([animation](skills/nsh-motion/reference/api.md), [timeline](skills/nsh-motion/reference/api.md)) |
-| Text | split and kinetic text, fit to a box, text on a path, highlighted code and terminals ([text](skills/nsh-motion/reference/blocks.md), [code](skills/nsh-motion/reference/blocks.md)) |
-| Captions and voice | seven caption modes, SRT, VTT, Whisper and ElevenLabs input, speech synthesis and transcription with local tools ([captions](skills/nsh-motion/reference/audio-captions.md), [voice](skills/nsh-motion/reference/audio-captions.md)) |
-| Shapes and morphs | SVG paths, hand-drawn marks, shared-element and text morphs ([shapes](skills/nsh-motion/reference/media-fx.md), [morph](skills/nsh-motion/reference/api.md)) |
-| Charts, maps and diagrams | animated charts, a world map and globe, flow, org, Sankey and Gantt diagrams ([charts](skills/nsh-motion/reference/charts-geo.md), [geo](skills/nsh-motion/reference/charts-geo.md)) |
-| 3D, Lottie and maths | lit 3D scenes with glTF models (animation clips and skins included) and extruded text, Lottie files, TeX formulas ([three](skills/nsh-motion/reference/three.md), [lottie](skills/nsh-motion/reference/media-fx.md), [tex](skills/nsh-motion/reference/blocks.md)) |
-| Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/nsh-motion/reference/media-fx.md), [transitions](skills/nsh-motion/reference/api.md)) |
-| Media | video clips with speed, reverse and loop, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/nsh-motion/reference/media-fx.md), [audio](skills/nsh-motion/reference/audio-captions.md), [fonts](skills/nsh-motion/reference/review.md)) |
-| Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/nsh-motion/reference/review.md)) |
-| Workflow | 20 templates, a browser studio with a timeline, checkpointed seek and a props form, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/nsh-motion/reference/review.md), [data](skills/nsh-motion/reference/api.md), [review](skills/nsh-motion/reference/review.md)) |
+| Animation | springs, keyframes, easing, seeded noise, colour spaces, a generator timeline, motion blur ([animation](skills/supermotion/reference/api.md), [timeline](skills/supermotion/reference/api.md)) |
+| Text | split and kinetic text, fit to a box, text on a path, highlighted code and terminals ([text](skills/supermotion/reference/blocks.md), [code](skills/supermotion/reference/blocks.md)) |
+| Captions and voice | seven caption modes, SRT, VTT, Whisper and ElevenLabs input, speech synthesis and transcription with local tools ([captions](skills/supermotion/reference/audio-captions.md), [voice](skills/supermotion/reference/audio-captions.md)) |
+| Shapes and morphs | SVG paths, hand-drawn marks, shared-element and text morphs ([shapes](skills/supermotion/reference/media-fx.md), [morph](skills/supermotion/reference/api.md)) |
+| Charts, maps and diagrams | animated charts, a world map and globe, flow, org, Sankey and Gantt diagrams ([charts](skills/supermotion/reference/charts-geo.md), [geo](skills/supermotion/reference/charts-geo.md)) |
+| 3D, Lottie and maths | lit 3D scenes with glTF models (animation clips and skins included) and extruded text, Lottie files, TeX formulas ([three](skills/supermotion/reference/three.md), [lottie](skills/supermotion/reference/media-fx.md), [tex](skills/supermotion/reference/blocks.md)) |
+| Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/supermotion/reference/media-fx.md), [transitions](skills/supermotion/reference/api.md)) |
+| Media | video clips with speed, reverse and loop, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/supermotion/reference/media-fx.md), [audio](skills/supermotion/reference/audio-captions.md), [fonts](skills/supermotion/reference/review.md)) |
+| Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/supermotion/reference/review.md)) |
+| Workflow | 20 templates, a browser studio with a timeline, checkpointed seek and a props form, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/supermotion/reference/review.md), [data](skills/supermotion/reference/api.md), [review](skills/supermotion/reference/review.md)) |
 
 ## Speed
 
 600 frames at 1920×1080, the time of the whole command, on a 16-core M3 Max with the default settings:
 
-| composition | nsh-motion | Remotion 4 |
+| composition | supermotion | Remotion 4 |
 |---|---|---|
 | a few moving boxes and a title | 1.1 s | 11.8 s |
 | kinetic type, many moving parts | 2.2 s | 7.1 s |
 
 The same two scenes were written for each tool; a different scene or machine gives a different ratio. A 3D scene with
 shadows renders at about 50 fps. The painter count never changes a frame: CI compares the hashes of 1 and 4 painters.
-To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`, `4k`, `webgpu`, `three3d`) on each renderer (`--renderer cpu,auto,gpu`) with `--concurrency 1` vs default scaling, frame-hash verification and GPU-vs-CPU parity, see [bench/README.md](bench/README.md) (`python3 bench/run.py`) or `nsh-motion bench`.
+To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`, `4k`, `webgpu`, `three3d`) on each renderer (`--renderer cpu,auto,gpu`) with `--concurrency 1` vs default scaling, frame-hash verification and GPU-vs-CPU parity, see [bench/README.md](bench/README.md) (`python3 bench/run.py`) or `supermotion bench`.
 
 ## Install
 
 ```sh
-cargo install --locked --git https://github.com/SuperNSH/motion nsh-motion
+cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion
 ```
 
 `--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to 0.10.1 from crates.io, so a newer NSH does
@@ -74,7 +74,7 @@ CI builds, tests and renders on Linux, macOS and Windows.
 
 ## Commands
 
-### `nsh-motion init [dir] [--force] [--template NAME] [--format FRAME] [--style NAME] [--list]`
+### `supermotion init [dir] [--force] [--template NAME] [--format FRAME] [--style NAME] [--list]`
 
 Writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `dir` (default `.`). Existing files
 are refused unless `--force`. `--template` picks the starting composition: `blank` (default) or one of 19 more, which
@@ -83,7 +83,7 @@ are refused unless `--force`. `--template` picks the starting composition: `blan
 `atelier-bloom`, `neobrutal-zine`, `broadside-poster`, `signal-magazine`, `swiss-precision`, `drafting-vellum`,
 `kinetic-broadcast`, `tactile-candy`); without it each template keeps its own default.
 
-The starting compositions, as `nsh-motion init --list` prints them:
+The starting compositions, as `supermotion init --list` prints them:
 
 | Template | Length | What it shows |
 |---|---|---|
@@ -108,7 +108,7 @@ The starting compositions, as `nsh-motion init --list` prints them:
 | `pitch` | 18 s | A five-slide startup deck with push transitions |
 | `showreel` | 15.4 s | Fifteen cuts, each with its own transition and backdrop |
 
-### `nsh-motion render <entry> -o <out>`
+### `supermotion render <entry> -o <out>`
 
 | flag | default | meaning |
 |---|---|---|
@@ -119,7 +119,7 @@ The starting compositions, as `nsh-motion init --list` prints them:
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). `auto` takes x264 for H.264 on 8 or more cores, where it is faster, and VideoToolbox for HEVC and on smaller Macs. The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
 | `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes 422 HQ and 4444, and HEVC with alpha to `.mov`; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9); `null` (hidden) drains frames without invoking an encoder to benchmark render throughput. |
-| `--frames SPAN` | whole | Render only these frames, both ends included: `A-B` (frames), `1.5s..4s` (seconds), `10%..50%` (percent), `90..` (to the end) or `..end` (from the start). See `skills/nsh-motion/reference/api.md`. |
+| `--frames SPAN` | whole | Render only these frames, both ends included: `A-B` (frames), `1.5s..4s` (seconds), `10%..50%` (percent), `90..` (to the end) or `..end` (from the start). See `skills/supermotion/reference/api.md`. |
 | `--timeout SECONDS` | `30` | How long a `delayRender` may hold a frame, and a `calculateMetadata` may take to resolve, before the render fails. |
 | `--concurrency N` | `min(8, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
@@ -129,12 +129,12 @@ The starting compositions, as `nsh-motion init --list` prints them:
 | `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
 | `--timings PATH` | - | Write JSON stage timings (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`, `total_ms`) and frame/cache counts to `PATH`. |
-| `--cache [DIR]` | `.nsh-motion/cache/segments` | Reuse and store blake3-keyed encoded segments across `--segments` renders in `DIR`. |
+| `--cache [DIR]` | `.supermotion/cache/segments` | Reuse and store blake3-keyed encoded segments across `--segments` renders in `DIR`. |
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
 | `--segments N\|auto` | off | Encode N segments concurrently via ffmpeg and join with stream copy (software H.264, HEVC, VP9, AV1). |
-| `--preset`, `--tune`, `--gop`, `--max-rate`, `--pixel-format`, `--audio-bitrate`, `--loop-count`, `--muted`, `--system-fonts` | codec defaults / off | Fine-grained encoder tuning, pixel formats, looping, muted video and installed fallback fonts. See `skills/nsh-motion/reference/review.md`. |
-| `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview`, `batch`, `timeline`, `inspect`, `compositions` and `audio analyze|at`. See `skills/nsh-motion/reference/review.md`. |
+| `--preset`, `--tune`, `--gop`, `--max-rate`, `--pixel-format`, `--audio-bitrate`, `--loop-count`, `--muted`, `--system-fonts` | codec defaults / off | Fine-grained encoder tuning, pixel formats, looping, muted video and installed fallback fonts. See `skills/supermotion/reference/review.md`. |
+| `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview`, `batch`, `timeline`, `inspect`, `compositions` and `audio analyze|at`. See `skills/supermotion/reference/review.md`. |
 | `--allow-private-network` | off | Lets remote sources reach private, loopback and link-local addresses. Needs `--allow-network`. |
 | `--quiet`, `--json` | off | Suppress progress output, or print one NDJSON status/result object per line to stdout. |
 
@@ -152,81 +152,81 @@ A Ctrl-C that arrives after the render has handed its last frame to ffmpeg does 
 finishes and is kept, unless ffmpeg stalls while finishing. A process killed with SIGKILL can leave an
 `out.partial-<pid>.mp4` behind; that file is safe to delete.
 
-### `nsh-motion still <entry> -o out.png|out.jpg|out.webp [--frame TIMES] [--scale F] [--crop x,y,w,h] [--ids]`
+### `supermotion still <entry> -o out.png|out.jpg|out.webp [--frame TIMES] [--scale F] [--crop x,y,w,h] [--ids]`
 
-`--frame` takes a frame, a time, a percent, `end`, a `<Sequence>` scene or a scene offset (`120`, `3.2s`, `1:05.5`, `50%`, `Intro`, `#2`, `Intro@1.2s`); a comma-separated list writes `out-00012.png` and so on, one per frame. Without `--scale`, `--size` or `--draft`, `--crop` is in composition pixels and renders zoomed to about 960 pixels wide. `--ids` draws a numbered box over each text and image of a PNG and prints what each number is. The grammar is in [review](skills/nsh-motion/reference/review.md).
+`--frame` takes a frame, a time, a percent, `end`, a `<Sequence>` scene or a scene offset (`120`, `3.2s`, `1:05.5`, `50%`, `Intro`, `#2`, `Intro@1.2s`); a comma-separated list writes `out-00012.png` and so on, one per frame. Without `--scale`, `--size` or `--draft`, `--crop` is in composition pixels and renders zoomed to about 960 pixels wide. `--ids` draws a numbered box over each text and image of a PNG and prints what each number is. The grammar is in [review](skills/supermotion/reference/review.md).
 
 Renders one composition frame: a lossless PNG (alpha kept), a JPEG for `.jpg`/`.jpeg`, or a WebP for `.webp` (other extensions are refused). `--quality 1–100`
 (default 90) sets JPEG and WebP quality and is ignored for PNG. `--crop x,y,w,h`, `--size`, `--draft`, `--motion-blur`, `--shutter`,
 `--composition`, `--props`, `--fps`, `--timeout`, `--system-fonts` and `--json` work as expected.
 
-### `nsh-motion frames <entry> -o <dir> [--frames SPAN] [--scale F]`
+### `supermotion frames <entry> -o <dir> [--frames SPAN] [--scale F]`
 
 Renders a frame sequence (`frame-00000.png` by default, zero-padded, named by composition frame). `--image-format jpeg|webp` (alias `--format`) `--quality N`
 writes JPEG (composited over black) or WebP instead; `--every N` samples every Nth frame and `--frame-pattern` customizes file names (`shot-%04d.png`). `--frames`, `--timeout`, `--size`, `--draft`, `--motion-blur`, `--shutter`, `--composition`, `--props`, `--fps`, `--system-fonts` and `--json` are supported.
 
-### `nsh-motion strip <entry> -o sheet.png [--every SPAN | --count N | --at TIMES] [--frames RANGE] [--crop x,y,w,h] [--cols N] [--scale F] [--onion]`
+### `supermotion strip <entry> -o sheet.png [--every SPAN | --count N | --at TIMES] [--frames RANGE] [--crop x,y,w,h] [--cols N] [--scale F] [--onion]`
 
 Writes a PNG contact sheet labelled with each frame number and timestamp (up to 256 frames, 1–16 columns, default `--count 12 --cols 4 --scale 0.25`). `--onion` (`review::strip_with` and MCP `strip` `onion: true`) composites up to 3 prior sampled frames at decaying alpha onto each tile to show motion across frames. `--frames Intro` samples one scene; `--at 0s,Intro@50%,end` shows exact times; `--crop` keeps one part of each thumbnail.
 
-### `nsh-motion check <entry> [--scale F] [--json] [--frames RANGE] [--every DUR|N] [--fail-on warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]`
+### `supermotion check <entry> [--scale F] [--json] [--frames RANGE] [--every DUR|N] [--fail-on warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]`
 
 Renders at reduced scale (default `0.25`) and flags clipped, tiny or overlapping text, low contrast (with a `suggestedColor` that passes), text shown too briefly to read, NaN or infinite values in the display list, blank or frozen spans, localized pops and one-frame glitches (with `--crop x,y,w,h`), missing glyphs, audio that is unreadable, silent or off the video's length, and native views the render leaves unpainted (`MOTION_E*` / `MOTION_W*`). Most findings carry a `fix` line naming the change that clears them. `--safe-area` and `--caption-zone` add the title-safe and caption checks; `--snapshots DIR` writes a cropped PNG of each finding. `--renderer`, `--system-fonts` and `--timeout` work as in `render`. Exits 1 when any error is found, or any finding with `--fail-on warning`.
 
-### `nsh-motion timeline <entry> [--composition ID] [--props JSON] [--json]`
+### `supermotion timeline <entry> [--composition ID] [--props JSON] [--json]`
 
 Prints the size, frame rate and length, each `<Sequence>` scene (number, name, frame and second range) and each `<Audio>` and `<Video>` clip (path, range, gain, pan, rate).
 
-### `nsh-motion capture <url|file.html> -o <dir> [--width 1440] [--height 2600] [--browser PATH] [--timeout 30]`
+### `supermotion capture <url|file.html> -o <dir> [--width 1440] [--height 2600] [--browser PATH] [--timeout 30]`
 
 Loads the page in headless Chrome, Chromium or Edge (`CHROME`, then the search path, then the usual install places), or in `agent-browser` when no browser is found, stops any browser step that runs past `--timeout` seconds, and writes `page.png` (the viewport, clamped to 320–3840 by 240–8192), `tokens.json` (title, URL, colours, font families, h1–h3 headings, button and link labels) and `visible-text.txt`. Colours and fonts come from the page's `<style>` blocks, `style` attributes, `theme-color` and Google Fonts links, not from external stylesheets.
 
-### `nsh-motion diff <a> <b> [--threshold F] [-o diff.png]`
+### `supermotion diff <a> <b> [--threshold F] [-o diff.png]`
 
 Compares two video files, two directories of numbered PNG frames, or two single `.png` stills frame by frame. Exits 1 when any frame drops below `--threshold` (default `0.98`) or has no pair, and writes `A | B | difference` to `diff.png` when differing frames exist.
 
-### `nsh-motion bench <entry> [--concurrency 1,2,4,8] [--scale F]`
+### `supermotion bench <entry> [--concurrency 1,2,4,8] [--scale F]`
 
 Renders a composition across multiple painter counts after one warm-up run and reports elapsed time, output fps, painted frames and held frames. For the cross-scene benchmark harness (`simple`, `kinetic`, `hold`, `blur16`, `4k`, `webgpu`, `three3d`), run `python3 bench/run.py` ([bench/README.md](bench/README.md)).
 
-### `nsh-motion compositions <entry> [--json]`
+### `supermotion compositions <entry> [--json]`
 
 Lists each composition's id, size, fps, duration and seconds, and a `props:` line for each props schema.
 
-### `nsh-motion batch <entry> --data rows.jsonl|rows.json|rows.csv -o "out/{id}.mp4" [--skip-existing] [--keep-going] [--composition ID] [--scale F] [--json]`
+### `supermotion batch <entry> --data rows.jsonl|rows.json|rows.csv -o "out/{id}.mp4" [--skip-existing] [--keep-going] [--composition ID] [--scale F] [--json]`
 
 Renders one video per data row, each row's fields as the props of one composition render. `-o` names the output: the
 directory stays, and `{id}` (the row's `id`, or its position) and `{index}` (its position) fill the file name. Rows
 render one after another; the batch stops at the first failed row unless `--keep-going` is given, and `--skip-existing`
 leaves out a row whose video exists. Exit status is 0 when every row rendered or was skipped, 1 when a row failed, and
-130 when interrupted. The data formats, the file-name rules and the `--json` lines are in `skills/nsh-motion/reference/api.md`.
+130 when interrupted. The data formats, the file-name rules and the `--json` lines are in `skills/supermotion/reference/api.md`.
 
-### `nsh-motion doctor [--json]`
+### `supermotion doctor [--json]`
 
 Checks ffmpeg and ffprobe, the encoders the renders use, the platform's native encoder, the fonts, a GPU adapter, the
 painter count, the speech engines and the transcribers. A failed check exits 1; a warning does not.
 
-### `nsh-motion voice SCRIPT -o voice.wav`
+### `supermotion voice SCRIPT -o voice.wav`
 
-Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV and the timings JSON that `<Narration>` reads. Options: `--voice NAME`, `--rate WPM`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"` (run without a shell) and `--timings voice.json`. Each scene uses the platform's tool (`say` on macOS, `espeak-ng`, PowerShell on Windows) and is cached in `.nsh-motion/voice-cache`. The word times are estimates. The skill page `reference/voice.md` has the details.
+Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV and the timings JSON that `<Narration>` reads. Options: `--voice NAME`, `--rate WPM`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"` (run without a shell) and `--timings voice.json`. Each scene uses the platform's tool (`say` on macOS, `espeak-ng`, PowerShell on Windows) and is cached in `.supermotion/voice-cache`. The word times are estimates. The skill page `reference/voice.md` has the details.
 
-### `nsh-motion voices`
+### `supermotion voices`
 
 Lists the voices of each speech engine found on this machine.
 
-### `nsh-motion transcribe AUDIO -o captions.json|.srt|.vtt`
+### `supermotion transcribe AUDIO -o captions.json|.srt|.vtt`
 
 Writes word-timed captions from an audio file with whisper.cpp (`whisper-cli`, with `--model PATH` to a ggml model), openai `whisper`, or `--command "tool {audio} {out}"`, which writes whisper-style JSON to `{out}`. `.json` keeps the words; `.srt` and `.vtt` write cues.
 
-### `nsh-motion fonts list [dir] [--json]` and `nsh-motion fonts add <family> [--json]`
+### `supermotion fonts list [dir] [--json]` and `supermotion fonts add <family> [--json]`
 
-`fonts list` prints each font file's family and path in `fonts/` (or `dir`). `fonts add <family> [--weights 400,700] [--italic] [--dir fonts]` downloads a Google Font's TrueType files into `fonts/` and prints the page that shows its licence; `--italic` also downloads the italic faces. Both accept `--json` (`dir`/`fonts` for `list`, `family`/`dir`/`files`/`licence` for `add`). See `skills/nsh-motion/reference/review.md`.
+`fonts list` prints each font file's family and path in `fonts/` (or `dir`). `fonts add <family> [--weights 400,700] [--italic] [--dir fonts]` downloads a Google Font's TrueType files into `fonts/` and prints the page that shows its licence; `--italic` also downloads the italic faces. Both accept `--json` (`dir`/`fonts` for `list`, `family`/`dir`/`files`/`licence` for `add`). See `skills/supermotion/reference/review.md`.
 
-### `nsh-motion cache info [--json]` and `nsh-motion cache clear [--json]`
+### `supermotion cache info [--json]` and `supermotion cache clear [--json]`
 
-The content cache holds the downloaded remote files, in `.nsh-motion/cache/media` (or the folder `NSH_MOTION_CACHE` names); `--cache` on `render` stores encoded video segments separately under `.nsh-motion/cache/segments`. `info` prints the media cache folder, file count and size; `clear` deletes the downloaded media files. Both accept `--json`.
+The content cache holds the downloaded remote files, in `.supermotion/cache/media` (or the folder `SUPERMOTION_CACHE` names); `--cache` on `render` stores encoded video segments separately under `.supermotion/cache/segments`. `info` prints the media cache folder, file count and size; `clear` deletes the downloaded media files. Both accept `--json`.
 
-### `nsh-motion mcp`
+### `supermotion mcp`
 
 Serves twelve tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 
@@ -244,23 +244,23 @@ Paths must stay inside the working directory. Unknown arguments are refused (`ad
 `--json` on `render`, `still`, `frames`, `compositions`, `inspect`, `timeline`, `capture`, `batch`, `check`, `doctor`, `fonts list|add`, `cache info|clear` and `audio analyze|at|beats` prints one JSON object per line on
 stdout, each result with `"type": "result"` and its `command` (`check` adds `passed`), as the MCP tools return it; a failure prints an `error` line with its `code`. Other messages go to stderr.
 
-### `nsh-motion audio analyze|at|beats`
+### `supermotion audio analyze|at|beats`
 
-`audio analyze <entry-or-file>` reports integrated loudness, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each `<Sequence>`'s loudness; `--waveform out.png` draws the mix. `audio at <entry> Intro@50%,1:05.5,90,end` lists the clips playing at those times (the same time grammar as `still`) with their file time, gain, duck, rate and pan. `audio beats <file>` prints tempo, beats and onsets. All take `--json`. See `skills/nsh-motion/reference/audio-captions.md`.
+`audio analyze <entry-or-file>` reports integrated loudness, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each `<Sequence>`'s loudness; `--waveform out.png` draws the mix. `audio at <entry> Intro@50%,1:05.5,90,end` lists the clips playing at those times (the same time grammar as `still`) with their file time, gain, duck, rate and pan. `audio beats <file>` prints tempo, beats and onsets. All take `--json`. See `skills/supermotion/reference/audio-captions.md`.
 
-### `nsh-motion skill [AREA] [-o SKILL.md] [--force]`
+### `supermotion skill [AREA] [-o SKILL.md] [--force]`
 
 Prints the guide that teaches an AI coding agent to make videos, or writes it to a file, such as
-`.claude/skills/nsh-motion/SKILL.md` in your project.
+`.claude/skills/supermotion/SKILL.md` in your project.
 
-### `nsh-motion inspect <video|entry.tsx>`
+### `supermotion inspect <video|entry.tsx>`
 
 For a video, prints ffprobe's codec, size, pixel format, frame rate, decoded frame count, BT.709 tags and whether
 there is audio. For a `.tsx`, `.ts`, `.jsx` or `.js` entry (or an app directory), prints one frame's tracks, texts and
 display-list tree; `--frame` takes a time or scene, `--elements` adds each visible text and image box, and `--json`
 prints the same object as the MCP `inspect` tool.
 
-### `nsh-motion preview <entry>`
+### `supermotion preview <entry>`
 
 Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command is the one the
 `NSH` variable names, or the newest by `nsh --version` among `~/.local/bin`, `~/.nsh/bin` and `PATH`, in that order
@@ -276,17 +276,17 @@ the install line.
   `Cmd/Ctrl+Shift+K` to split at the playhead, `Backspace` or `Delete` to delete the selection, `Escape` to deselect and
   pick the Select tool, `[` `]` to reorder, `1`–`4` for the sidebar tabs, `f` Fit, `Cmd/Ctrl+0` and `Cmd/Ctrl+1` to
   zoom to 100% and 50%, `g` grid, `s` safe areas, and `?` (`Shift+/`) for the shortcuts overlay.
-- Saving a file reloads the window and keeps the playhead. The preview lives inside your app: `.nsh-motion/` holds
+- Saving a file reloads the window and keeps the playhead. The preview lives inside your app: `.supermotion/` holds
   its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
   time (or is created) plus the capabilities the studio and the preview run under: `fs` read and write `.` in the
-  app, `process.execute` `nsh-motion`, and `clipboard` and `audio` (declaring any capability drops the rest). An existing `capabilities` keeps its entries and layout and gains only the
-  missing ones. The `preview-<hash>.tsx` entry opens with `globalThis.__nshMotionStudioPaths = { entry, sidecar, fontsDir }`,
-  the paths of the entry, of its `<entry>.studio.json` and of `.nsh-motion/fonts/`, where the preview writes the renderer's
+  app, `process.execute` `supermotion`, and `clipboard` and `audio` (declaring any capability drops the rest). An existing `capabilities` keeps its entries and layout and gains only the
+  missing ones. The `preview-<hash>.tsx` entry opens with `globalThis.__superMotionStudioPaths = { entry, sidecar, fontsDir }`,
+  the paths of the entry, of its `<entry>.studio.json` and of `.supermotion/fonts/`, where the preview writes the renderer's
   bundled fonts (Inter, JetBrains Mono, Newsreader, Oswald, Space Grotesk) for the studio to register, so the stage sets text in
-  the fonts the render uses. The `nsh run` child gets the directory of the running `nsh-motion` first in `PATH`, so Export MP4
-  finds `nsh-motion` by name however the preview was launched. The preview writes a `.gitignore` into
-  `.nsh-motion/`, so git ignores that directory; `init` also lists it in the project's `.gitignore`.
-- Audible composition tracks are pre-mixed into `.nsh-motion/audio/preview-<hash>-<idx>.wav` (via ffmpeg when installed, or the built-in 48 kHz WAV mixer) and played in sync through NSH's `AudioPlayer`, with a Sound/Muted button and volume slider in the transport (0.5x–2x playback rates; outside that range audio pauses). Host-side `PreviewAudioPlayer` also supports `afplay` and `ffplay`.
+  the fonts the render uses. The `nsh run` child gets the directory of the running `supermotion` first in `PATH`, so Export MP4
+  finds `supermotion` by name however the preview was launched. The preview writes a `.gitignore` into
+  `.supermotion/`, so git ignores that directory; `init` also lists it in the project's `.gitignore`.
+- Audible composition tracks are pre-mixed into `.supermotion/audio/preview-<hash>-<idx>.wav` (via ffmpeg when installed, or the built-in 48 kHz WAV mixer) and played in sync through NSH's `AudioPlayer`, with a Sound/Muted button and volume slider in the transport (0.5x–2x playback rates; outside that range audio pauses). Host-side `PreviewAudioPlayer` also supports `afplay` and `ffplay`.
 - The window is the native studio. A two-row top bar holds the composition picker, Undo and Redo, Fit / 50% / 100%
   zoom, Grid, Safe, Save, Copy TSX and the shortcuts overlay, then the tools (`V` Select, `T` Text, `R` Shape, `B`
   Badge, `H` Hand, `C` Razor) and the Add strip (Title, Subtitle, Lower third, Pill, Shape, Arrow: one click drops a
@@ -324,23 +324,23 @@ the install line.
   except the changes made while it was saving` while the two differ and no edit has followed, `Unsaved changes`
   after the next edit, `Saved` once an undo brings the window back to the file's content, and the next Save writes
   the window.
-  Export MP4 runs `nsh-motion render --studio --renderer gpu` into `out/<composition>.mp4` beside the entry. The
+  Export MP4 runs `supermotion render --studio --renderer gpu` into `out/<composition>.mp4` beside the entry. The
   stage, that painter and the copied TSX draw a layer the same way (a badge grown to its text, one clip formula per
   transition edge on both edges of a clip, a line's or arrow's caps flush with the box under a clip transition, an
   image clipped to its box and border, a gradient's angle and stops, a layer's blur added to its blur transition) and
   differ only in anti-aliasing, except a badge's slide: the painter measures the grown plate and slides over it, the
   stage and the copied TSX grow the plate by layout and slide over the stored box.
   Copy TSX writes what the Rust `to_tsx` writes for the same sidecar, byte for byte
-  (`crates/nsh-motion/tests/fixtures/studio/export-parity.tsx` is both exporters' output for `export-parity.studio.json`),
+  (`crates/supermotion/tests/fixtures/studio/export-parity.tsx` is both exporters' output for `export-parity.studio.json`),
   except a badge, whose plate it grows by layout (`minWidth`/`minHeight`) where the Rust export writes the measured size.
   Every edit is one undo step: a drag, a preset, a split, or a typing session in any
   text field (Enter or the next edit ends it). The window is at most 1280×800 points, the stage taking the room a
   300-point sidebar, an 84-point top bar and a 286-point dock (two transport rows, six track rows) leave it; a
   1920×1080 entry opens at 1015×800. The sidecar takes the `easeIn` easing and the `slideDown` and `slideRight`
   transitions beside the others. The state machine is `tsx/native-studio-state.ts` (pure), modelled in
-  `docs/specs/native_studio.tla` and checked after every transition by `crates/nsh-motion/tests/studio/state.test.tsx`.
+  `docs/specs/native_studio.tla` and checked after every transition by `crates/supermotion/tests/studio/state.test.tsx`.
 
-`nsh-motion preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform (`nsh run
+`supermotion preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform (`nsh run
 --target`) instead of a window on this desktop; without `--target` nothing changes. `--window-size` goes to the desktop
 targets only. `--target web` serves the preview as a page, at the address nsh prints; `--port N` picks its port (`0`
 picks a free one). The page is reachable from the local network while it runs, not only from this machine, since nsh
@@ -348,18 +348,18 @@ prints a network address as well. The first run installs NSH's web component, wh
 be combined with `--video`, and `--port` goes with `--target web` or `--exact`. Ctrl-C stops it, and saving a file
 reloads the page.
 
-`nsh-motion/player` resolves through those aliases (`.nsh-motion/nsh-motion/player.tsx`) or, in an app that installs
-the `nsh-motion` package, through its `exports`. A project from `nsh-motion init` names module files that exist only
-after the first `nsh-motion preview`: renders are unaffected (they use their own copies), but `nsh run` on the entry
+`supermotion/player` resolves through those aliases (`.supermotion/supermotion/player.tsx`) or, in an app that installs
+the `supermotion` package, through its `exports`. A project from `supermotion init` names module files that exist only
+after the first `supermotion preview`: renders are unaffected (they use their own copies), but `nsh run` on the entry
 needs that preview first.
 
-`nsh-motion preview <entry> --video [--watch] [--scale F] [--composition ID] [--props JSON] [--quiet] [--system-fonts] [--motion-blur N]` renders a
+`supermotion preview <entry> --video [--watch] [--scale F] [--composition ID] [--props JSON] [--quiet] [--system-fonts] [--motion-blur N]` renders a
 half-scale H.264 MP4 instead (VideoToolbox when available) to the system temp directory and opens it with `open` (macOS),
 `xdg-open` (Linux) or `start` (Windows). `--watch` polls the entry's directory and re-renders when a file changes.
 
-**Legacy and deprecated (no longer maintained):** `nsh-motion preview <entry> --exact [--port N] [--host ADDR] [--no-open] [--composition ID] [--scale F] [--props JSON]
+**Legacy and deprecated (no longer maintained):** `supermotion preview <entry> --exact [--port N] [--host ADDR] [--no-open] [--composition ID] [--scale F] [--props JSON]
 [--system-fonts] [--motion-blur N]` serves the old web studio on 127.0.0.1 and prints a deprecation warning to stderr.
-Only the native studio (`nsh-motion preview`) is maintained going forward. Every frame the page shows is painted by the same
+Only the native studio (`supermotion preview`) is maintained going forward. Every frame the page shows is painted by the same
 engine, scene and painter as a render, so it is the video's picture; fonts, shadows and gradients in the native window
 above can differ slightly. It needs no `nsh` binary.
 
@@ -412,14 +412,14 @@ above can differ slightly. It needs no `nsh` binary.
 - Audio is mixed once per version by ffmpeg and played by the page at 1x; other speeds are muted.
 - Ctrl-C stops the server and exits with status 130.
 
-### `nsh-motion dev <entry> [--frames N] [--select ID]`
+### `supermotion dev <entry> [--frames N] [--select ID]`
 
 Prints the registered compositions and the texts each frame commits, as JSON. The driver's debug
 view; it does not paint.
 
 ## Errors
 
-A failed command prints `nsh-motion:` and the error's code and message, such as `ERR_MOTION_INVALID: ...`. A flag the command
+A failed command prints `supermotion:` and the error's code and message, such as `ERR_MOTION_INVALID: ...`. A flag the command
 does not take is a usage error (exit 2). Other failures exit 1, and an interrupt exits 130.
 
 | code | when |
@@ -479,31 +479,31 @@ does not take is a usage error (exit 2). Other failures exit 1, and an interrupt
 ## Apps with Rust crates
 
 An app whose `nsh.json` lists Rust crates (`"rust": "native"`, or a list of paths) can import their native components
-and modules in a composition, as `nsh run` does. The binary knows only nsh/base, so for such an app `nsh-motion` builds a
-runner: a small cargo project in `<app>/.nsh-motion/runner` that links nsh-motion as a library with the app's crates.
+and modules in a composition, as `nsh run` does. The binary knows only nsh/base, so for such an app `supermotion` builds a
+runner: a small cargo project in `<app>/.supermotion/runner` that links supermotion as a library with the app's crates.
 The command runs in the runner with the same arguments, and its exit status is the command's.
 
 ```sh
-nsh-motion render my-app/video.tsx -o out.mp4   # builds the runner first, then renders
+supermotion render my-app/video.tsx -o out.mp4   # builds the runner first, then renders
 ```
 
-- `cargo` must be on PATH. The runner is built in release mode into `<app>/.nsh-motion/runner/target`, unless
+- `cargo` must be on PATH. The runner is built in release mode into `<app>/.supermotion/runner/target`, unless
   `CARGO_TARGET_DIR` is set. The first build compiles Skia and takes several minutes.
-- nsh-motion's source is the checkout in `NSH_MOTION_PATH` (a clone of this repository), else the checkout this binary was
-  built from. A binary built elsewhere needs `NSH_MOTION_PATH`.
+- supermotion's source is the checkout in `SUPERMOTION_PATH` (a clone of this repository), else the checkout this binary was
+  built from. A binary built elsewhere needs `SUPERMOTION_PATH`.
 - `preview` opens its window through the runner too, so an entry that imports the app's crates opens there. `preview --exact`
   renders its frames through the runner as well.
 
 - The example `examples/rust-badge` has a `Badge` component and a GPU view (`Quad`), both from one crate:
-  `nsh-motion render examples/rust-badge/video.tsx -o badge.mp4`.
+  `supermotion render examples/rust-badge/video.tsx -o badge.mp4`.
 - A `rust-toolchain.toml` in the app's directory, or in a parent of it, applies to the runner's build: cargo runs in
-  `.nsh-motion/runner` below the app, and rustup looks for the file from there upwards.
+  `.supermotion/runner` below the app, and rustup looks for the file from there upwards.
 
 Not supported:
 
 - Packages with Rust that come through `nsh.json` `"dependencies"`: only the crates listed in `"rust"` are linked.
-- Crates that use another nsh-core than the one nsh-motion builds with: they must ask for NSH crates at 0.10.1 from
-  crates.io (a `longbridge/nsh` git pin in nsh-motion's `Cargo.toml` is patched into their build).
+- Crates that use another nsh-core than the one supermotion builds with: they must ask for NSH crates at 0.10.1 from
+  crates.io (a `longbridge/nsh` git pin in supermotion's `Cargo.toml` is patched into their build).
 
 ## Authoring
 
@@ -511,7 +511,7 @@ A composition is plain NSH TSX:
 
 ```tsx
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Composition, interpolate, spring, useCurrentFrame, useVideoConfig } from "nsh-motion";
+import { AbsoluteFill, Composition, interpolate, spring, useCurrentFrame, useVideoConfig } from "supermotion";
 
 function Scene() {
   const frame = useCurrentFrame();          // an accessor, not a number
@@ -612,8 +612,8 @@ A view without a renderer draws nothing, and the render names it as left out.
 The same input produces byte-identical frames for any worker count:
 
 ```sh
-nsh-motion render video.tsx -o a.mp4 --concurrency 1 --hardware software --frame-hashes a.txt
-nsh-motion render video.tsx -o b.mp4 --concurrency 8 --hardware software --frame-hashes b.txt
+supermotion render video.tsx -o a.mp4 --concurrency 1 --hardware software --frame-hashes a.txt
+supermotion render video.tsx -o b.mp4 --concurrency 8 --hardware software --frame-hashes b.txt
 cmp a.txt b.txt
 ffmpeg -v error -i a.mp4 -f framemd5 a.md5
 ffmpeg -v error -i b.mp4 -f framemd5 b.md5
@@ -639,7 +639,7 @@ engine (one LocalEngine, manual clock) → nsh-scene display list → N painter 
 ```
 
 A frame is painted on whichever painter is free and written by index, so the worker count cannot
-reorder or alter pixels. Silent compositions (whose tree-shaken bundle retains no `"nsh-motion:audio"` emission) skip
+reorder or alter pixels. Silent compositions (whose tree-shaken bundle retains no `"supermotion:audio"` emission) skip
 the audio pre-pass. Painters output BT.709 NV12 directly (NEON on aarch64, runtime-dispatched AVX2 on x86_64) for
 opaque 4:2:0 video, Apple native encoding uses NEON RGBA-to-BGRA conversion into `CVPixelBuffer`s, painters snapshot
 unchanged balanced item prefixes in `nsh-render` (`PrefixSnapshot`), reuse decoded images and tight layer bounds, and
@@ -652,9 +652,9 @@ repeat held stretches via the writer; `--segments` with `--cache` reuses blake3-
 |---|---|
 | `crates/nsh-scene` | Retained view tree, display list, animation evaluation, stable hash |
 | `crates/nsh-render` | Skia text engine and painter (tight layer bounds, static-prefix snapshot cache, shared image store); wgpu for shader programs |
-| `crates/nsh-motion-3d` | PBR 3D renderer on the CPU and, with its `gpu` feature, on wgpu (multi-light PCF shadow maps, MSAA, ACES tone map); glTF model loader with animation clips and skins, PNG/JPEG/WebP texture and Radiance HDR/equirectangular environment map loaders, extruded `skrifa` Text3D |
+| `crates/supermotion-3d` | PBR 3D renderer on the CPU and, with its `gpu` feature, on wgpu (multi-light PCF shadow maps, MSAA, ACES tone map); glTF model loader with animation clips and skins, PNG/JPEG/WebP texture and Radiance HDR/equirectangular environment map loaders, extruded `skrifa` Text3D |
 | `crates/nsh-media` | PNG/JPEG/WebP stills, SIMD NV12 and Apple NEON BGRA conversion, ffmpeg and native encoders, audio mixer, ordered writer, ffprobe |
-| `crates/nsh-motion` | TSX bundling, `<Layer>`, frame driver, render pipeline, review/studio/MCP, CLI |
+| `crates/supermotion` | TSX bundling, `<Layer>`, frame driver, render pipeline, review/studio/MCP, CLI |
 
 ## Development
 
@@ -715,7 +715,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
 - `<Video>` needs ffmpeg 5.1 or newer (it passes `-fps_mode`). Each clip is probed once for the times of its frames. A
   clip whose packets carry no times is timed by decoding it once, which takes as long as a decode of the clip.
 - `<Player>` runs inside an NSH app (`nsh run`) and is never imported by a render; `<Audio>` renders no view of its own,
-  while `<Player>` plays audio from `audioSrc` or the preview's pre-mixed `.nsh-motion/audio/*.wav` track (supporting
+  while `<Player>` plays audio from `audioSrc` or the preview's pre-mixed `.supermotion/audio/*.wav` track (supporting
   0.5x–2x rates; outside that range audio pauses). In the preview window `<Video>` frames still step and seek on NSH's
   `Video` component while audible clips play from the mixed preview track.
 - Video renders with audio (when `--muted` is off and the tree-shaken bundle retains audio emission) make a cheap
@@ -725,7 +725,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   not applied: the display list does not hash them, so they cannot move the text. Not painted (nsh-scene counts them):
   glass and native backdrop materials, and `borderCurve: "continuous"` on borders, box shadows
   and image clips (circular there).
-- Native content is not painted: `<WebView>`, NSH's own `Video` from `nsh` (nsh-motion's `<Video>` is painted),
+- Native content is not painted: `<WebView>`, NSH's own `Video` from `nsh` (supermotion's `<Video>` is painted),
   registered native components, and a GPU view without a renderer. Shaders and GPU views with a renderer are painted
   (see [Shaders](#shaders) and [GPU views](#gpu-views)). `render` prints one note naming what it left out when a video has any.
 - Scroll views paint at their offset, clipped to their box, with no scroll bars or pull-to-refresh spinner.

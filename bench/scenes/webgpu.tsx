@@ -10,7 +10,7 @@ import {
   stagger,
   useCurrentFrame,
   useVideoConfig,
-} from "nsh-motion";
+} from "supermotion";
 import { Canvas, useCanvasRef } from "nsh-webgpu";
 
 const WIDTH = 1920;

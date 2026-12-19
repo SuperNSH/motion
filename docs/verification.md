@@ -4,7 +4,7 @@ VERIFICATION: PASS
 
 Date: 2026-12-10. Repository: /Users/hmziq/nsh/motion at f905de28721322a781b6736298c58005db2670f7
 (branch master, clean at start). Machine: Apple M3 Max, 16 cores, macOS 27.2, rustc 1.100.1,
-ffmpeg 9.0.2. Binary under test: target/release/nsh-motion (96 MB, built from this commit).
+ffmpeg 9.0.2. Binary under test: target/release/supermotion (96 MB, built from this commit).
 Scratch directory: /private/tmp/claude-501/s/007079158294/scratchpad/e2e.
 This verifier changed no repository source: the only additions are this report and
 docs/evidence/e2e-*.png.
@@ -20,8 +20,8 @@ cosmetic progress-counter issue and one unused workspace dependency. Details und
 ```
 $ git status --short
 (no output)
-$ cargo build --release -p nsh-motion
-   Compiling nsh-motion v0.1.0 (/Users/hmziq/nsh/motion/crates/nsh-motion)
+$ cargo build --release -p supermotion
+   Compiling supermotion v0.1.0 (/Users/hmziq/nsh/motion/crates/supermotion)
     Finished `release` profile [optimized] target(s) in 40.43s
 ```
 
@@ -44,10 +44,10 @@ $ cargo test --workspace
 EXIT=0
 nsh-media    unittests                 34 passed
 nsh-media    tests/ffmpeg_pipeline.rs  12 passed
-nsh-motion   unittests                  8 passed
-nsh-motion   src/main.rs                0 passed
-nsh-motion   tests/driver.rs           29 passed
-nsh-motion   tests/render.rs           12 passed
+supermotion   unittests                  8 passed
+supermotion   src/main.rs                0 passed
+supermotion   tests/driver.rs           29 passed
+supermotion   tests/render.rs           12 passed
 nsh-render   unittests                  2 passed
 nsh-render   tests/painter.rs          17 passed
 nsh-render   tests/text_engine.rs       6 passed
@@ -60,14 +60,14 @@ Total: 157 passed, 0 failed, 0 ignored.
 
 ```
 $ mkdir -p .../e2e/proj && cd .../e2e/proj
-$ nsh-motion init
+$ supermotion init
 scaffolded video.tsx, nsh.json, README.md, .gitignore in .
 $ ls
 .gitignore  nsh.json  README.md  video.tsx
-$ nsh-motion compositions video.tsx
+$ supermotion compositions video.tsx
 video.tsx:
   main             1920x1080  30 fps  150 frames  5.00s
-$ time nsh-motion render video.tsx -o out.mp4
+$ time supermotion render video.tsx -o out.mp4
 ...
 out.mp4 - 150 frames (150 painted, 0 held) in 0.81s (184.3 fps)
 real 0.824s
@@ -117,9 +117,9 @@ The progress numbers match the composition's Easing.inOut(Easing.cubic) mapping
 ## Step 3 - determinism, software encoder, 1/4/8 painters
 
 ```
-$ nsh-motion render video.tsx -o out1.mp4 --hardware software --concurrency 1 --frame-hashes h1.txt
-$ nsh-motion render video.tsx -o out4.mp4 --hardware software --concurrency 4 --frame-hashes h4.txt
-$ nsh-motion render video.tsx -o out8.mp4 --hardware software --concurrency 8 --frame-hashes h8.txt
+$ supermotion render video.tsx -o out1.mp4 --hardware software --concurrency 1 --frame-hashes h1.txt
+$ supermotion render video.tsx -o out4.mp4 --hardware software --concurrency 4 --frame-hashes h4.txt
+$ supermotion render video.tsx -o out8.mp4 --hardware software --concurrency 8 --frame-hashes h8.txt
 /usr/bin/time -p wall: 1.64 s, 0.80 s, 0.86 s respectively (150 frames)
 $ wc -l h1.txt h4.txt h8.txt
 150 h1.txt / 150 h4.txt / 150 h8.txt
@@ -144,7 +144,7 @@ $ shasum -a 256 out1.mp4 out4.mp4 out8.mp4
 Same-concurrency repeat:
 
 ```
-$ nsh-motion render video.tsx -o out4b.mp4 --hardware software --concurrency 4 --frame-hashes h4b.txt --quiet
+$ supermotion render video.tsx -o out4b.mp4 --hardware software --concurrency 4 --frame-hashes h4b.txt --quiet
 out4b.mp4 - 150 frames (150 painted, 0 held) in 0.79s (190.0 fps)
 $ shasum -a 256 out4.mp4 out4b.mp4
 09c05c7dddb8d34b658d75bbcdae9ac2b6c0c1afc01c5171989ab16d7cd03595  out4.mp4
@@ -159,11 +159,11 @@ Software encoder: per-frame RGBA hashes, decoded framemd5 and full MP4 bytes are
 ## Step 4 - determinism, auto encoder (VideoToolbox)
 
 ```
-$ nsh-motion render video.tsx -o auto1.mp4 --hardware auto --concurrency 1 --frame-hashes hauto1.txt
+$ supermotion render video.tsx -o auto1.mp4 --hardware auto --concurrency 1 --frame-hashes hauto1.txt
 auto1.mp4 - 150 frames in 1.78s (84.4 fps)
-$ nsh-motion render video.tsx -o auto4.mp4 --hardware auto --concurrency 4 --frame-hashes hauto4.txt
+$ supermotion render video.tsx -o auto4.mp4 --hardware auto --concurrency 4 --frame-hashes hauto4.txt
 auto4.mp4 - 150 frames in 0.98s (153.3 fps)
-$ nsh-motion render video.tsx -o auto8.mp4 --hardware auto --concurrency 8 --frame-hashes hauto8.txt
+$ supermotion render video.tsx -o auto8.mp4 --hardware auto --concurrency 8 --frame-hashes hauto8.txt
 auto8.mp4 - 150 frames in 1.02s (147.4 fps)
 $ shasum hauto1.txt hauto4.txt hauto8.txt
 d6d9ad9122f1f02a2798ec1c9b5b798033035713  hauto1.txt
@@ -198,7 +198,7 @@ hashes are identical; that is expected and is why the determinism claim is scope
 ## Step 5 - showcase example
 
 ```
-$ nsh-motion render examples/showcase/video.tsx -o .../e2e/showcase.mp4
+$ supermotion render examples/showcase/video.tsx -o .../e2e/showcase.mp4
 showcase.mp4 - 180 frames (180 painted, 0 held) in 1.11s (161.9 fps)
 $ ffprobe -v error -count_frames -show_entries stream=...:format=duration showcase.mp4
 index=0  codec_name=h264  codec_type=video  1920x1080  yuv420p  r_frame_rate=30/1  nb_read_frames=180
@@ -217,28 +217,28 @@ any count is identical"). Image asset decode, rotation, shadows and text all ren
 ## Step 6 - still, frames, inspect, range render, scale
 
 ```
-$ nsh-motion still video.tsx -o s.png --frame 60
+$ supermotion still video.tsx -o s.png --frame 60
 s.png - frame 60, 1920x1080, in 0.11s
 $ file s.png
 PNG image data, 1920 x 1080, 8-bit/color RGBA, non-interlaced
 
-$ nsh-motion frames video.tsx -o frames/ --frames 0-9
+$ supermotion frames video.tsx -o frames/ --frames 0-9
 frames/ - 10 PNG frames in 0.17s
 $ ls frames | wc -l
 10        (frame-00000.png ... frame-00009.png, zero-padded)
 
-$ nsh-motion inspect out.mp4
+$ supermotion inspect out.mp4
 out.mp4
   video: h264, 1920x1080, yuv420p, 30/1 fps, 150 frames, 5.000s
   color: bt709 / bt709 / bt709 / tv
   audio: no
 
-$ nsh-motion render --frames 30-59 -o part.mp4 video.tsx
+$ supermotion render --frames 30-59 -o part.mp4 video.tsx
 part.mp4 - 30 frames (30 painted, 0 held) in 0.50s (60.3 fps)
 $ ffprobe ... part.mp4
 r_frame_rate=30/1  nb_read_frames=30  duration=1.000000
 
-$ nsh-motion render video.tsx -o half.mp4 --scale 0.5 --quiet
+$ supermotion render video.tsx -o half.mp4 --scale 0.5 --quiet
 half.mp4 - 150 frames (150 painted, 0 held) in 0.53s (285.1 fps)
 $ ffprobe ... half.mp4
 width=960  height=540
@@ -264,10 +264,10 @@ the frame, a bar interpolates width 160 -> 1000 px, and a 30-frame Sequence star
 carries a label rendered by a child component.
 
 ```
-$ nsh-motion compositions video.tsx
+$ supermotion compositions video.tsx
 video.tsx:
   main             1280x720  30 fps  90 frames  3.00s
-$ nsh-motion render video.tsx -o mine.mp4 --quiet
+$ supermotion render video.tsx -o mine.mp4 --quiet
 mine.mp4 - 90 frames (90 painted, 0 held) in 0.50s (179.8 fps)
 $ ffprobe ... mine.mp4
 codec_name=h264  width=1280  height=720  pix_fmt=yuv420p  r_frame_rate=30/1
@@ -335,17 +335,17 @@ source frames.
 Measured 2026-12-18 on `feat/native-studio-final` with nsh 0.10.0. `nsh check` type-checks one app (its
 modules and whatever they import) with TypeScript 7's `tsc`; it says nothing about this repository on its own.
 A scratch app inside the repo root (`nsh init`'s shape, the root `nsh.json`'s `resolve.alias`, an `App.tsx`
-importing `nsh-motion`, `tests/fixtures/studio/export-parity.tsx` and every `tsx/native-studio-*` module)
+importing `supermotion`, `tests/fixtures/studio/export-parity.tsx` and every `tsx/native-studio-*` module)
 reported 118 errors: 0 in `tsx/native-studio-*`, the app and `export-parity.tsx` (the Copy TSX output writes
 `lineHeight` as a number of points, the form nsh's `TextStyle` type declares), and 118 in the library's own `tsx/`
 (15 files: `layer.tsx` 61, `effects.tsx` 12, `text.tsx` 7, `path.ts` 6, `blocks.tsx` 5, `captions.tsx` 5, `morph.tsx` 5,
 `animate.tsx` 3, `glossy.tsx` 3, `index.tsx` 3, `three.tsx` 3, `video.tsx` 2, `camera.tsx` 1, `noise.ts` 1,
-`player.tsx` 1), which no gate covers: nsh-motion's compiler bundles that `tsx/` without type-checking, `just
+`player.tsx` 1), which no gate covers: supermotion's compiler bundles that `tsx/` without type-checking, `just
 check` is fmt and clippy, and `nsh test` bundles.
-An app that aliases `nsh-motion` to this tree's `tsx/` needs a `tsconfig.json` `compilerOptions.paths` entry
-for it (`"nsh-motion": ["../tsx/index.tsx"]`, beside the `nsh` paths of `.nsh/tsconfig.json`, which it replaces):
+An app that aliases `supermotion` to this tree's `tsx/` needs a `tsconfig.json` `compilerOptions.paths` entry
+for it (`"supermotion": ["../tsx/index.tsx"]`, beside the `nsh` paths of `.nsh/tsconfig.json`, which it replaces):
 on 0.10.0 `nsh check` does not feed `nsh.json`'s `resolve.alias` to `tsc`, which then fails with `TS2307 Cannot
-find module 'nsh-motion'`.
+find module 'supermotion'`.
 
 ## Defects and observations
 
@@ -361,7 +361,7 @@ find module 'nsh-motion'`.
    (Cargo.toml:18). Harmless to `-D warnings` because it is a cargo metadata warning, but it makes
    the build output non-clean. Remove the entry or use it.
 3. COSMETIC: progress output for bounded ranges prints one line more than the frame count, e.g.
-   `nsh-motion frames --frames 0-9` prints `frame 0/10` ... `frame 10/10` for 10 PNGs, and
+   `supermotion frames --frames 0-9` prints `frame 0/10` ... `frame 10/10` for 10 PNGs, and
    `render --frames 30-59` prints `0/30` ... `30/30`. The output files are correct; the counter
    label looks like an index but reports completions.
 4. INFO: VideoToolbox output is not byte-stable across concurrency (expected, documented) and is

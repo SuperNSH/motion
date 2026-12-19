@@ -1,5 +1,5 @@
 import { mount, Text } from "nsh";
-import { AbsoluteFill, Captions, Composition, parseSrt } from "nsh-motion";
+import { AbsoluteFill, Captions, Composition, parseSrt } from "supermotion";
 
 const SRT = `1
 00:00:00,400 --> 00:00:03,000

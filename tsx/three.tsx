@@ -1344,7 +1344,7 @@ export function previewPathsFrom(raw: unknown): Preview3dPaths | null {
   const appDir = stripLastSegment(entry);
   if (appDir.length === 0) return null;
   const base = appDir === "/" ? "" : appDir;
-  return { entry, appDir, outDir: `${base}/.nsh-motion/preview-3d` };
+  return { entry, appDir, outDir: `${base}/.supermotion/preview-3d` };
 }
 
 function utf8ByteLength(text: string): number {
@@ -1378,7 +1378,7 @@ function defaultPreviewTransport(): Preview3dTransport {
     spawn: async (paths) => {
       const process = await import("process");
       return process.spawn(
-        "nsh-motion",
+        "supermotion",
         [
           "preview-3d",
           "--entry",
@@ -1500,7 +1500,7 @@ export function createPreview3dClient(transport: Preview3dTransport = defaultPre
           stderrTail = "";
           if (inFlight !== null || pending.size > 0) {
             const detail =
-              tail || result.error || `nsh-motion preview-3d exited with code ${String(result.code)}`;
+              tail || result.error || `supermotion preview-3d exited with code ${String(result.code)}`;
             failAll(`Scene3D preview unavailable: ${detail}`);
           }
         });
@@ -1711,18 +1711,18 @@ function previewScene3D(props: Scene3DProps, width: number, height: number, styl
       imageUrl.set("");
       return;
     }
-    const paths = previewPathsFrom((globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths);
+    const paths = previewPathsFrom((globalThis as { __superMotionStudioPaths?: unknown }).__superMotionStudioPaths);
     if (paths === null) {
       if (!checkedLatePaths) {
         checkedLatePaths = true;
-        // why: the dev host renders the window before the entry wrapper publishes __nshMotionStudioPaths.
+        // why: the dev host renders the window before the entry wrapper publishes __superMotionStudioPaths.
         queueMicrotask(() => {
           if (disposed) return;
           pathsReady.set(1);
         });
         return;
       }
-      error.set("Scene3D preview needs nsh-motion preview (no entry path)");
+      error.set("Scene3D preview needs supermotion preview (no entry path)");
       imageUrl.set("");
       return;
     }
@@ -1815,7 +1815,7 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
   const slotId = `s${++nextSceneSlot}`;
   let rev = 0;
   let lastKey = "";
-  cleanup(() => send("nsh-motion:three-scene-drop", { id: slotId }));
+  cleanup(() => send("supermotion:three-scene-drop", { id: slotId }));
   effect(() => {
     const payload = description();
     const key = typeof payload === "string" ? payload : payload.join("\0");
@@ -1823,11 +1823,11 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
       lastKey = key;
       rev += 1;
       if (typeof payload === "string") {
-        send("nsh-motion:three-scene", { id: slotId, scene: payload });
+        send("supermotion:three-scene", { id: slotId, scene: payload });
       } else {
-        send("nsh-motion:three-scene", { id: slotId, scenes: payload });
+        send("supermotion:three-scene", { id: slotId, scenes: payload });
       }
-      source.set(`asset:/.nsh-motion-3d/${slotId}_${rev}/${width}x${height}`);
+      source.set(`asset:/.supermotion-3d/${slotId}_${rev}/${width}x${height}`);
     }
   });
   return (

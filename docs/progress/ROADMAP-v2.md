@@ -1,4 +1,4 @@
-# NSH Motion v2 roadmap
+# Super Motion v2 roadmap
 
 Proposed 2026-12-11. Master is `df58c4e`; it does not contain PR #1 (`git merge-base --is-ancestor
 origin/feat/complete-plan master` exits 1). PR #1 (head `576c86a`) is open and unmerged: 149 files,
@@ -20,7 +20,7 @@ The PR body claims 791 tests and 262–266 fps on macOS; neither is independentl
 **Scope:** land the two lint-gating commits, get all three OS legs through clippy, tests and the
 scaffold render, audit the diff, merge.
 **Acceptance:**
-- `gh pr checks 1 -R SuperNSH/motion` → format and rust (ubuntu, macOS, windows) all pass; CI green on
+- `gh pr checks 1 -R SuperNSH/supermotion` → format and rust (ubuntu, macOS, windows) all pass; CI green on
   all OS legs, including item 2's native-encoder jobs.
 - On merged master, `cargo test --workspace` → 0 failed; the 168 v1 tests still pass and the total reaches the claimed 791 (verify).
 - `render --hardware software --concurrency 1/8 --frame-hashes` → `cmp` identical hashes and identical
@@ -34,7 +34,7 @@ leg, so the scaffold render never uses `--encoder native`: no green run on Windo
 **Scope:** add CI renders with `FFMPEG`/`FFPROBE` pointed at missing paths and `--encoder native`,
 validate the files with a separate ffprobe, and compare decoded frames to the ffmpeg path.
 **Acceptance:**
-- Ubuntu and Windows CI: `FFMPEG=/nonexistent FFPROBE=/nonexistent nsh-motion render video.tsx -o
+- Ubuntu and Windows CI: `FFMPEG=/nonexistent FFPROBE=/nonexistent supermotion render video.tsx -o
   native.mp4 --encoder native --quiet` → exit 0; `inspect` in a normal shell → h264, 150 frames, 5.000 s.
 - `ffmpeg -i native.mp4 -i ffmpeg.mp4 -lavfi psnr -f null -` → average PSNR ≥ 35 dB (target to measure).
 - Linux native VP9/WebM render → `ffprobe` reports vp9, yuv420p, 30 frames.

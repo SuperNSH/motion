@@ -1,6 +1,6 @@
 [package]
 name = "nsh-render"
-description = "Skia painter and text engine for NSH Motion."
+description = "Skia painter and text engine for Super Motion."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

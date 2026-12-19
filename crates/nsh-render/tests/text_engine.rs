@@ -134,7 +134,7 @@ fn paragraph_strut_keeps_the_root_line_height() {
     assert!((baseline_gap - 40.0).abs() < 0.5, "second line baseline is 40 pt down ({baseline_gap})");
 }
 
-const CUSTOM_FONT: &[u8] = include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf");
+const CUSTOM_FONT: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/Custom.ttf");
 
 fn styled(content: &str, family: Option<&str>, weight: u16) -> AttributedText {
     let style = ResolvedTextStyle {

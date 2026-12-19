@@ -13,7 +13,7 @@ import {
   useCurrentFrame,
   useSilences,
   useVideoConfig,
-} from "nsh-motion";
+} from "supermotion";
 
 const SOUND = "assets/groove.m4a";
 const DURATION = 300;
@@ -87,7 +87,7 @@ function Analysis() {
   return (
     <AbsoluteFill style={{ backgroundColor: "#060913" }}>
       <Text style={{ position: "absolute", left: 96, top: 64, color: "#7dd3fc", fontSize: 20, fontWeight: 600, letterSpacing: 6 }}>
-        NSH-MOTION · REACTING TO SOUND
+        SUPERMOTION · REACTING TO SOUND
       </Text>
       <Text style={{ position: "absolute", left: 96, top: 98, color: "#f8fafc", fontSize: 56, fontWeight: 700, letterSpacing: -1 }}>
         Every frame follows the sound.

@@ -31,8 +31,8 @@ no `[patch.crates-io]`.
 
 `nsh-webgpu`'s requirement picks its nsh-core: a `[patch.crates-io]` entry only applies where its version satisfies the
 dependent's requirement, and cargo refuses one that points back at crates.io, so nothing in this repo can move
-`nsh-webgpu` onto a nsh-core it does not ask for. The runner nsh-motion generates for an app's Rust crates
-(`crates/nsh-motion/src/runner.rs`) still forwards every `longbridge/nsh` git pin of the checkout's `Cargo.toml` to those
+`nsh-webgpu` onto a nsh-core it does not ask for. The runner supermotion generates for an app's Rust crates
+(`crates/supermotion/src/runner.rs`) still forwards every `longbridge/nsh` git pin of the checkout's `Cargo.toml` to those
 crates; today there is none, so it patches nothing.
 
 With wgpu 30 in nsh-gpu, GPU views draw on `SharedGpuContext`, the device Skia Ganesh, shaders, Scene3D and WebGPU

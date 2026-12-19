@@ -1,11 +1,11 @@
 // The showcase: text, a bundled image, gradients, borders, shadows, transforms,
 // opacity, a Sequence and an audio clip. Render it with:
 //
-//   nsh-motion render examples/showcase/video.tsx -o out.mp4
+//   supermotion render examples/showcase/video.tsx -o out.mp4
 //
 // Read the frame only inside JSX expressions: NSH calls components untracked.
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Audio, Composition, Easing, Img, Sequence, interpolate, spring, useAnimatedFrame, useCurrentFrame, useVideoConfig } from "nsh-motion";
+import { AbsoluteFill, Audio, Composition, Easing, Img, Sequence, interpolate, spring, useAnimatedFrame, useCurrentFrame, useVideoConfig } from "supermotion";
 import orb from "./assets/orb.png";
 
 const WIDTH = 1920;
@@ -21,7 +21,7 @@ function Headline() {
   const enter = () => spring({ frame: frame(), fps, durationInFrames: 36, config: { stiffness: 80, damping: 14 } });
   return (
     <View style={{ gap: 22, width: 880 }}>
-      <Text style={{ color: "#7dd3fc", fontSize: 20, fontWeight: 600, letterSpacing: 7 }}>NSH-MOTION · SHOWCASE</Text>
+      <Text style={{ color: "#7dd3fc", fontSize: 20, fontWeight: 600, letterSpacing: 7 }}>SUPERMOTION · SHOWCASE</Text>
       <Text
         style={{
           color: "#f8fafc",

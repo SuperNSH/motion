@@ -136,7 +136,7 @@ cargo test -p nsh-scene
   running 37 tests; test result: ok. 37 passed; 0 failed
 RUSTDOCFLAGS='-D warnings' cargo doc -p nsh-scene --no-deps
   Generated target/doc/nsh_scene/index.html; no warnings from nsh-scene.
-cargo build -p nsh-render -p nsh-motion
+cargo build -p nsh-render -p supermotion
   exit 0.
 cargo test -p nsh-render
   exit 0; 2 + 17 + 6 tests passed.
@@ -168,7 +168,7 @@ Warm build of the crate was ~1.5 s after nsh-core was compiled.
 - **`nsh-scene` depends on `nsh-core` and `blake3` only.** No dev-dependencies; the tests hand
   build batches so the crate builds and tests without QuickJS/Skia.
 - Hand-built batches were chosen over `nsh-testing` + `LocalEngine` in this crate: the engine
-  integration is exercised end-to-end by `nsh-motion`, and keeping nsh-testing out of the dev
+  integration is exercised end-to-end by `supermotion`, and keeping nsh-testing out of the dev
   graph avoids a QuickJS/rolldown build for a tree crate.
 
 ## Limits / not verified

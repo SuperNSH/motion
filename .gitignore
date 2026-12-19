@@ -5,5 +5,5 @@ examples/*/out/
 *.log
 spikes/*/target
 spikes/*/out
-.nsh-motion/
+.supermotion/
 .nsh/

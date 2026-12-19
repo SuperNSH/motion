@@ -9,7 +9,7 @@ import {
   duck,
   interpolate,
   useCurrentFrame,
-} from "nsh-motion";
+} from "supermotion";
 
 const SECTION = 60;
 const INK = "#f8fafc";

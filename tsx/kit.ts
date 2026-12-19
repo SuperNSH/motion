@@ -5,7 +5,7 @@ const entries = new Map<string, () => unknown>();
 
 export async function kitCall<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
   if (isLive()) throw new Error(`${name} needs the renderer: it has no value in a live app`);
-  return (await host.call("nsh-motion:kit", { fn: name, args })) as T;
+  return (await host.call("supermotion:kit", { fn: name, args })) as T;
 }
 
 export function useKit<T>(name: string, args: Record<string, unknown>, fallback: T): () => T {
@@ -19,7 +19,7 @@ export function useKit<T>(name: string, args: Record<string, unknown>, fallback:
     kitCall(name, args).then(
       (answer) => value.set(answer),
       (reason: unknown) =>
-        host.post("nsh-motion:cancel-render", { message: reason instanceof Error ? reason.message : String(reason) }),
+        host.post("supermotion:cancel-render", { message: reason instanceof Error ? reason.message : String(reason) }),
     );
   }
   const found = entry;

@@ -93,9 +93,9 @@ pub struct Scene {
     last_items: usize,
 }
 
-pub const GPU_VIEW_PREFIX: &str = "asset:/.nsh-motion-gpu/";
+pub const GPU_VIEW_PREFIX: &str = "asset:/.supermotion-gpu/";
 
-pub const WEBGPU_VIEW_PREFIX: &str = "asset:/.nsh-motion-webgpu/";
+pub const WEBGPU_VIEW_PREFIX: &str = "asset:/.supermotion-webgpu/";
 
 pub const WEBGPU_CANVAS: &str = "webgpu.canvas";
 
@@ -4711,7 +4711,7 @@ mod tests {
     #[test]
     fn a_webgpu_canvas_is_drawn_as_the_picture_of_its_context() {
         let mut scene = webgpu_canvas(Some(7));
-        assert_eq!(picture_keys(&scene.display_list()), vec!["asset:/.nsh-motion-webgpu/7".to_owned()]);
+        assert_eq!(picture_keys(&scene.display_list()), vec!["asset:/.supermotion-webgpu/7".to_owned()]);
         assert_eq!(scene.stats().ignored_count("Component"), 0, "the canvas is drawn, not left out");
         assert_eq!(scene.stats().ignored_count("ComponentProps"), 0, "its props are read");
         assert_eq!(scene.webgpu_views(), vec![7]);

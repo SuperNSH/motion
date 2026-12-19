@@ -102,7 +102,7 @@ source before being seen to pass on the fixed source.
 
 ## Regression proof (pre-fix source, new tests kept)
 
-`git stash push -- crates/nsh-motion/src/render.rs crates/nsh-motion/src/cli.rs`, then:
+`git stash push -- crates/supermotion/src/render.rs crates/supermotion/src/cli.rs`, then:
 
 | test | pre-fix result |
 |---|---|
@@ -127,12 +127,12 @@ cargo test --workspace                                -> 167 passed, 0 failed, 0
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps -> exit 0
 ```
 
-Test targets: nsh-media unit 34, nsh-media `ffmpeg_pipeline` 12, nsh-motion unit 9,
-nsh-motion `cli` 4 (new), nsh-motion `driver` 30, nsh-motion `render` 16, nsh-render unit 2,
+Test targets: nsh-media unit 34, nsh-media `ffmpeg_pipeline` 12, supermotion unit 9,
+supermotion `cli` 4 (new), supermotion `driver` 30, supermotion `render` 16, nsh-render unit 2,
 nsh-render `painter` 17, nsh-render `text_engine` 6, nsh-scene unit 37; doc-tests 0.
 157 tests before this task, 167 after.
 
-## Release-binary CLI checks (final `target/release/nsh-motion`)
+## Release-binary CLI checks (final `target/release/supermotion`)
 
 Each case ran in a fresh `init` project under
 `/private/var/folders/3m/n_lrz2md0bnbfxwbm99rc9d80000gn/T/opencode/finalfix-release` through a Perl
@@ -207,7 +207,7 @@ the comment now matches. Docs-only change, no test.
   now exits cleanly instead of recording that consequence in the first-wins failure slot. The
   pump thread records its own encoder/writer error before the render reads the slot, so the
   reported code no longer depends on which thread reaches the slot first.
-- Test: `crates/nsh-motion/src/render.rs::tests::a_painter_treats_a_stopped_pump_as_a_consequence`
+- Test: `crates/supermotion/src/render.rs::tests::a_painter_treats_a_stopped_pump_as_a_consequence`
   runs `paint` with a closed pump channel. Pre-fix it failed with
   `Err(Media(Writer("the frame pump stopped")))`; post-fix it passes.
 - `tests/render.rs::a_missing_output_parent_returns_a_typed_error_instead_of_hanging` and
@@ -230,10 +230,10 @@ cargo test --workspace                                -> 168 passed, 0 failed, 0
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps -> exit 0
 ```
 
-Test targets: nsh-media unit 34, nsh-media `ffmpeg_pipeline` 12, nsh-motion unit 10 (one new),
-nsh-motion `src/main.rs` 0, nsh-motion `cli` 4, nsh-motion `driver` 30, nsh-motion `render` 16,
+Test targets: nsh-media unit 34, nsh-media `ffmpeg_pipeline` 12, supermotion unit 10 (one new),
+supermotion `src/main.rs` 0, supermotion `cli` 4, supermotion `driver` 30, supermotion `render` 16,
 nsh-render unit 2, nsh-render `painter` 17, nsh-render `text_engine` 6, nsh-scene unit 37,
 doc-tests 0. 167 before this round, 168 after.
 
-Changed files: `crates/nsh-media/src/{lib,writer}.rs`, `crates/nsh-motion/src/render.rs`,
+Changed files: `crates/nsh-media/src/{lib,writer}.rs`, `crates/supermotion/src/render.rs`,
 `tsx/index.tsx`, this section. Nothing committed.
