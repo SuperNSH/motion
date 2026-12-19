@@ -8,9 +8,9 @@ Skia; `nsh-media` encodes the frames with ffmpeg, or with the platform's own enc
 (AVFoundation on macOS, Media Foundation on Windows, GStreamer on Linux).
 
 - The main branch is `master`.
-- Never change `longbridge/nsh`. NSH crates come from crates.io, pinned exactly at 0.10.1; `nsh-webgpu` comes from
-  `SuperNSH/webgpu` by git because its crates.io release is on nsh-core 0.9.0
-  ([docs/plans/upstream-switches.md](docs/plans/upstream-switches.md)); there are no upstream patches.
+- Never change `longbridge/nsh`. NSH crates come from crates.io, pinned exactly at 0.10.1; `nsh-webgpu` is pinned
+  at `=0.3.0` from crates.io ([docs/plans/upstream-switches.md](docs/plans/upstream-switches.md)); there are no
+  upstream patches.
 - Local builds, tests and ffmpeg runs are allowed on a developer's machine because the output has to be
   verified locally. Do not run Docker, emulators or simulators.
 - Determinism is a contract: the same input must produce bit-identical frames for any worker count. A change

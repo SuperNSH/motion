@@ -22,7 +22,7 @@ nsh-core = { version = "=0.10.1", features = ["svg"] }
 nsh-engine = { version = "=0.10.1" }
 nsh-gpu = { version = "=0.10.1" }
 nsh-js = { version = "=0.10.1" }
-nsh-webgpu = { git = "https://github.com/SuperNSH/webgpu", rev = "0d21e254b0f0e5d2b3b2034464aa11958d07ff73", default-features = false }
+nsh-webgpu = { version = "=0.3.0", default-features = false }
 base64 = "0.22"
 blake3 = "1"
 flate2 = "1"

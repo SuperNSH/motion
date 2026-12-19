@@ -24,7 +24,7 @@ pub enum Encoder {
     #[cfg(target_os = "macos")]
     Apple(AppleEncoder),
     #[cfg(target_os = "windows")]
-    Windows(WindowsEncoder),
+    Windows(Box<WindowsEncoder>),
     #[cfg(target_os = "linux")]
     GStreamer(GStreamerEncoder),
 }
@@ -244,7 +244,7 @@ fn native(config: EncoderConfig) -> Result<Encoder, MediaError> {
 
 #[cfg(target_os = "windows")]
 fn native(config: EncoderConfig) -> Result<Encoder, MediaError> {
-    WindowsEncoder::new(config).map(Encoder::Windows)
+    WindowsEncoder::new(config).map(|encoder| Encoder::Windows(Box::new(encoder)))
 }
 
 #[cfg(target_os = "linux")]

@@ -209,7 +209,7 @@ fn shapes(
             let geometry_name = text(fields.get("geometry"), "geometry").map_err(fail)?;
             let mut mesh = with_primitive_args(fields, &fail, |args| {
                 let key = MeshKey::primitive(geometry_name, args);
-                assets.mesh(key, &mut || geometry::primitive(geometry_name, args)).map_err(&fail)
+                assets.mesh(key, &mut || geometry::primitive(geometry_name, args)).map_err(fail)
             })?;
             if let Some(colors_val) = fields.get("colors").filter(|v| !v.is_null()) {
                 let colors = rgba_list(colors_val, "mesh colors").map_err(fail)?;
@@ -559,7 +559,7 @@ fn shapes(
             if let Some(name) = geometry_name {
                 let mesh = with_primitive_args(fields, &fail, |args| {
                     let key = MeshKey::primitive(name, args);
-                    assets.mesh(key, &mut || geometry::primitive(name, args)).map_err(&fail)
+                    assets.mesh(key, &mut || geometry::primitive(name, args)).map_err(fail)
                 })?;
                 segments = geometry::edges(&mesh, threshold).map_err(wrap_edges_err)?;
                 if segments.len() > MAX_EDGE_SEGMENTS {

@@ -1,5 +1,7 @@
 # Super Motion v2 roadmap
 
+> **Historical snapshot (2026-12-11):** Superseded by subsequent merges including PR #12 (`feat/nsh-0.10.1-studio-3d-suite`) and PR #13 (`feat/rename-supermotion`). The GPU painter, `supermotion-3d` GPU path, and `nsh-webgpu` crates.io switch (`=0.3.0`) have landed; current benchmark numbers live in [bench/README.md](../../bench/README.md). Remaining open items are verifying the Windows and Linux native-encoder CI legs once CI clippy passes, and switching `nsh-skia-safe` back to `skia-safe` when upstream releases rust-skia#1405 and #1406.
+
 Proposed 2026-12-11. Master is `df58c4e`; it does not contain PR #1 (`git merge-base --is-ancestor
 origin/feat/complete-plan master` exits 1). PR #1 (head `576c86a`) is open and unmerged: 149 files,
 +34,982/−954. Its claims (791 tests, 262–266 fps, native encoders, Windows/Linux CI) are unverified.

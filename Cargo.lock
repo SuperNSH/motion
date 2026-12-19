@@ -3026,8 +3026,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-webgpu"
-version = "0.2.0"
-source = "git+https://github.com/SuperNSH/webgpu?rev=0d21e254b0f0e5d2b3b2034464aa11958d07ff73#0d21e254b0f0e5d2b3b2034464aa11958d07ff73"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4e239770c24364f50e0f95ceb87b2e79b692bafa15b28d6dea406294abf9609"
 dependencies = [
  "ash",
  "bytemuck",
