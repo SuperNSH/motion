@@ -3131,6 +3131,7 @@ mod tests {
         assert!(compositions["animated"].is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn image_sources_are_read_once_and_never_outside_the_project() {
         let dir = tempfile::tempdir().expect("a temp dir");

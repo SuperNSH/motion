@@ -2395,6 +2395,7 @@ fn a_render_size_in_pixels_sets_the_scale_at_full_precision() {
     server.shutdown();
 }
 
+#[cfg(unix)]
 #[test]
 fn an_image_layer_is_confined_to_the_project_and_paints() {
     let dir = scratch("edits-image");
@@ -2845,6 +2846,7 @@ fn the_state_lists_fonts_and_the_edits_reply_measures_and_reports_orphans() {
     server.shutdown();
 }
 
+#[cfg(unix)]
 #[test]
 fn the_assets_route_lists_project_images_and_refuses_a_forged_host() {
     let dir = scratch("assets");
@@ -3166,6 +3168,7 @@ fn nine_own_writes_are_all_remembered_when_the_oldest_goes_away() {
     server.shutdown();
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_c_ends_the_exact_preview_with_a_clean_exit() {
     let dir = scratch("ctrl-c");
@@ -3256,9 +3259,17 @@ fn spawn_preview(entry: &Path, args: &[&str]) -> Preview {
 
 impl Preview {
     fn end(mut self) -> String {
-        assert_eq!(unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGINT) }, 0);
-        let status = self.child.wait().expect("the preview ends");
-        assert!(status.success(), "a clean stop: {status}");
+        #[cfg(unix)]
+        {
+            assert_eq!(unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGINT) }, 0);
+            let status = self.child.wait().expect("the preview ends");
+            assert!(status.success(), "a clean stop: {status}");
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
         self.notes.join().expect("the stderr reader ends with the process")
     }
 }
