@@ -19,7 +19,7 @@ import {
   textPresets,
   useCurrentFrame,
   useMeasureText,
-} from "nsh-motion";
+} from "supermotion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
@@ -39,7 +39,7 @@ function Title() {
   const frame = useCurrentFrame();
   return (
     <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", gap: 36, padding: 96 }}>
-      <Label>NSH MOTION · TEXT</Label>
+      <Label>SUPER MOTION · TEXT</Label>
       <AnimatedText by="char" preset="rise" stagger={2} fontSize={150} fontWeight={800} color={INK}>
         Text, measured
       </AnimatedText>
@@ -106,7 +106,7 @@ function Numbers() {
         </View>
       </View>
       <Scramble durationInFrames={40} fontSize={96} fontWeight={700} color="#f472b6">
-        NSH MOTION
+        SUPER MOTION
       </Scramble>
     </AbsoluteFill>
   );

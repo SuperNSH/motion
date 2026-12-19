@@ -19,7 +19,7 @@ import {
   type Camera3D,
   type Geometry,
   type Vec3,
-} from "nsh-motion";
+} from "supermotion";
 
 const BG = "#0b1120";
 const INK = "#f1f5f9";

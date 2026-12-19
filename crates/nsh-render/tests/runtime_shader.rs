@@ -67,7 +67,7 @@ fn image_list(width: u32, height: u32, pixels: Arc<Pixels>) -> DisplayList {
     list.push(DisplayItem::Image(Box::new(ImageItem {
         rect: Rect::new(0.0, 0.0, width as f32, height as f32),
         radii: Radii::default(),
-        key: Arc::from("nsh-motion-sksl:test"),
+        key: Arc::from("supermotion-sksl:test"),
         data: None,
         pixels: Some(pixels),
         natural_size: Some(Size::new(width as f32, height as f32)),

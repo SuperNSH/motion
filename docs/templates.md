@@ -1,6 +1,6 @@
 # Starter templates
 
-`nsh-motion init --template NAME --format FRAME` writes a starting composition. Run `nsh-motion init --list` for the same table from the command line. Each template is 30 fps and sets its frame size from `--format`. `--style NAME` starts it in one of the ten art styles from `stylePresets`; each template has its own default, set by the `const STYLE` line near its top. The reference, with every template's props, is [skills/nsh-motion/reference/review.md](../skills/nsh-motion/reference/review.md).
+`supermotion init --template NAME --format FRAME` writes a starting composition. Run `supermotion init --list` for the same table from the command line. Each template is 30 fps and sets its frame size from `--format`. `--style NAME` starts it in one of the ten art styles from `stylePresets`; each template has its own default, set by the `const STYLE` line near its top. The reference, with every template's props, is [skills/supermotion/reference/review.md](../skills/supermotion/reference/review.md).
 
 | Template | Length | What it shows |
 |---|---|---|
@@ -25,7 +25,7 @@
 | `pitch` | 18 s | A five-slide startup deck with push transitions |
 | `showreel` | 15.4 s | Fifteen cuts, each with its own transition and backdrop |
 
-Every template is meant to render its middle frame in 16:9, 9:16 and 1:1. `nsh-motion check` reports no errors on the 14 newer templates in any shape; the warnings it still gives come from transitions, hard colour cuts and held frames the templates use on purpose.
+Every template is meant to render its middle frame in 16:9, 9:16 and 1:1. `supermotion check` reports no errors on the 14 newer templates in any shape; the warnings it still gives come from transitions, hard colour cuts and held frames the templates use on purpose.
 
 ## Choosing one
 

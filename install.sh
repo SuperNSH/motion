@@ -2,7 +2,7 @@
 set -eu
 
 fail() {
-    printf 'nsh-motion install: %s\n' "$1" >&2
+    printf 'supermotion install: %s\n' "$1" >&2
     exit 1
 }
 
@@ -11,7 +11,7 @@ say() {
 }
 
 no_release() {
-    fail "no release has been published yet, so there is no prebuilt nsh-motion to install. Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/motion nsh-motion"
+    fail "no release has been published yet, so there is no prebuilt supermotion to install. Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion"
 }
 
 detect_target() {
@@ -21,7 +21,7 @@ detect_target() {
         Darwin-arm64 | Darwin-aarch64) target=aarch64-apple-darwin ;;
         Linux-x86_64 | Linux-amd64) target=x86_64-unknown-linux-gnu ;;
         *)
-            fail "no prebuilt nsh-motion for $os $machine (published: macOS on Apple silicon, Linux on x86_64). Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/motion nsh-motion"
+            fail "no prebuilt supermotion for $os $machine (published: macOS on Apple silicon, Linux on x86_64). Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion"
             ;;
     esac
 }
@@ -38,13 +38,13 @@ check_version() {
 }
 
 release_version() {
-    if [ -n "${NSH_MOTION_VERSION:-}" ]; then
-        version=${NSH_MOTION_VERSION#v}
+    if [ -n "${SUPERMOTION_VERSION:-}" ]; then
+        version=${SUPERMOTION_VERSION#v}
         check_version "$version" ||
-            fail "'$NSH_MOTION_VERSION' is not a release version. Use one that starts with a digit and has only letters, digits, '.' and '-', such as 0.1.0"
+            fail "'$SUPERMOTION_VERSION' is not a release version. Use one that starts with a digit and has only letters, digits, '.' and '-', such as 0.1.0"
     else
         probe=$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$base/releases/latest") ||
-            fail "could not reach $base/releases/latest. Check your connection, or set NSH_MOTION_VERSION to a release such as 0.1.0"
+            fail "could not reach $base/releases/latest. Check your connection, or set SUPERMOTION_VERSION to a release such as 0.1.0"
         code=${probe%% *}
         tag=${probe#* }
         tag=${tag##*/}
@@ -57,17 +57,17 @@ release_version() {
 
 download() {
     curl -fsSL -o "$2" "$1" ||
-        fail "could not download $1. Check that release $version exists (NSH_MOTION_VERSION) and that you are online"
+        fail "could not download $1. Check that release $version exists (SUPERMOTION_VERSION) and that you are online"
 }
 
 verify() {
     expected=$(awk 'NR == 1 { print $1 }' "$2")
     if [ "${#expected}" -ne 64 ]; then
-        fail "$archive.sha256 does not hold a 64-character SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/motion/issues"
+        fail "$archive.sha256 does not hold a 64-character SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/supermotion/issues"
     fi
     case "$expected" in
         *[!0-9a-f]*)
-            fail "$archive.sha256 does not hold a lowercase hexadecimal SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/motion/issues"
+            fail "$archive.sha256 does not hold a lowercase hexadecimal SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/supermotion/issues"
             ;;
     esac
     if command -v sha256sum >/dev/null 2>&1; then
@@ -79,7 +79,7 @@ verify() {
     fi
     actual=${digest%% *}
     if [ "$actual" != "$expected" ]; then
-        fail "the checksum of $archive does not match $archive.sha256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/motion/issues"
+        fail "the checksum of $archive does not match $archive.sha256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/supermotion/issues"
     fi
 }
 
@@ -99,7 +99,7 @@ library_hints() {
     fi
     missing=$(ldd "$1" 2>&1 | grep 'not found' || true)
     if [ -n "$missing" ]; then
-        say "nsh-motion needs shared libraries that are not installed:"
+        say "supermotion needs shared libraries that are not installed:"
         printf '%s\n' "$missing" | sed 's/^/  /'
         packages=""
         case "$missing" in *libfontconfig*) packages="libfontconfig1" ;; esac
@@ -135,33 +135,33 @@ tool_hints() {
     if [ -n "${NSH:-}" ] || command -v nsh >/dev/null 2>&1; then
         say "nsh: found"
     else
-        say "nsh: not found. Install it for nsh-motion preview: curl -fsSL https://nsh.dev/install.sh | sh"
+        say "nsh: not found. Install it for supermotion preview: curl -fsSL https://nsh.dev/install.sh | sh"
     fi
 }
 
 main() {
-    base=${NSH_MOTION_BASE_URL:-https://github.com/SuperNSH/motion}
+    base=${SUPERMOTION_BASE_URL:-https://github.com/SuperNSH/supermotion}
     base=${base%/}
-    install_dir=${NSH_MOTION_INSTALL_DIR:-$HOME/.local/bin}
+    install_dir=${SUPERMOTION_INSTALL_DIR:-$HOME/.local/bin}
     detect_target
     release_version
-    archive="nsh-motion-$version-$target.tar.gz"
+    archive="supermotion-$version-$target.tar.gz"
     url="$base/releases/download/v$version/$archive"
     tmp=$(mktemp -d)
-    staged="$install_dir/.nsh-motion.$$"
+    staged="$install_dir/.supermotion.$$"
     trap 'rm -rf "$tmp"; rm -f "$staged"' EXIT
     trap 'exit 1' HUP INT TERM
-    say "downloading nsh-motion $version for $target"
+    say "downloading supermotion $version for $target"
     download "$url" "$tmp/$archive"
     download "$url.sha256" "$tmp/$archive.sha256"
     verify "$tmp/$archive" "$tmp/$archive.sha256"
-    tar -xzf "$tmp/$archive" -C "$tmp" nsh-motion
+    tar -xzf "$tmp/$archive" -C "$tmp" supermotion
     mkdir -p "$install_dir"
-    install -m 0755 "$tmp/nsh-motion" "$staged"
-    mv -f "$staged" "$install_dir/nsh-motion"
-    say "installed $install_dir/nsh-motion"
+    install -m 0755 "$tmp/supermotion" "$staged"
+    mv -f "$staged" "$install_dir/supermotion"
+    say "installed $install_dir/supermotion"
     path_hint
-    library_hints "$install_dir/nsh-motion"
+    library_hints "$install_dir/supermotion"
     tool_hints
 }
 

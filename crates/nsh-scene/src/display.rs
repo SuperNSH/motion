@@ -1962,7 +1962,7 @@ mod tests {
         let image = ImageItem {
             rect: Rect::new(0.0, 0.0, 10.0, 10.0),
             radii: Radii::default(),
-            key: Arc::from("nsh-motion-video:{\"t\":0}"),
+            key: Arc::from("supermotion-video:{\"t\":0}"),
             data: None,
             fit: ImageFit::default(),
             natural_size: None,

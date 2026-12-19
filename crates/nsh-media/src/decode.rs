@@ -555,7 +555,7 @@ impl Decoder {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // As the encoder does: a terminal Ctrl-C reaches nsh-motion, which stops ffmpeg itself.
+        // As the encoder does: a terminal Ctrl-C reaches supermotion, which stops ffmpeg itself.
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(windows)]

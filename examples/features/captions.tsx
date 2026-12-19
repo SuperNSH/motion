@@ -1,5 +1,5 @@
 import { mount, Text, View, type JSX } from "nsh";
-import { AbsoluteFill, Captions, Composition, Sequence, captionsFromElevenLabs, parseSrt, type CaptionWord } from "nsh-motion";
+import { AbsoluteFill, Captions, Composition, Sequence, captionsFromElevenLabs, parseSrt, type CaptionWord } from "supermotion";
 
 const SCENE_FRAMES = 42;
 const STEP_MS = 330;

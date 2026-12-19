@@ -34,7 +34,7 @@ export function Narration(props: NarrationProps) {
   }
   const timings = props.timings === undefined ? null : checkTimings(props.timings, "<Narration>");
   if (typeof props.src !== "string" || props.src === "") {
-    throw new Error(`<Narration>: src must be the path of the WAV from nsh-motion voice, got ${describe(props.src)}`);
+    throw new Error(`<Narration>: src must be the path of the WAV from supermotion voice, got ${describe(props.src)}`);
   }
   const state: NarrationState = { timings, fps: config.fps };
   return (

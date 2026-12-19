@@ -1,6 +1,6 @@
 # Benchmark suite
 
-Reproducible wall-time, throughput, memory and determinism benchmarks for `nsh-motion`.
+Reproducible wall-time, throughput, memory and determinism benchmarks for `supermotion`.
 
 ## Scenes
 
@@ -19,7 +19,7 @@ Reproducible wall-time, throughput, memory and determinism benchmarks for `nsh-m
 Build the release binary first:
 
 ```sh
-cargo build --release -p nsh-motion
+cargo build --release -p supermotion
 ```
 
 Run the full suite (1 warmup + 3 measured runs per scene at default concurrency and `--concurrency 1`, plus a separate `--frame-hashes` determinism check that compares `--concurrency 1`, `--concurrency 4` and the default):
@@ -32,7 +32,7 @@ Timed passes omit `--frame-hashes` so opaque 4:2:0 renders keep the NV12 fast pa
 
 Useful flags:
 
-- `--bin PATH`: path to the `nsh-motion` executable (defaults to `NSH_MOTION_BIN`, `target/release/nsh-motion`, or `PATH`).
+- `--bin PATH`: path to the `supermotion` executable (defaults to `SUPERMOTION_BIN`, `target/release/supermotion`, or `PATH`).
 - `--scenes simple,kinetic`: run a subset of scenes.
 - `--renderer cpu,auto,gpu`: run each painter in turn (default `auto`) and add a side-by-side table. With both `cpu` and `gpu`
   the harness also renders every 1/8th frame as PNG on each and compares them with ffmpeg's `psnr` and `ssim` filters; a frame
@@ -43,7 +43,7 @@ Useful flags:
 - `--skip-determinism` / `--skip-competitors` / `--skip-null`: skip optional checks.
 - `--competitor-dir DIR`: optional directory containing competitor fixtures (`remotion`, `fframes`, `hyperframes`, `mos`) when those CLIs are installed on `PATH`.
 
-If the `nsh-motion` binary supports `--timings` or `--encoder null`, `bench/run.py` detects and runs those passes automatically.
+If the `supermotion` binary supports `--timings` or `--encoder null`, `bench/run.py` detects and runs those passes automatically.
 
 ## Results: Apple M3 Max
 

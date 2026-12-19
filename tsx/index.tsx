@@ -340,7 +340,7 @@ function calculatedComposition<P extends object>(
   const id = props.id;
   const token = nextMetadataToken();
   const resolution = signal<Resolution<P> | null>(null);
-  send("nsh-motion:composition", { id, token, state: "pending" });
+  send("supermotion:composition", { id, token, state: "pending" });
   const resolve = async (): Promise<void> => {
     try {
       const defaults = (props.defaultProps ?? {}) as P;
@@ -350,7 +350,7 @@ function calculatedComposition<P extends object>(
       };
       const result = await untracked(() => calculate(input));
       const next = resolveSettings(props, result);
-      send("nsh-motion:composition", { ...registration(props, next.settings), token, state: "resolved" });
+      send("supermotion:composition", { ...registration(props, next.settings), token, state: "resolved" });
       resolution.set(next);
     } catch (reason) {
       const message = `calculateMetadata of "${id}" failed: ${messageOf(reason)}`;
@@ -358,7 +358,7 @@ function calculatedComposition<P extends object>(
         resolution.set({ settings: staticSettings(props), props: {}, notice: message });
         return;
       }
-      send("nsh-motion:composition", { id, token, state: "failed", message });
+      send("supermotion:composition", { id, token, state: "failed", message });
     }
   };
   if (isLive()) {
@@ -381,7 +381,7 @@ function calculatedComposition<P extends object>(
 export function Composition<P extends object>(props: CompositionProps<P>): JSX.Element {
   if (props.calculateMetadata === undefined) {
     const settings = staticSettings(props);
-    send("nsh-motion:composition", registration(props, settings));
+    send("supermotion:composition", registration(props, settings));
     return mountComposition(props, settings, () => ({}));
   }
   return calculatedComposition(props, props.calculateMetadata);
@@ -640,17 +640,17 @@ const delays = new Set<number>();
 export function delayRender(label?: string): number {
   const handle = nextDelay++;
   delays.add(handle);
-  send("nsh-motion:delay-render", { id: handle, label: label ?? null });
+  send("supermotion:delay-render", { id: handle, label: label ?? null });
   return handle;
 }
 
 export function continueRender(handle: number): void {
   if (!delays.delete(handle)) return;
-  send("nsh-motion:continue-render", { id: handle });
+  send("supermotion:continue-render", { id: handle });
 }
 
 export function cancelRender(message: string): void {
-  send("nsh-motion:cancel-render", { message });
+  send("supermotion:cancel-render", { message });
 }
 
 

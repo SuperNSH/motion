@@ -1,6 +1,6 @@
 [package]
 name = "nsh-scene"
-description = "Retained view tree, display list and frame hashing for NSH Motion."
+description = "Retained view tree, display list and frame hashing for Super Motion."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

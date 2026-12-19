@@ -8,7 +8,7 @@ Read-only audit of `/Users/hmziq/nsh/motion` at commit `f905de28721322a781b67362
 repository file I wrote is this report. Scratch projects and fake ffmpeg binaries live under
 `/private/var/folders/3m/n_lrz2md0bnbfxwbm99rc9d80000gn/T/opencode/audit-*`.
 
-Scope: every file at HEAD — the four crates (`nsh-media`, `nsh-scene`, `nsh-render`, `nsh-motion`
+Scope: every file at HEAD — the four crates (`nsh-media`, `nsh-scene`, `nsh-render`, `supermotion`
 including `render.rs`/`cli.rs`/`main.rs`), `tsx/`, `examples/`, `README.md`, `docs/*.md`,
 `AGENTS.md`, the CI workflow, and the P1-A..P1-D blocker/major claims. Special attention went to the
 previously unaudited render pipeline and CLI.
@@ -30,10 +30,10 @@ Test counts (all pass, 0 failed, 0 ignored):
 |---|---|
 | nsh-media unit | 34 |
 | nsh-media `tests/ffmpeg_pipeline.rs` | 12 |
-| nsh-motion unit | 8 |
-| nsh-motion `src/main.rs` | 0 |
-| nsh-motion `tests/driver.rs` | 29 |
-| nsh-motion `tests/render.rs` | 12 |
+| supermotion unit | 8 |
+| supermotion `src/main.rs` | 0 |
+| supermotion `tests/driver.rs` | 29 |
+| supermotion `tests/render.rs` | 12 |
 | nsh-render unit | 2 |
 | nsh-render `tests/painter.rs` | 17 |
 | nsh-render `tests/text_engine.rs` | 6 |
@@ -76,7 +76,7 @@ produced 960x540; the showcase render with `assets/tone.wav` reports `audio: yes
 
 ### 1. BLOCKER — the render pipeline deadlocks instead of reporting an encoder/painter failure
 
-`crates/nsh-motion/src/render.rs:472-534` (`run`), especially `:473` (`let work = Arc::new(Mutex::new(work))`),
+`crates/supermotion/src/render.rs:472-534` (`run`), especially `:473` (`let work = Arc::new(Mutex::new(work))`),
 `:476-486` (painters get `work.clone()`), `:528` (`work_sender.send(task)?`) and `:534`
 (`drop(work_sender)`).
 
@@ -91,8 +91,8 @@ Reproduced three ways on the release binary (each killed after 6 s; a `sample` s
 thread parked in `mpsc::Sender::send` and no paint/pump/writer threads):
 
 ```
-nsh-motion render basic.tsx -o /nonexistent-dir/out.mp4 --quiet      -> HANG
-FFMPEG=<script that exits 1> nsh-motion render basic.tsx -o fake.mp4 -> HANG
+supermotion render basic.tsx -o /nonexistent-dir/out.mp4 --quiet      -> HANG
+FFMPEG=<script that exits 1> supermotion render basic.tsx -o fake.mp4 -> HANG
 FFMPEG=<script that drains 200 KB then exits 1> ... -o fake2.mp4      -> HANG
 ```
 
@@ -113,9 +113,9 @@ pump and `OrderedWriter::finish`, which reports ffmpeg's real error. Add regress
 ffmpeg that exits immediately and with an output path whose parent is missing; both must return a
 typed error, exit 1, and leave no process behind.
 
-### 2. BLOCKER — `nsh-motion frames` fails (and, with more frames, hangs) on any repeated frame
+### 2. BLOCKER — `supermotion frames` fails (and, with more frames, hangs) on any repeated frame
 
-`crates/nsh-motion/src/render.rs:356-362` (`Sink::duplicate`), `:519-524` (the dedupe decision is
+`crates/supermotion/src/render.rs:356-362` (`Sink::duplicate`), `:519-524` (the dedupe decision is
 made for every mode), `:579` (dispatch to the sink). Documentation contradicted:
 `docs/architecture.md:68` and `README.md:196` both say PNG stills/sequences always paint and that
 held-frame dedupe applies to video only.
@@ -126,8 +126,8 @@ Held-frame dedupe is computed unconditionally. For a PNG sequence the second ide
 Reproduced with the static 20-frame fixture:
 
 ```
-nsh-motion frames static.tsx -o out --frames 0-2   -> frame-00000.png written, then exit 1
-nsh-motion frames static.tsx -o out4 --frames 0-19 -> still running after 6 s, one file written
+supermotion frames static.tsx -o out --frames 0-2   -> frame-00000.png written, then exit 1
+supermotion frames static.tsx -o out4 --frames 0-19 -> still running after 6 s, one file written
 ```
 
 The 0-19 case is finding 1 as well: the duplicates make all painters fail, the engine then blocks on
@@ -141,7 +141,7 @@ files plus three pixel-equal images.
 
 ### 3. MAJOR — `--frames` with audio muxes the wrong segment of every clip
 
-`crates/nsh-motion/src/render.rs:453` (`encoder.audio = audio_inputs(&audio, ...)`),
+`crates/supermotion/src/render.rs:453` (`encoder.audio = audio_inputs(&audio, ...)`),
 `:671-694` (`audio_inputs`), with `:436-462` resolving `range` and `:658-668` collecting clips
 over the full composition.
 
@@ -176,7 +176,7 @@ in the working tree's untracked `docs/verification.md`; I reproduced it independ
 `Sequence` provides a new `FrameContext` around `props.children`, but JSX children are evaluated in
 the parent component's render scope before the provider exists. An inline expression therefore reads
 the parent/composition frame; only a child component that calls `useCurrentFrame()` in its own body
-is rebased. Reproduced with `nsh-motion dev` on `<Sequence from={20} durationInFrames={5}>` containing
+is rebased. Reproduced with `supermotion dev` on `<Sequence from={20} durationInFrames={5}>` containing
 `<Text>{`inline ${frame()}`}</Text>` and a `Child` component:
 
 ```
@@ -191,7 +191,7 @@ fixture/test that pins both behaviours.
 
 ### 5. MINOR — progress accounting prints one line too many and overcounts frames on failure
 
-`crates/nsh-motion/src/cli.rs:441-468` and `crates/nsh-motion/src/render.rs:636-652`.
+`crates/supermotion/src/cli.rs:441-468` and `crates/supermotion/src/render.rs:636-652`.
 
 The non-terminal progress callback prints on every event whose `done()` reaches the next threshold,
 including the first `Stepped` event (`done() == 0`), so a 10-frame render prints
@@ -219,7 +219,7 @@ directory)", which is also what `asset:/…` images use.
 
 ### 8. MINOR — no regression tests for the three failure modes above
 
-`crates/nsh-motion/tests/render.rs`: `renders_every_frame...` (:59), `audio_clips_are_muxed` (:170),
+`crates/supermotion/tests/render.rs`: `renders_every_frame...` (:59), `audio_clips_are_muxed` (:170),
 `frames_write_a_png_sequence` (:248) and `a_range_of_held_frames...` (:334) cover only the happy
 paths (animated PNGs, audio starting at frame 0 with no `--frames`, ranges on a static *video*).
 There is no test for an ffmpeg failure/unwritable output, a static PNG sequence, or audio with a
@@ -228,7 +228,7 @@ the fixes.
 
 ### 9. MINOR — `--concurrency` is unbounded and aborts the engine thread
 
-`crates/nsh-motion/src/render.rs:473-486`, `cli.rs:84`. `--concurrency 18446744073709551615`
+`crates/supermotion/src/render.rs:473-486`, `cli.rs:84`. `--concurrency 18446744073709551615`
 reaches `Vec::with_capacity` and panics with `capacity overflow` on the engine thread; the process
 still reports `ERR_MOTION_ENGINE: the render thread panicked` and exits 1, so it is not a hang, but
 it is a panic on a CLI value and `0` silently becomes 1. Validate/clamp the flag (e.g. 1..=256) and

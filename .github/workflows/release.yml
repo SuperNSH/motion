@@ -43,7 +43,7 @@ jobs:
           if grep -qxF "$GITHUB_REF_NAME" <<< "$releases"; then
             exit 0
           fi
-          flags=(--draft --verify-tag --generate-notes --title "nsh-motion $GITHUB_REF_NAME")
+          flags=(--draft --verify-tag --generate-notes --title "supermotion $GITHUB_REF_NAME")
           case "$version" in
             *-*)
               # why: GitHub's /releases/latest skips prereleases, so a version with a "-" suffix never becomes the latest release
@@ -65,13 +65,13 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            exe: nsh-motion
+            exe: supermotion
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            exe: nsh-motion
+            exe: supermotion
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            exe: nsh-motion.exe
+            exe: supermotion.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
@@ -95,8 +95,8 @@ jobs:
       - name: Install ffmpeg and LLVM (Windows)
         if: runner.os == 'Windows'
         run: choco install -y ffmpeg llvm --no-progress
-      - name: Build nsh-motion
-        run: cargo build --release --locked -p nsh-motion
+      - name: Build supermotion
+        run: cargo build --release --locked -p supermotion
       - name: Smoke test
         shell: bash
         env:
@@ -124,12 +124,12 @@ jobs:
             exit 1
           fi
           version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
-          name="nsh-motion-$version-$TARGET"
+          name="supermotion-$version-$TARGET"
           stage="$RUNNER_TEMP/$name"
           mkdir -p "$stage" dist
-          cp "target/release/$EXE" "$stage/nsh-motion"
+          cp "target/release/$EXE" "$stage/supermotion"
           cp LICENSE NOTICE.md README.md "$stage/"
-          tar -czf "dist/$name.tar.gz" -C "$stage" nsh-motion LICENSE NOTICE.md README.md
+          tar -czf "dist/$name.tar.gz" -C "$stage" supermotion LICENSE NOTICE.md README.md
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -149,10 +149,10 @@ jobs:
             throw "this runner builds $built, not $env:TARGET: the archive would not match its name"
           }
           $version = [regex]::Match((Get-Content -Raw Cargo.toml), '(?m)^version = "([^"]*)"').Groups[1].Value
-          $name = "nsh-motion-$version-$env:TARGET"
+          $name = "supermotion-$version-$env:TARGET"
           $stage = Join-Path $env:RUNNER_TEMP $name
           New-Item -ItemType Directory -Force -Path $stage, 'dist' | Out-Null
-          Copy-Item -Path "target/release/$env:EXE" -Destination (Join-Path $stage 'nsh-motion.exe')
+          Copy-Item -Path "target/release/$env:EXE" -Destination (Join-Path $stage 'supermotion.exe')
           Copy-Item -Path 'LICENSE', 'NOTICE.md', 'README.md' -Destination $stage
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "dist/$name.zip"
           $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/$name.zip").Hash.ToLowerInvariant()

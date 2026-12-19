@@ -45,10 +45,10 @@ Local (macOS arm64):
   rather than building Skia; key.txt confirmed the same key.
 
 One local failure, `render::tests::a_painter_treats_a_stopped_pump_as_a_consequence`,
-came from a stale test binary under `target/debug/build/nsh-motion/`;
+came from a stale test binary under `target/debug/build/supermotion/`;
 recompiling the crate made it pass and the full suite is green.
 
-CI (run [48425061154](https://github.com/SuperNSH/motion/actions/runs/48425061154), master `b071672`): green.
+CI (run [48425061154](https://github.com/SuperNSH/supermotion/actions/runs/48425061154), master `b071672`): green.
 format, rust (ubuntu-latest) and rust (macos-latest) all succeeded.
 The Ubuntu log shows `Compiling skia-bindings v0.157.0` finishing in seconds,
 so the prebuilt archive was installed rather than built; clippy took 21 s and

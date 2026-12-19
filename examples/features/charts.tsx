@@ -27,7 +27,7 @@ import {
   Treemap,
   useCurrentFrame,
   VectorField,
-} from "nsh-motion";
+} from "supermotion";
 
 const SCENE = 60;
 const BACKGROUND = "#05070d";

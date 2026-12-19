@@ -194,15 +194,15 @@ export function RuntimeShader(props: RuntimeShaderProps): JSX.Element {
     return { w, h, json: JSON.stringify({ source, uniforms, images }) };
   });
 
-  cleanup(() => send("nsh-motion:runtime-shader-drop", { id: slotId }));
+  cleanup(() => send("supermotion:runtime-shader-drop", { id: slotId }));
   effect(() => {
     const next = payload();
     const key = `${next.w}x${next.h}:${next.json}`;
     if (key !== lastKey) {
       lastKey = key;
       rev += 1;
-      send("nsh-motion:runtime-shader", { id: slotId, shader: next.json });
-      carrier.set(`asset:/.nsh-motion-sksl/${slotId}_${rev}/${next.w}x${next.h}`);
+      send("supermotion:runtime-shader", { id: slotId, shader: next.json });
+      carrier.set(`asset:/.supermotion-sksl/${slotId}_${rev}/${next.w}x${next.h}`);
     }
   });
 

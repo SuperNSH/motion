@@ -2,7 +2,7 @@
 
 `native_studio.tla` is a TLA+ model of the Native NSH Studio editing state: two compositions, at most
 `MaxLayers` layers, undo/redo, a drag "gesture", keyframes, transitions, markers and the transport. Its
-executable mirror is `crates/nsh-motion/tests/studio/state.test.tsx`, which runs the real TypeScript
+executable mirror is `crates/supermotion/tests/studio/state.test.tsx`, which runs the real TypeScript
 reducer (`tsx/native-studio-state.ts`) through a bounded BFS explorer and a seeded random walker and
 checks the same properties after every transition.
 
@@ -153,7 +153,7 @@ the TypeScript checker below, which runs the real reducer.
 ## The executable mirror
 
 ```
-cd crates/nsh-motion/tests/studio && nsh test state.test.tsx
+cd crates/supermotion/tests/studio && nsh test state.test.tsx
 ```
 
 runs its tests: the reducer rules one by one (no-op cases return the same object), the fixture parse,

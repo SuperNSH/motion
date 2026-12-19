@@ -1,4 +1,4 @@
-function Install-NshMotion {
+function Install-SuperMotion {
     $savedErrorAction = $ErrorActionPreference
     $savedProgress = $ProgressPreference
     $savedProtocol = [Net.ServicePointManager]::SecurityProtocol
@@ -16,21 +16,21 @@ function Install-NshMotion {
 
 function Invoke-Install {
     $versionPattern = '\A[0-9][0-9A-Za-z.-]*\z'
-    $noRelease = 'no release has been published yet, so there is no prebuilt nsh-motion to install. Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/motion nsh-motion'
-    $base = 'https://github.com/SuperNSH/motion'
-    if ($env:NSH_MOTION_BASE_URL) { $base = $env:NSH_MOTION_BASE_URL.TrimEnd('/') }
-    $installDir = Join-Path $env:LOCALAPPDATA 'Programs\nsh-motion'
-    if ($env:NSH_MOTION_INSTALL_DIR) { $installDir = $env:NSH_MOTION_INSTALL_DIR }
+    $noRelease = 'no release has been published yet, so there is no prebuilt supermotion to install. Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion'
+    $base = 'https://github.com/SuperNSH/supermotion'
+    if ($env:SUPERMOTION_BASE_URL) { $base = $env:SUPERMOTION_BASE_URL.TrimEnd('/') }
+    $installDir = Join-Path $env:LOCALAPPDATA 'Programs\supermotion'
+    if ($env:SUPERMOTION_INSTALL_DIR) { $installDir = $env:SUPERMOTION_INSTALL_DIR }
 
     $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
     if ($architecture -ne [System.Runtime.InteropServices.Architecture]::X64) {
-        throw "no prebuilt nsh-motion for Windows $architecture (published: Windows on x64). Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/motion nsh-motion"
+        throw "no prebuilt supermotion for Windows $architecture (published: Windows on x64). Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion"
     }
 
-    if ($env:NSH_MOTION_VERSION) {
-        $version = $env:NSH_MOTION_VERSION.TrimStart('v')
+    if ($env:SUPERMOTION_VERSION) {
+        $version = $env:SUPERMOTION_VERSION.TrimStart('v')
         if ($version -notmatch $versionPattern) {
-            throw "'$env:NSH_MOTION_VERSION' is not a release version. Use one that starts with a digit and has only letters, digits, '.' and '-', such as 0.1.0"
+            throw "'$env:SUPERMOTION_VERSION' is not a release version. Use one that starts with a digit and has only letters, digits, '.' and '-', such as 0.1.0"
         }
     } else {
         $request = [System.Net.HttpWebRequest]::Create("$base/releases/latest")
@@ -40,7 +40,7 @@ function Invoke-Install {
         } catch [System.Net.WebException] {
             $failure = $_.Exception.Response
             if ($failure -and [int]$failure.StatusCode -eq 404) { throw $noRelease }
-            throw "could not reach $base/releases/latest: $($_.Exception.Message). Check your connection, or set NSH_MOTION_VERSION to a release such as 0.1.0"
+            throw "could not reach $base/releases/latest: $($_.Exception.Message). Check your connection, or set SUPERMOTION_VERSION to a release such as 0.1.0"
         }
         try {
             $code = [int]$response.StatusCode
@@ -53,10 +53,10 @@ function Invoke-Install {
     }
     $tag = "v$version"
 
-    $archive = "nsh-motion-$version-x86_64-pc-windows-msvc.zip"
+    $archive = "supermotion-$version-x86_64-pc-windows-msvc.zip"
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $work | Out-Null
-    $staged = Join-Path $installDir ".nsh-motion.$PID.tmp"
+    $staged = Join-Path $installDir ".supermotion.$PID.tmp"
     try {
         $archivePath = Join-Path $work $archive
         $url = "$base/releases/download/$tag/$archive"
@@ -65,21 +65,21 @@ function Invoke-Install {
         $line = Get-Content -Path "$archivePath.sha256" -TotalCount 1
         $expected = ([string]$line -split '\s+')[0]
         if ($expected -cnotmatch '\A[0-9a-f]{64}\z') {
-            throw "$archive.sha256 does not hold a 64-character SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/motion/issues"
+            throw "$archive.sha256 does not hold a 64-character SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/supermotion/issues"
         }
         $actual = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
         if ($actual -ne $expected) {
-            throw "the checksum of $archive does not match $archive.sha256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/motion/issues"
+            throw "the checksum of $archive does not match $archive.sha256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/supermotion/issues"
         }
         Expand-Archive -Path $archivePath -DestinationPath $work -Force
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-        Copy-Item -Path (Join-Path $work 'nsh-motion.exe') -Destination $staged -Force
-        Move-Item -Path $staged -Destination (Join-Path $installDir 'nsh-motion.exe') -Force
+        Copy-Item -Path (Join-Path $work 'supermotion.exe') -Destination $staged -Force
+        Move-Item -Path $staged -Destination (Join-Path $installDir 'supermotion.exe') -Force
     } finally {
         Remove-Item -Recurse -Force $work
         if (Test-Path $staged) { Remove-Item -Force $staged }
     }
-    Write-Output "installed $(Join-Path $installDir 'nsh-motion.exe') (nsh-motion $version)"
+    Write-Output "installed $(Join-Path $installDir 'supermotion.exe') (supermotion $version)"
 
     Add-UserPath -Directory $installDir
 
@@ -91,7 +91,7 @@ function Invoke-Install {
     if ($env:NSH -or (Get-Command nsh -ErrorAction SilentlyContinue)) {
         Write-Output 'nsh: found'
     } else {
-        Write-Output 'nsh: not found. Install NSH from https://nsh.dev for nsh-motion preview'
+        Write-Output 'nsh: not found. Install NSH from https://nsh.dev for supermotion preview'
     }
 }
 
@@ -99,7 +99,7 @@ function Get-ReleaseFile([string]$Uri, [string]$Path, [string]$Tag) {
     try {
         Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing
     } catch {
-        throw "could not download $Uri. Check that release $Tag exists (NSH_MOTION_VERSION) and that you are online"
+        throw "could not download $Uri. Check that release $Tag exists (SUPERMOTION_VERSION) and that you are online"
     }
 }
 
@@ -117,7 +117,7 @@ function Add-UserPath([string]$Directory) {
         $key.Close()
     }
     $env:Path = "$env:Path;$wanted"
-    Write-Output "added $wanted to your user PATH; open a new terminal to use nsh-motion"
+    Write-Output "added $wanted to your user PATH; open a new terminal to use supermotion"
 }
 
-Install-NshMotion
+Install-SuperMotion

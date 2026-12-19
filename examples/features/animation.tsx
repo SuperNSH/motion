@@ -25,7 +25,7 @@ import {
   animatePresets,
   type AnimatePreset,
   type SpringConfig,
-} from "nsh-motion";
+} from "supermotion";
 
 const BG = "#0b0f1a";
 const INK = "#e8eef8";

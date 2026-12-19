@@ -22,9 +22,9 @@ audited bytes are at the end.
 |---|---|
 | fmt | exit 0, no output |
 | clippy | exit 0; six Cargo manifest warnings (`unused workspace dependency` for skia-safe, nsh-core, nsh-engine, nsh-testing, nsh-bundler, blake3 — the deps staged for P1-B..E) |
-| test | exit 0: nsh-media 24 unit + 5 integration passed; nsh-motion/nsh-scene/nsh-render 0 tests; doc-tests 0 |
+| test | exit 0: nsh-media 24 unit + 5 integration passed; supermotion/nsh-scene/nsh-render 0 tests; doc-tests 0 |
 
-`just check` exit 0, `just test` exit 0, `cargo run -q -p nsh-motion` prints the usage text and exits 2, all
+`just check` exit 0, `just test` exit 0, `cargo run -q -p supermotion` prints the usage text and exits 2, all
 as `docs/progress/P1-A.md` says.
 
 ### 00:50, current mixed tree (other agents' crates included)

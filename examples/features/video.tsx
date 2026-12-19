@@ -11,7 +11,7 @@ import {
   useCurrentFrame,
   useMediaInfo,
   useVideoConfig,
-} from "nsh-motion";
+} from "supermotion";
 import clip from "./assets/clip.mp4";
 import pulse from "./assets/pulse.gif";
 
@@ -33,7 +33,7 @@ function Header() {
   const enter = () => spring({ frame: frame(), fps, durationInFrames: 34, config: { stiffness: 90, damping: 14 } });
   return (
     <View style={{ position: "absolute", left: 120, top: 80, width: 1680, gap: 16 }}>
-      <Text style={{ color: "#7dd3fc", fontSize: 20, fontWeight: 600, letterSpacing: 7 }}>NSH-MOTION · VIDEO</Text>
+      <Text style={{ color: "#7dd3fc", fontSize: 20, fontWeight: 600, letterSpacing: 7 }}>SUPERMOTION · VIDEO</Text>
       <Text
         style={{
           color: "#f8fafc",

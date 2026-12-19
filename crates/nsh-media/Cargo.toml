@@ -1,6 +1,6 @@
 [package]
 name = "nsh-media"
-description = "Straight RGBA frames, stills, ffmpeg encoding and audio muxing for NSH Motion."
+description = "Straight RGBA frames, stills, ffmpeg encoding and audio muxing for Super Motion."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

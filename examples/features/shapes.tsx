@@ -35,7 +35,7 @@ import {
   Svg,
   Triangle,
   useCurrentFrame,
-} from "nsh-motion";
+} from "supermotion";
 
 const INK = "#f8fafc";
 const MUTED = "#94a3b8";

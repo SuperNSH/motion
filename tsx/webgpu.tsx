@@ -10,7 +10,7 @@ import { isAudioPass } from "./host";
 
 export * from "../nsh-webgpu/tsx/index";
 
-export const WEBGPU_DEVICE_EVENT = "nsh-motion:webgpu-device";
+export const WEBGPU_DEVICE_EVENT = "supermotion:webgpu-device";
 const CANVAS_COMPONENT = "webgpu.canvas";
 const RENDER_ATTACHMENT = 0x10;
 

@@ -19,7 +19,7 @@ import {
   useCurrentFrame,
   VennDiagram,
   WorldMap,
-} from "nsh-motion";
+} from "supermotion";
 
 const INK = "#f4f7fb";
 const MUTED = "#8ea3bb";

@@ -38,7 +38,7 @@ export type VideoProps = Omit<SoundProps, "playbackRate"> & {
 
 export type AnimatedImageProps = Pick<VideoProps, "src" | "style" | "trimStart" | "trimEnd" | "playbackRate" | "loop" | "reverse" | "freezeAt" | "resizeMode">;
 
-const VIDEO_URL = "asset:/.nsh-motion-video/";
+const VIDEO_URL = "asset:/.supermotion-video/";
 const HOLD_MICROS = 10;
 const REVERSE_INSET_SECONDS = 0.0005;
 const TOLERANCE = 1e-9;
@@ -116,7 +116,7 @@ function clipMicros(seconds: number, end: number | undefined): number {
 }
 
 function failRender(message: string): void {
-  send("nsh-motion:cancel-render", { message });
+  send("supermotion:cancel-render", { message });
 }
 
 function loopedWindows(

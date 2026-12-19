@@ -1,6 +1,6 @@
 import { clampFrame, clampMarks, PLAYBACK_RATES } from "./playback";
 
-// why: every limit here is the one crates/nsh-motion/src/studio_edits.rs reads a sidecar with, so Save never writes a file it refuses.
+// why: every limit here is the one crates/supermotion/src/studio_edits.rs reads a sidecar with, so Save never writes a file it refuses.
 export const MAX_LAYERS = 1024;
 export const MAX_UNDO = 100;
 export const MAX_KEYFRAMES = 512;
@@ -2921,7 +2921,7 @@ export function exportStudioTsx(state: StudioState, compName?: string): string {
   });
   const motion = ["AbsoluteFill", "Sequence", ...(usesImage ? ["Img"] : []), ...[...imports].sort()];
   let out = `import { ${usesText ? "Text, View" : "View"} } from "nsh";\n`;
-  out += `import { ${motion.join(", ")} } from "nsh-motion";\n`;
+  out += `import { ${motion.join(", ")} } from "supermotion";\n`;
   if (imports.has("Easing")) {
     out += "\nconst EASE = {\n  linear: Easing.linear,\n  easeIn: Easing.in(Easing.cubic),\n  easeOut: Easing.out(Easing.cubic),\n  easeInOut: Easing.inOut(Easing.cubic),\n  spring: (t: number) => 1 - Math.exp(-6 * t) * Math.cos(2.5 * Math.PI * t),\n};\n";
   }

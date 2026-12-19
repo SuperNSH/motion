@@ -5,7 +5,7 @@ Owner: `t17y` / P2-A. Gates at the bottom; every command there was run.
 
 ## What was built
 
-### `crates/nsh-motion/src/render.rs` — the pipeline
+### `crates/supermotion/src/render.rs` — the pipeline
 
 ```rust
 pub struct RenderJob { entry, composition, output, codec, crf, bitrate, hardware, frames,
@@ -18,8 +18,8 @@ pub struct FrameRange { start, end } // inclusive; FrameRange::new validates
 pub struct Progress { frame, total, painted, deduped } // Progress::done()
 ```
 
-Threads: engine (`nsh-motion-engine`), N painters (`nsh-motion-paint-N`), a frame pump
-(`nsh-motion-pump`), nsh-media's writer and ffmpeg's stderr thread, plus the caller's progress callback.
+Threads: engine (`supermotion-engine`), N painters (`supermotion-paint-N`), a frame pump
+(`supermotion-pump`), nsh-media's writer and ffmpeg's stderr thread, plus the caller's progress callback.
 
 - Engine thread compiles the entry, starts one `Driver` with `SkiaTextEngine::new()` and
   `DriverOptions { track_animations: false }`, selects the composition, applies each batch to one
@@ -60,7 +60,7 @@ and the existing `dev`. Render flags: `-o`, `--composition`, `--codec h264|hevc|
 code and exit 1; clap usage errors exit 2.
 
 `preview` renders an H.264 half-scale MP4 with `Hardware::Auto` (VideoToolbox on macOS) to
-`$TMPDIR/nsh-motion/preview-<pid>.mp4`, opens it with `open`/`xdg-open`/`cmd /C start`, and
+`$TMPDIR/supermotion/preview-<pid>.mp4`, opens it with `open`/`xdg-open`/`cmd /C start`, and
 `--watch` polls the entry's directory (recursive, depth 8, skipping `out`, `target`,
 `node_modules`, `.git`) and re-renders on an mtime/size change.
 
@@ -79,7 +79,7 @@ bar, and a `<Sequence>` lower-third from frame 90. It uses `interpolate`, `sprin
   imported image, gradients, borders, box shadows, transforms, opacity, a Sequence lower-third and
   `<Audio>`. Both assets were generated with ffmpeg (`gradients`, `sine`+`afade`; see the report).
 
-### Tests (`crates/nsh-motion/tests/render.rs`, 12)
+### Tests (`crates/supermotion/tests/render.rs`, 12)
 
 - `renders_every_frame_as_h264_yuv420p` — 10-frame range → ffprobe: h264, 320×180, yuv420p, 10
   decoded frames, 30/1, BT.709, no audio.
@@ -106,18 +106,18 @@ Fixtures: `tests/fixtures/render/{static,animated}.tsx` (320×180; static = 20 f
 
 ## Changes outside my files (for the auditor)
 
-1. `crates/nsh-motion/src/driver.rs` (additive): `PROPS_EVENT`, `Driver::set_props`, and
+1. `crates/supermotion/src/driver.rs` (additive): `PROPS_EVENT`, `Driver::set_props`, and
    `config.assets = Some(Arc::new(DirectoryAssets::new(bundle.asset_root())))`. The last one is what
    makes imported `asset:/` images, fonts and `<Audio>` files resolve headlessly; without it the
    scene gets keys but no bytes. `set_props` is three lines plus a settle.
 2. `tsx/host.ts` + `tsx/index.tsx` (additive): a `propsOverride` signal listening on
-   `nsh-motion:props`, merged over `defaultProps` in `<Composition>`.
+   `supermotion:props`, merged over `defaultProps` in `<Composition>`.
 3. `examples/*/nsh.json` (new): without it the bundler walks up to the repo root's `nsh.json` and
    treats the repository as the app, so `assets/tone.wav` resolved to `<repo>/assets/tone.wav`.
    Each example is its own app.
-4. `crates/nsh-motion/Cargo.toml`: added `clap` (direct version `4`), path deps on `nsh-media`,
+4. `crates/supermotion/Cargo.toml`: added `clap` (direct version `4`), path deps on `nsh-media`,
    `nsh-render`, `nsh-scene`, `blake3`, and `png` as a dev-dependency. No root `Cargo.toml` edits.
-5. `crates/nsh-motion/tests/fixtures/render/*` (new fixtures).
+5. `crates/supermotion/tests/fixtures/render/*` (new fixtures).
 
 I also adopted `Painter::set_asset_root` on every painter and the preloader after `motion-renderfix`
 announced it; it fixed the showcase's `asset:/` image failure.
@@ -135,17 +135,17 @@ was mid-edit):
 
 ## Verification (release binary, this Mac)
 
-Build: `cargo build --release -p nsh-motion` — 2 m 20 s cold (Skia/clap), 40 s incremental; the
+Build: `cargo build --release -p supermotion` — 2 m 20 s cold (Skia/clap), 40 s incremental; the
 binary is 96 MiB with debug info.
 
 Scratch project:
 
 ```
-$ nsh-motion init demo
+$ supermotion init demo
 scaffolded video.tsx, nsh.json, README.md, .gitignore in demo
-next: nsh-motion render video.tsx -o out.mp4
+next: supermotion render video.tsx -o out.mp4
 
-$ cd demo && nsh-motion render video.tsx -o out.mp4
+$ cd demo && supermotion render video.tsx -o out.mp4
 out.mp4 - 150 frames (150 painted, 0 held) in 0.95s (157.5 fps)
 ```
 
@@ -246,9 +246,9 @@ cargo clippy --workspace --all-targets -- -D warnings -> clean
 cargo test --workspace                                -> 157 passed, 0 failed
 ```
 
-Counts: nsh-media 34 unit + 12 integration; nsh-motion 8 unit + 29 driver + 12 render; nsh-render
-2 unit + 17 painter + 6 text engine; nsh-scene 37 unit. `cargo build --release -p nsh-motion`
-finished in 2 m 20 s cold (Skia, clap) and 40 s incremental. `cargo doc -p nsh-motion --no-deps`
+Counts: nsh-media 34 unit + 12 integration; supermotion 8 unit + 29 driver + 12 render; nsh-render
+2 unit + 17 painter + 6 text engine; nsh-scene 37 unit. `cargo build --release -p supermotion`
+finished in 2 m 20 s cold (Skia, clap) and 40 s incremental. `cargo doc -p supermotion --no-deps`
 has no warnings.
 
 Sibling agents (`motion-scene`, `motion-render`, `motion-driver`) were editing their crates while

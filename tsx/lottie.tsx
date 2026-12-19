@@ -62,7 +62,7 @@ let frameListenerInstalled = false;
 function installFrameListener(): void {
   if (frameListenerInstalled) return;
   frameListenerInstalled = true;
-  host.on("nsh-motion:frame", () => {
+  host.on("supermotion:frame", () => {
     if (isAudioPass() || isLive() || DYNAMIC_SLOTS.size === 0) return;
     const frames: Record<string, unknown>[] = [];
     for (const slot of DYNAMIC_SLOTS.values()) {
@@ -72,7 +72,7 @@ function installFrameListener(): void {
         frames.push({ id: slot.id, frame: now });
       }
     }
-    if (frames.length > 0) send("nsh-motion:lottie", { batch: { frames } });
+    if (frames.length > 0) send("supermotion:lottie", { batch: { frames } });
   });
 }
 
@@ -213,7 +213,7 @@ export function Lottie(props: LottieProps): JSX.Element {
     Number.isFinite(info.rate)
       ? { start: info.start, rate: info.rate, trimBefore: info.trimBefore }
       : null;
-  send("nsh-motion:lottie", {
+  send("supermotion:lottie", {
     id: slotId,
     payload,
     frame: initialFrame,
@@ -233,7 +233,7 @@ export function Lottie(props: LottieProps): JSX.Element {
   }
   cleanup(() => {
     DYNAMIC_SLOTS.delete(slotId);
-    send("nsh-motion:lottie-drop", { id: slotId });
+    send("supermotion:lottie-drop", { id: slotId });
   });
-  return <Image src={`asset:/.nsh-motion-lottie/${slotId}_1/${size}`} style={style} />;
+  return <Image src={`asset:/.supermotion-lottie/${slotId}_1/${size}`} style={style} />;
 }

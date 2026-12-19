@@ -249,7 +249,7 @@ impl Painter {
 
     fn header(&mut self, canvas: &Canvas, frame: usize) {
         let title =
-            self.paragraph("NSH Motion · painter spike", 42.0, Color::WHITE, true, 1000.0, TextAlign::Left, true);
+            self.paragraph("Super Motion · painter spike", 42.0, Color::WHITE, true, 1000.0, TextAlign::Left, true);
         title.paint(canvas, (130.0, 48.0));
         let subtitle = self.paragraph(
             &format!("frame {:04} · 1920×1080 · 30 fps", frame),

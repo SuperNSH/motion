@@ -19,7 +19,7 @@ CHAIN_EXIT=0
 * clippy: exit 0, no lint warnings. The only diagnostic is the known benign linker note
   (`__eh_frame section too large`) emitted when the test binaries link, not a clippy warning.
 * test: **168 passed, 0 failed, 0 ignored** — nsh-media unit 34, nsh-media `ffmpeg_pipeline` 12,
-  nsh-motion unit 10, nsh-motion `main` 0, `cli` 4, `driver` 30, `render` 16, nsh-render unit 2,
+  supermotion unit 10, supermotion `main` 0, `cli` 4, `driver` 30, `render` 16, nsh-render unit 2,
   `painter` 17, `text_engine` 6, nsh-scene unit 37, doc-tests 0. Matches `FINAL-fix.md`.
 * `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps`: exit 0.
 
@@ -39,7 +39,7 @@ claim in `FINAL-fix.md`.
 
 ## Release binary checks
 
-`nsh-motion init` in a fresh directory then `render video.tsx -o out.mp4`:
+`supermotion init` in a fresh directory then `render video.tsx -o out.mp4`:
 
 ```
 main 1920x1080 30 fps 150 frames 5.00s
@@ -74,14 +74,14 @@ suite 5x; all passed. `pgrep -fl ffmpeg` was empty after every batch.
 ## Repository state
 
 `git status --short` shows the five files in `diff HEAD` (`crates/nsh-media/src/{lib,writer}.rs`,
-`crates/nsh-motion/src/render.rs`, `docs/progress/FINAL-fix.md`, `tsx/index.tsx`) plus this report,
+`crates/supermotion/src/render.rs`, `docs/progress/FINAL-fix.md`, `tsx/index.tsx`) plus this report,
 untracked. No other working-tree changes were made.
 `git -C /Users/hmziq/frameworks/nsh status --short` is empty (HEAD `340f32387`);
 `/Users/hmziq/nsh/skia` is clean too. Nothing committed.
 
 ## Findings
 
-1. **minor** — `crates/nsh-motion/src/render.rs:35`: the new doc comment says "The engine error a
+1. **minor** — `crates/supermotion/src/render.rs:35`: the new doc comment says "The engine error a
    painter sees when no paint worker is left to take tasks", but the error is created by the
    stepping thread when `work_sender.send` fails (line 573); no painter ever sees it. Behaviour is
    correct. Fix: reword to e.g. "The stepping thread's error when no paint worker is left to take

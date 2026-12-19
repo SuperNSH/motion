@@ -3461,7 +3461,7 @@ mod tests {
         assert_eq!(painter.prefix_hits, hits_before);
         assert_eq!(out_120, paint_fresh(&resized, false));
 
-        registry.register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf")).expect("register font");
+        registry.register(include_bytes!("../../supermotion/tests/fixtures/fonts/Custom.ttf")).expect("register font");
         let font_v0 = animated_scene(&engine, 0, Rgba::BLACK);
         let mut font_v1_a = animated_scene(&engine, 1, Rgba::BLACK);
         font_v1_a.set_fonts(1);

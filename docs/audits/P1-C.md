@@ -6,7 +6,7 @@ Read-only audit on 2026-12-10, 00:57–01:30 PKT. Scope: `crates/nsh-render` (sr
 `docs/progress/P1-C.md`, `docs/evidence/render-basic.png`. `master` has no commits and every file is
 untracked, so "changed" means the working tree. The nsh-render sources were last written 00:42–00:59, before
 I read them; sha256 prefixes are at the end. Other agents were still editing sibling crates while I ran
-(nsh-motion's driver suite grew from 13 to 15 tests between my first and last workspace run), so the
+(supermotion's driver suite grew from 13 to 15 tests between my first and last workspace run), so the
 workspace numbers are a snapshot; the scoped nsh-render gates are the ones this task is about.
 
 ## Gates
@@ -15,7 +15,7 @@ workspace numbers are a snapshot; the scoped nsh-render gates are the ones this 
 |---|---|
 | `cargo fmt --all -- --check` | exit 0, no output |
 | `cargo clippy --workspace --all-targets -- -D warnings` | exit 0; one Cargo manifest warning: `unused workspace dependency nsh-testing` (root `Cargo.toml:18`, the staged dependency P1-A noted; it is a cargo warning, not a rustc lint, so `-D warnings` does not fail) |
-| `cargo test --workspace` | exit 0: nsh-media 34 unit + 12 integration, nsh-motion 2 unit + 15 integration, nsh-render 1 unit + 8 painter + 4 text_engine, nsh-scene 20 unit, 0 doctests — **96 passed, 0 failed** (the 01:01 run had nsh-motion 13, i.e. 94 passed) |
+| `cargo test --workspace` | exit 0: nsh-media 34 unit + 12 integration, supermotion 2 unit + 15 integration, nsh-render 1 unit + 8 painter + 4 text_engine, nsh-scene 20 unit, 0 doctests — **96 passed, 0 failed** (the 01:01 run had supermotion 13, i.e. 94 passed) |
 | `cargo fmt -p nsh-render -- --check` | exit 0 |
 | `cargo clippy -p nsh-render --all-targets -- -D warnings` | exit 0 (same cargo manifest warning) |
 | `cargo test -p nsh-render` | exit 0: 13 passed, 0 failed |

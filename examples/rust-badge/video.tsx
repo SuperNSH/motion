@@ -1,5 +1,5 @@
 import { gpuView, mount } from "nsh";
-import { AbsoluteFill, Composition } from "nsh-motion";
+import { AbsoluteFill, Composition } from "supermotion";
 import { Badge } from "motion-badge/native";
 
 // A GPU view: the `Quad` renderer of this crate draws its box every frame.

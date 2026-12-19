@@ -56,27 +56,27 @@ const currentFrame = signal(0);
 const selected = signal<string | null>(null);
 const driverProps = signal<Record<string, unknown> | null>(null);
 
-host.on("nsh-motion:frame", (value: unknown) => {
+host.on("supermotion:frame", (value: unknown) => {
   currentFrame.set(Number(value));
 });
-host.on("nsh-motion:select", (value: unknown) => {
+host.on("supermotion:select", (value: unknown) => {
   selected.set(String(value));
 });
-host.on("nsh-motion:props", (value: unknown) => {
+host.on("supermotion:props", (value: unknown) => {
   driverProps.set(value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null);
 });
 
 const resolveRequested = signal<string | null>(null);
-host.on("nsh-motion:resolve", (value: unknown) => {
+host.on("supermotion:resolve", (value: unknown) => {
   resolveRequested.set(String(value));
 });
 export const resolveRequest = resolveRequested;
 
 let audioPass = false;
-host.on("nsh-motion:audio-pass", (value: unknown) => {
+host.on("supermotion:audio-pass", (value: unknown) => {
   audioPass = value === true;
 });
-host.on("nsh-motion:audio-sweep", (value: unknown) => {
+host.on("supermotion:audio-sweep", (value: unknown) => {
   if (Array.isArray(value) && value.length === 2) {
     const start = Number(value[0]);
     const end = Number(value[1]);
@@ -149,7 +149,7 @@ let previewView: (() => unknown) | null = null;
 const registry = signal<CompositionEntry[]>([]);
 
 /** The frame rate `--fps` gives a render: the bundle's prelude sets it before any module runs. Undefined otherwise. */
-export const fpsOverride: number | undefined = (globalThis as { __nshMotionFps?: number }).__nshMotionFps;
+export const fpsOverride: number | undefined = (globalThis as { __superMotionFps?: number }).__superMotionFps;
 
 /** Called by preview.ts before the entry runs: from then on compositions register, and nothing is posted to a host. */
 export function enablePreview(): void {
@@ -157,7 +157,7 @@ export function enablePreview(): void {
   live = true;
 }
 
-/** Marks the app as live (the preview, or an app that imports nsh-motion/player): nothing is posted, and `<Video>` shows NSH's own player. */
+/** Marks the app as live (the preview, or an app that imports supermotion/player): nothing is posted, and `<Video>` shows NSH's own player. */
 export function enableLive(): void {
   live = true;
 }
@@ -236,10 +236,10 @@ export function unregisterComposition(entry: CompositionEntry): void {
 }
 
 function isStudio(): boolean {
-  return (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio === true;
+  return (globalThis as { __superMotionStudio?: unknown }).__superMotionStudio === true;
 }
 
-const STUDIO_POST = "nsh-motion:studio";
+const STUDIO_POST = "supermotion:studio";
 
 export function postStudio(data: unknown): void {
   if (!isStudio()) return;

@@ -61,11 +61,11 @@ def resolve_binary(explicit: str | None, repo_root: Path) -> Path:
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit).expanduser())
-    elif os.environ.get("NSH_MOTION_BIN"):
-        candidates.append(Path(os.environ["NSH_MOTION_BIN"]).expanduser())
+    elif os.environ.get("SUPERMOTION_BIN"):
+        candidates.append(Path(os.environ["SUPERMOTION_BIN"]).expanduser())
     else:
-        candidates.append(repo_root / "target" / "release" / "nsh-motion")
-        which = shutil.which("nsh-motion")
+        candidates.append(repo_root / "target" / "release" / "supermotion")
+        which = shutil.which("supermotion")
         if which:
             candidates.append(Path(which))
 
@@ -74,8 +74,8 @@ def resolve_binary(explicit: str | None, repo_root: Path) -> Path:
             return candidate.resolve()
 
     raise FileNotFoundError(
-        "could not find executable nsh-motion binary; build it with "
-        "`cargo build --release -p nsh-motion` or pass `--bin PATH`"
+        "could not find executable supermotion binary; build it with "
+        "`cargo build --release -p supermotion` or pass `--bin PATH`"
     )
 
 
@@ -140,7 +140,7 @@ def collect_machine_info(binary: Path) -> dict[str, Any]:
         "ram_gb": round(ram_bytes / (1024**3), 1) if ram_bytes else None,
         "python": platform.python_version(),
         "binary": str(binary),
-        "nsh_motion_version": motion_ver.splitlines()[0] if motion_ver else None,
+        "supermotion_version": motion_ver.splitlines()[0] if motion_ver else None,
         "ffmpeg_version": ffmpeg_ver.splitlines()[0] if ffmpeg_ver else None,
     }
 
@@ -505,7 +505,7 @@ def detect_competitors(compare_dir: Path | None, selected_scenes: list[SceneSpec
             )
             continue
         scene_results: list[dict[str, Any]] = []
-        with tempfile.TemporaryDirectory(prefix=f"nsh-motion-cmp-{tool}-") as tmp:
+        with tempfile.TemporaryDirectory(prefix=f"supermotion-cmp-{tool}-") as tmp:
             tmp_path = Path(tmp)
             for scene in selected_scenes:
                 cmd = build_competitor_command(tool, exe, tool_dir, scene, tmp_path / f"{scene.name}.mp4")
@@ -584,11 +584,11 @@ def format_markdown(report: dict[str, Any]) -> str:
     m = report["machine"]
     caps = report["capabilities"]
     lines: list[str] = [
-        "# nsh-motion benchmark report",
+        "# supermotion benchmark report",
         "",
         f"- Machine: `{m['os']} {m['arch']}`, `{m['cpu']}`, `{m['cores']}` cores"
         + (f", `{m['ram_gb']} GB` RAM" if m["ram_gb"] is not None else ""),
-        f"- Binary: `{m['nsh_motion_version'] or m['binary']}`",
+        f"- Binary: `{m['supermotion_version'] or m['binary']}`",
         f"- FFmpeg: `{m['ffmpeg_version'] or 'not found'}`",
         f"- Capabilities: timings=`{caps['timings']}`, null_encoder=`{caps['null_encoder']}`, cache=`{caps['cache']}`",
         f"- Config: warmup=`{report['config']['warmup']}`, runs=`{report['config']['runs']}`, "
@@ -686,8 +686,8 @@ def renderer_list(text: str) -> list[str]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run reproducible nsh-motion benchmarks.")
-    parser.add_argument("--bin", help="Path to nsh-motion release binary.")
+    parser = argparse.ArgumentParser(description="Run reproducible supermotion benchmarks.")
+    parser.add_argument("--bin", help="Path to supermotion release binary.")
     parser.add_argument(
         "--scenes",
         help=f"Comma-separated scenes to run (available: {', '.join(s.name for s in SCENES)}).",
@@ -763,7 +763,7 @@ def main(argv: list[str] | None = None) -> int:
     checks_ok = True
     run_parity = not args.skip_parity and "cpu" in args.renderer and "gpu" in args.renderer
     try:
-        with tempfile.TemporaryDirectory(prefix="nsh-motion-bench-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="supermotion-bench-") as tmp:
             tmp_path = Path(tmp)
             for scene in selected_scenes:
                 for renderer in args.renderer:

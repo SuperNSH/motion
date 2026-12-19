@@ -5,7 +5,7 @@
 **Target Repositories (verified on `master`):**
 - `SuperNSH/skia` (`/Users/hmziq/nsh/skia` @ `527e789`) — `nsh-skia` v0.2.0, vendored `nsh-skia-safe` `=0.158.0` (Skia m158.4)
 - `SuperNSH/webgpu` (`/Users/hmziq/nsh/webgpu` @ `29d021d`) — `nsh-webgpu` v0.2.0, `wgpu` `29.0.4`
-- `SuperNSH/motion` (`/Users/hmziq/nsh/motion` @ `484c195`) — `nsh-motion` v0.1.0, `skia-safe` `=0.157.0`, `wgpu` `29.0.4`, `nsh-gpu` `=0.9.0`
+- `SuperNSH/supermotion` (`/Users/hmziq/nsh/motion` @ `484c195`) — `supermotion` v0.1.0, `skia-safe` `=0.157.0`, `wgpu` `29.0.4`, `nsh-gpu` `=0.9.0`
 
 ---
 
@@ -13,7 +13,7 @@
 
 ### 1.1 Current Verified M3 Max Baselines
 
-On Apple M3 Max (16 cores: 12P+4E, 128 GB RAM, macOS), `nsh-motion` currently renders all 2D compositions with CPU Skia across `min(8, cores)` painter threads (`crates/nsh-render/src/painter.rs`), runs WGSL shaders and `nsh-gpu` views on isolated `wgpu` devices with full synchronous CPU readbacks (`crates/nsh-render/src/gpu.rs`, `gpu_view.rs`), software-rasterizes 3D scenes on CPU (`crates/nsh-motion-3d/src/render.rs`), and drops `<Canvas>` from `nsh-webgpu` (`crates/nsh-scene/src/tree.rs:1097`).
+On Apple M3 Max (16 cores: 12P+4E, 128 GB RAM, macOS), `supermotion` currently renders all 2D compositions with CPU Skia across `min(8, cores)` painter threads (`crates/nsh-render/src/painter.rs`), runs WGSL shaders and `nsh-gpu` views on isolated `wgpu` devices with full synchronous CPU readbacks (`crates/nsh-render/src/gpu.rs`, `gpu_view.rs`), software-rasterizes 3D scenes on CPU (`crates/supermotion-3d/src/render.rs`), and drops `<Canvas>` from `nsh-webgpu` (`crates/nsh-scene/src/tree.rs:1097`).
 
 #### `bench/run.py` Scene Baselines (M3 Max)
 
@@ -28,9 +28,9 @@ On Apple M3 Max (16 cores: 12P+4E, 128 GB RAM, macOS), `nsh-motion` currently re
 #### Historical & Spike Reference Baselines (Verified in Repo Docs)
 
 - **600-frame 1080p30 comparison (`README.md:38-44`):**
-  - Moving boxes + title: `nsh-motion` **1.1 s** vs Remotion 4 **11.8 s** (10.7× faster).
-  - Kinetic type: `nsh-motion` **2.2 s** vs Remotion 4 **7.1 s** (3.2× faster).
-  - 3D scene with shadows (`nsh-motion-3d` CPU rasterizer): **~50 FPS**.
+  - Moving boxes + title: `supermotion` **1.1 s** vs Remotion 4 **11.8 s** (10.7× faster).
+  - Kinetic type: `supermotion` **2.2 s** vs Remotion 4 **7.1 s** (3.2× faster).
+  - 3D scene with shadows (`supermotion-3d` CPU rasterizer): **~50 FPS**.
 - **Engine & Painter Spike Baselines (`docs/spikes/G1.md`, `docs/spikes/G2.md`):**
   - `LocalEngine` + `Animator` (`G1.md:449-450`): **0.008 ms/frame** (native `Animated`), **0.218 ms/frame** (20-card JS frame signal).
   - CPU Skia 1080p 20-card raster (`G2.md:115-120`): **10.7–11.2 ms** p50 paint + **1.37 ms** unpremul readback (**12.5–12.9 ms** total).
@@ -48,10 +48,10 @@ On Apple M3 Max (16 cores: 12P+4E, 128 GB RAM, macOS), `nsh-motion` currently re
 | `blur16` (1080p, 90f × 16 samples) | **60.98 s (1.5 FPS)** | **< 2.5 s (> 35 FPS)** | Skia Ganesh GPU `SaveLayerFilter` blurs + GPU sub-frame accumulation shader |
 | `4k` (3840×2160, 60f) | **80.6 FPS** | **180+ FPS** | Skia Ganesh Metal directly into `IOSurface`-backed `CVPixelBuffer` → `AVAssetWriter` (zero CPU readback/swizzle) |
 | `simple` / `kinetic` / `hold` | 215.7 / 181.7 / 315.7 FPS | **≥ baseline** (auto stays CPU where optimal; zero regression) | `--renderer auto` heuristic keeps lightweight 2D/text scenes on CPU or zero-copy VT |
-| `<Scene3D>` (`nsh-motion-3d`) | ~50 FPS (CPU software raster) | **100+ FPS** (1080p MSAA 4× + shadows) | `wgpu 30` PBR + shadow-map backend + zero-copy `BackendTexture` handoff to Skia Ganesh |
+| `<Scene3D>` (`supermotion-3d`) | ~50 FPS (CPU software raster) | **100+ FPS** (1080p MSAA 4× + shadows) | `wgpu 30` PBR + shadow-map backend + zero-copy `BackendTexture` handoff to Skia Ganesh |
 | `nsh-webgpu` draw loops | 3× `BTreeMap` locks + JSON parse/call + per-frame `thread::spawn` + staging alloc | **Zero-overhead draw loops** (< 5% Rust FFI overhead over raw `wgpu`) | Typed slot tables, direct `JsonValue` visitors, pooled staging buffers, synchronous `PollType::Wait` |
 | `nsh-skia` GPU Views | macOS Metal + Linux GL only; iOS/Android/Windows fall back to CPU `read_pixels` | **GPU views on all 5 OSes** (macOS/iOS Metal, Linux GL/Vulkan, Android/Windows Vulkan) | Dedicated `ios.rs`/`android.rs`/`windows.rs` views + Linux `OnceLock` GL + Metal `framebufferOnly` & merged CB |
-| `nsh-webgpu` `<Canvas>` in `nsh-motion` | Silently dropped (`MountItem::Component` → `drop_item`) | **Full headless WebGPU compositing** (zero-copy in `--renderer gpu`) | `MountItem::Component { name: "webgpu.canvas" }` wired into `Stepper::step` |
+| `nsh-webgpu` `<Canvas>` in `supermotion` | Silently dropped (`MountItem::Component` → `drop_item`) | **Full headless WebGPU compositing** (zero-copy in `--renderer gpu`) | `MountItem::Component { name: "webgpu.canvas" }` wired into `Stepper::step` |
 
 ---
 
@@ -59,9 +59,9 @@ On Apple M3 Max (16 cores: 12P+4E, 128 GB RAM, macOS), `nsh-motion` currently re
 
 ### 2.1 Single Native GPU Device Per Platform
 
-Today, `nsh-motion` opens **two separate `wgpu` devices** (`crates/nsh-render/src/gpu.rs:224` `OnceLock` for `<Shader>`, `crates/nsh-render/src/gpu_view.rs:48` `ViewsDevice` for `nsh-gpu`), **zero** GPU contexts for Skia (`Painter` uses `raster_n32_premul`), **zero** GPU contexts for `nsh-motion-3d`, and cannot import `nsh-webgpu` textures.
+Today, `supermotion` opens **two separate `wgpu` devices** (`crates/nsh-render/src/gpu.rs:224` `OnceLock` for `<Shader>`, `crates/nsh-render/src/gpu_view.rs:48` `ViewsDevice` for `nsh-gpu`), **zero** GPU contexts for Skia (`Painter` uses `raster_n32_premul`), **zero** GPU contexts for `supermotion-3d`, and cannot import `nsh-webgpu` textures.
 
-In the target architecture, **one shared native GPU device and command queue** is initialized per render job (or per runtime host) and shared across `wgpu 30`, Skia Ganesh (`DirectContext`), `nsh-webgpu`, `nsh-motion-3d`, and the hardware video encoder:
+In the target architecture, **one shared native GPU device and command queue** is initialized per render job (or per runtime host) and shared across `wgpu 30`, Skia Ganesh (`DirectContext`), `nsh-webgpu`, `supermotion-3d`, and the hardware video encoder:
 
 | Platform | Native GPU API | Shared Handles (`wgpu` 30 HAL ↔ Skia Ganesh) | Zero-Copy Video Surface / Interop |
 |---|---|---|---|
@@ -81,13 +81,13 @@ In the target architecture, **one shared native GPU device and command queue** i
 ```mermaid
 flowchart LR
     subgraph Authoring["TSX Authoring (QuickJS)"]
-        M["nsh-motion<br/>(Composition, Layer, Scene3D)"]
+        M["supermotion<br/>(Composition, Layer, Scene3D)"]
         W["nsh-webgpu<br/>(Canvas, GPUDevice, WGSL)"]
         S["nsh-skia<br/>(Canvas, Picture, RuntimeEffect)"]
     end
 
     subgraph Engine["Engine Thread (Deterministic Clock k/fps)"]
-        DRV["nsh-motion::Driver<br/>LocalEngine + SkiaTextEngine"]
+        DRV["supermotion::Driver<br/>LocalEngine + SkiaTextEngine"]
         STP["Stepper::step(frame)<br/>Scene::apply → tick → display_list"]
         RES["Resolvers:<br/>VideoFrames · ThreeScenes · WebGpuFrames · GpuFrames"]
     end
@@ -149,7 +149,7 @@ sequenceDiagram
 
 ## 3. Phase 1 — Dependency & Crate Alignment (`wgpu 30.0`, `skia-safe 0.158.0`, Headless Features)
 
-### 3.1 Upgrading `wgpu` 29 → 30.0 Across `nsh-webgpu` and `nsh-motion`
+### 3.1 Upgrading `wgpu` 29 → 30.0 Across `nsh-webgpu` and `supermotion`
 
 #### 3.1.1 Exact Breaking Changes in `SuperNSH/webgpu` (`nsh-webgpu`)
 
@@ -163,13 +163,13 @@ sequenceDiagram
 | `webgpu/src/instance.rs:54-59` | `RequestAdapterOptions { power_preference, force_fallback_adapter, compatible_surface: None }` | Add `apply_limit_buckets: false` (or `..Default::default()`) as required by `wgpu 30`'s `RequestAdapterOptions` struct. Verify `InstanceDescriptor` constructors (`new_without_display_handle_from_env` / `new_without_display_handle`). |
 | `webgpu/src/api/features.rs:31-42, 76-88` | `wgpu_feature` parses `SPEC_NAMES` against `wgpu::Features::all_webgpu_mask()`. Test `every_webgpu_feature_of_wgpu_has_a_spec_name` asserts 1:1 mapping (skipping `IMMEDIATES`). | Audit `wgpu 30`'s `Features::all_webgpu_mask()` additions (e.g., `TEXTURE_COMPRESSION_BC_SLICED_3D`, `TEXTURE_COMPRESSION_ASTC_SLICED_3D`, `FLOAT32_BLENDABLE`, `DUAL_SOURCE_BLENDING`, `CLIP_DISTANCES`, `PRIMITIVE_INDEX`, `SUBGROUP`, `TEXTURE_FORMAT_16BIT_NORM`, etc.) so `wgpu_feature` and `SPEC_NAMES` stay 100% synchronized. Also audit Naga `@interpolate(flat)` / `@interpolate(flat, either)` WGSL test shaders in `webgpu/tests/`. |
 
-#### 3.1.2 Coordinating `nsh-gpu =0.9.0` (Pins `wgpu 29`) in `SuperNSH/motion`
+#### 3.1.2 Coordinating `nsh-gpu =0.9.0` (Pins `wgpu 29`) in `SuperNSH/supermotion`
 
-`motion/Cargo.toml:21` pins `nsh-gpu = "=0.9.0"`, which in `motion/Cargo.lock:2826-2834` depends on `wgpu 29`. Meanwhile `nsh-render/src/gpu.rs`, `nsh-webgpu`, and the new `nsh-motion-3d` GPU backend will use `wgpu 30`.
+`motion/Cargo.toml:21` pins `nsh-gpu = "=0.9.0"`, which in `motion/Cargo.lock:2826-2834` depends on `wgpu 29`. Meanwhile `nsh-render/src/gpu.rs`, `nsh-webgpu`, and the new `supermotion-3d` GPU backend will use `wgpu 30`.
 
 - **Option 1 (Recommended — Upstream / Patch Bump `nsh-gpu` to `wgpu 30`):**
   - Bump `nsh-gpu` to `wgpu = "30"` in `SuperNSH/nsh` (releasing `nsh-gpu 0.9.1` or `0.10.0`, or using `[patch.crates-io]` during local integration).
-  - **Pros:** Enables **one unified `wgpu::Device` & `wgpu::Queue`** shared across `Gpu` (shaders), `ViewsDevice` (`nsh-gpu`), `nsh-webgpu`, `nsh-motion-3d`, and Skia Ganesh (`gpu_context.rs`), allowing zero-copy `wgpu::Texture` → Skia `BackendTexture` for `<GpuView>` as well as `<Shader>` and `<WebGPUCanvas>`. Eliminates duplicate `wgpu-core`/`naga` binary size (~6 MB savings).
+  - **Pros:** Enables **one unified `wgpu::Device` & `wgpu::Queue`** shared across `Gpu` (shaders), `ViewsDevice` (`nsh-gpu`), `nsh-webgpu`, `supermotion-3d`, and Skia Ganesh (`gpu_context.rs`), allowing zero-copy `wgpu::Texture` → Skia `BackendTexture` for `<GpuView>` as well as `<Shader>` and `<WebGPUCanvas>`. Eliminates duplicate `wgpu-core`/`naga` binary size (~6 MB savings).
   - **Cons:** Requires bumping the `nsh-gpu` crate version in `SuperNSH/nsh` (only `nsh-gpu` itself; `nsh-core`/`nsh-engine`/`nsh-js` do not re-export `wgpu`).
 - **Option 2 (Short-Term Fallback — Isolate `gpu_view.rs` onto `nsh_gpu::wgpu`):**
   - Keep `nsh-gpu = "=0.9.0"` untouched; rename `nsh-render`'s `wgpu` dependency to `wgpu = { version = "30", ... }` and import `use nsh_gpu::wgpu as wgpu29;` inside `crates/nsh-render/src/gpu_view.rs` only. Note `nsh-render/src/gpu_view.rs:18` currently calls `crate::gpu::open_device`, so `gpu_view.rs` would keep a minimal 40-line `open_device_v29` helper until `nsh-gpu` bumps.
@@ -177,7 +177,7 @@ sequenceDiagram
   - **Cons:** `GpuViews` continues CPU readback (`gpu_view.rs:281-325`) instead of sharing the `wgpu 30` device, and binary links both `wgpu 29` and `wgpu 30`.
 - **Decision:** Implement **Option 2 as a 1-day transitional bridge** if `nsh-gpu` 0.9.1 is not yet published, then flip to **Option 1** so all GPU modules share the single `wgpu 30` device.
 
-### 3.2 Aligning `nsh-motion` onto `nsh-skia-safe 0.158.0`
+### 3.2 Aligning `supermotion` onto `nsh-skia-safe 0.158.0`
 
 - **Current State:** `motion/Cargo.toml:15` pins `skia-safe = { version = "=0.157.0", features = ["textlayout", "svg", "webp"] }`, plus `crates/nsh-render/Cargo.toml:25-26` adds `features = ["ganesh", "vulkan"]` on Linux/Windows because rust-skia publishes no CPU-only prebuilt for those targets.
 - **Upgrade Plan:**
@@ -185,12 +185,12 @@ sequenceDiagram
   2. Platform features in `crates/nsh-render/Cargo.toml`:
      - `macos` / `ios`: `features = ["ganesh", "metal"]` (verified prebuilt key in `G2.md:69`: `ganesh-jpegd-jpege-metal-pdf-svg-textlayout-webpd-webpe` downloads in ~19–36 s!).
      - `linux` / `windows`: `features = ["ganesh", "vulkan"]` (verified prebuilt key in `nsh-render/Cargo.toml:23-26`).
-  3. **Linux HarfBuzz / libwebp Symbol Collision Guard:** Using `nsh-skia-safe` (`vendor/skia-bindings/build_support/private_symbols.rs` from `SuperNSH/skia`) guarantees that if `nsh-motion` or an NSH runner app links both `nsh-skia` and `nsh-render` alongside `nsh-platform-linux`, there is only **one** `links = "skia"` crate and HarfBuzz symbols (`hb_ot_metrics_get_position`, etc.) do not collide (`skia/docs/architecture.md:23`).
+  3. **Linux HarfBuzz / libwebp Symbol Collision Guard:** Using `nsh-skia-safe` (`vendor/skia-bindings/build_support/private_symbols.rs` from `SuperNSH/skia`) guarantees that if `supermotion` or an NSH runner app links both `nsh-skia` and `nsh-render` alongside `nsh-platform-linux`, there is only **one** `links = "skia"` crate and HarfBuzz symbols (`hb_ot_metrics_get_position`, etc.) do not collide (`skia/docs/architecture.md:23`).
   4. **Graphite + Dawn (`skia-wgpu`) Evaluation:** Keep `graphite` disabled in production for Phase 1–4. Add an isolated spike/feature gate in `nsh-skia` (`graphite-eval`) to benchmark Graphite+Metal vs Ganesh+Metal on `blur16` once m158 Graphite stability is verified.
 
 ### 3.3 Headless Feature Gating in `nsh-webgpu`
 
-Currently, `webgpu/Cargo.toml:66-86` unconditionally pulls in `nsh-platform-{macos,ios,linux,windows,android}`, `objc2-app-kit`, `objc2-ui-kit`, and `windows` `Win32_Graphics_DirectComposition` on every build. Linking `nsh-webgpu` into headless `nsh-motion` today would pull GTK4, AppKit, UIKit, and DirectComposition into a CLI video renderer.
+Currently, `webgpu/Cargo.toml:66-86` unconditionally pulls in `nsh-platform-{macos,ios,linux,windows,android}`, `objc2-app-kit`, `objc2-ui-kit`, and `windows` `Win32_Graphics_DirectComposition` on every build. Linking `nsh-webgpu` into headless `supermotion` today would pull GTK4, AppKit, UIKit, and DirectComposition into a CLI video renderer.
 
 - **Cargo Feature Design (`webgpu/Cargo.toml`):**
   ```toml
@@ -215,7 +215,7 @@ Currently, `webgpu/Cargo.toml:66-86` unconditionally pulls in `nsh-platform-{mac
   2. `src/surface/entries.rs:1-12`: Gate platform re-exports behind `#[cfg(feature = "surfaces")]`.
   3. `src/api/canvas_context.rs:429-430`: Wrap `#[cfg(all(windows, feature = "surfaces"))] crate::surface::windows::buffer_size(...)`.
   4. `src/lib.rs`: `#[native_module("nsh-webgpu/native")]` continues registering `WgpuCanvasContext` and `WgpuOffscreenCanvas`; when `surfaces` is off, `views::get(context)` always returns `None`, so `canvas_context::current_texture` routes directly to `Source::Offscreen` (`canvas_context.rs:907-916`) with zero window-system dependencies!
-- **Consumer in `SuperNSH/motion`:** `crates/nsh-motion/Cargo.toml` & `crates/nsh-render/Cargo.toml` depend on `nsh-webgpu = { version = "0.2.0", default-features = false }`.
+- **Consumer in `SuperNSH/supermotion`:** `crates/supermotion/Cargo.toml` & `crates/nsh-render/Cargo.toml` depend on `nsh-webgpu = { version = "0.2.0", default-features = false }`.
 
 ---
 
@@ -356,7 +356,7 @@ makeTextureImage(): SkImage;
    - Currently every offscreen presented frame (including Linux `<Canvas>`!) spawns a brand-new OS thread (`std::thread::spawn(run)`), which calls `pump::watch` (100 µs–4 ms polling backoff in `pump.rs:13-19`!).
    - **Fix:**
      - Keep a single persistent bounded readback worker thread per `offscreen` context (or a global 2-thread readback pool) instead of `std::thread::spawn` per frame.
-     - Use **`device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None })`** directly on the readback worker (or in synchronous headless `nsh-motion` mode, `read_texture_sync` directly on the caller thread!), **eliminating the 100µs–4ms `pump` polling latency** completely while keeping `pump::watch` only for async JS `mapAsync` / `onSubmittedWorkDone` calls!
+     - Use **`device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None })`** directly on the readback worker (or in synchronous headless `supermotion` mode, `read_texture_sync` directly on the caller thread!), **eliminating the 100µs–4ms `pump` polling latency** completely while keeping `pump::watch` only for async JS `mapAsync` / `onSubmittedWorkDone` calls!
 
 ### 5.4 Zero-Allocation Staging Buffers, Readbacks & Shared Dummy Buffer
 
@@ -369,7 +369,7 @@ makeTextureImage(): SkImage;
 
 ### 5.5 Rust HAL Interop API (`DeviceEntry`, `TextureEntry`) & Linux GTK4 DMA-BUF Upgrade
 
-Expose a clean Rust-only `pub mod interop` (gated `#[cfg(not(target_arch = "wasm32"))]`) in `nsh-webgpu` so `nsh-motion` and `nsh-skia` can share devices and import/export GPU textures without CPU copies:
+Expose a clean Rust-only `pub mod interop` (gated `#[cfg(not(target_arch = "wasm32"))]`) in `nsh-webgpu` so `supermotion` and `nsh-skia` can share devices and import/export GPU textures without CPU copies:
 
 ```rust
 // nsh-webgpu/src/interop.rs (proposed public Rust API)
@@ -386,7 +386,7 @@ pub fn register_external_device(device: wgpu::Device, queue: wgpu::Queue, adapte
 /// Access the underlying wgpu::Device + wgpu::Queue + HAL handles for an existing nsh-webgpu Device Id.
 pub fn device_info(device_id: Id) -> Result<HalDeviceInfo, NativeError>;
 
-/// Inspect an nsh-webgpu Texture Id (used by nsh-motion & nsh-skia to wrap into Skia GrBackendTexture).
+/// Inspect an nsh-webgpu Texture Id (used by supermotion & nsh-skia to wrap into Skia GrBackendTexture).
 pub fn texture_handle(texture_id: Id) -> Result<(Id, wgpu::Texture), NativeError>;
 
 /// Wrap a platform-native GPU texture (IOSurface on macOS, DMA-BUF fd on Linux, DX12 shared HANDLE on Windows)
@@ -405,7 +405,7 @@ pub fn import_dx12_shared_handle(device_id: Id, handle: isize, desc: &wgpu::Text
 
 ---
 
-## 6. Phase 4 — `SuperNSH/motion` GPU Painter (`--renderer gpu`), Zero-Copy Encoding & Shared Skia+WebGPU Compositing
+## 6. Phase 4 — `SuperNSH/supermotion` GPU Painter (`--renderer gpu`), Zero-Copy Encoding & Shared Skia+WebGPU Compositing
 
 ### 6.1 Shared GPU Device Context (`crates/nsh-render/src/gpu_context.rs`)
 
@@ -443,8 +443,8 @@ pub struct SharedGpuContext {
 ### 6.2 Skia Ganesh GPU Painter (`--renderer cpu|gpu|auto`, `crates/nsh-render/src/gpu_lane.rs` + `painter.rs`)
 
 #### CLI & Config Additions
-- `crates/nsh-motion/src/cli.rs`: Add `--renderer <auto|cpu|gpu>` (`RendererMode` enum, default `Auto`) to `RenderArgs`, `StillArgs`, `FramesArgs`, `StripArgs`, `BenchArgs`, and `PreviewArgs` (`--exact`).
-- `crates/nsh-motion/src/render.rs`: Resolve `RendererMode::Auto` right after `Stepper::start` inspects the initial display list / composition metadata (and upgrade dynamically if a later frame mounts a trigger item before the first frame paints, or inspect `bundle` + `meta` statically).
+- `crates/supermotion/src/cli.rs`: Add `--renderer <auto|cpu|gpu>` (`RendererMode` enum, default `Auto`) to `RenderArgs`, `StillArgs`, `FramesArgs`, `StripArgs`, `BenchArgs`, and `PreviewArgs` (`--exact`).
+- `crates/supermotion/src/render.rs`: Resolve `RendererMode::Auto` right after `Stepper::start` inspects the initial display list / composition metadata (and upgrade dynamically if a later frame mounts a trigger item before the first frame paints, or inspect `bundle` + `meta` statically).
 
 #### `--renderer auto` Selection Heuristic
 
@@ -464,12 +464,12 @@ fn should_use_gpu(
     let is_4k_or_larger = pixels >= (3840.0 * 2160.0) * 0.9;
     let heavy_motion_blur = samples >= 4;
     let has_gpu_bundle_module = bundle.code().contains("webgpu.canvas")
-        || bundle.code().contains("nsh-motion-3d")
-        || bundle.code().contains("nsh-motion-gpu");
+        || bundle.code().contains("supermotion-3d")
+        || bundle.code().contains("supermotion-gpu");
     is_4k_or_larger || heavy_motion_blur || has_gpu_bundle_module || list_has_gpu_triggers(initial_list)
 }
 ```
-*(Exact `list_has_gpu_triggers` check inspects `DisplayList` items recursively for `DisplayItem::SaveLayerFilter`, `DisplayItem::BackdropFilter`, `DisplayItem::SaveLayerShader`, `DisplayItem::ShaderFill`, `BoxShadow` with `blur > 8.0`, or image keys prefixed with `asset:/.nsh-motion-3d/`, `asset:/.nsh-motion-webgpu/`, or `asset:/.nsh-motion-gpu/`.)*
+*(Exact `list_has_gpu_triggers` check inspects `DisplayList` items recursively for `DisplayItem::SaveLayerFilter`, `DisplayItem::BackdropFilter`, `DisplayItem::SaveLayerShader`, `DisplayItem::ShaderFill`, `BoxShadow` with `blur > 8.0`, or image keys prefixed with `asset:/.supermotion-3d/`, `asset:/.supermotion-webgpu/`, or `asset:/.supermotion-gpu/`.)*
 
 #### Architecture of `GpuPainter` & `gpu_lane.rs`
 
@@ -482,7 +482,7 @@ fn should_use_gpu(
    - `Painter::snapshot` (`ShaderBackdrop` in `painter.rs:635-662`): Instead of `canvas.read_pixels` into a CPU `Vec<u8>`, call `surface.image_snapshot()` / `make_temporary_surface` on GPU and copy/crop the `SkImage` rectangle directly on GPU → wrap its underlying `BackendTexture` for `wgpu` `<Shader>` input!
    - `Painter::prefix_cache` (`PrefixSnapshot` in `painter.rs:66, 338`): On a GPU `render_target` surface, `surface.image_snapshot()` is a **VRAM texture snapshot**; restoring via `canvas.draw_image(&cached.image, (0.0, 0.0), BlendMode::Src)` executes a single GPU textured quad blit!
 3. **GPU Motion-Blur Sub-Frame Accumulation (`blur16` Fix: 60.98 s → < 2.5 s):**
-   - **Current Bottleneck (`crates/nsh-motion/src/render.rs:2121-2204`):** `blend()` paints 16 sub-frames on CPU (`painter.paint`), reads back 16 × 8.29 MB buffers, and loops over every pixel on CPU (`accumulate_opaque` / `accumulate_general` using `SRGB_TO_LINEAR` LUTs + `resolve` with `LINEAR_TO_SRGB`). For `blur16.tsx`, 90 frames × 16 sub-frames = **1,440 full 1080p CPU blur passes + 1,440 linear-light pixel loops = 60.98 s**.
+   - **Current Bottleneck (`crates/supermotion/src/render.rs:2121-2204`):** `blend()` paints 16 sub-frames on CPU (`painter.paint`), reads back 16 × 8.29 MB buffers, and loops over every pixel on CPU (`accumulate_opaque` / `accumulate_general` using `SRGB_TO_LINEAR` LUTs + `resolve` with `LINEAR_TO_SRGB`). For `blur16.tsx`, 90 frames × 16 sub-frames = **1,440 full 1080p CPU blur passes + 1,440 linear-light pixel loops = 60.98 s**.
    - **GPU Solution:**
      - Allocate an **`RGBA16F`** (`ColorType::RGBAF16`) linear-light accumulation `render_target` surface on GPU (`DirectContext`).
      - Paint each distinct sub-frame `(list, weight)` into a GPU `RGBA8888` (or sRGB-decoded) `render_target` once.
@@ -531,36 +531,36 @@ With `--renderer gpu` on macOS:
    - **Linux (`crates/nsh-media/src/gstreamer.rs`):** Add a GStreamer `appsrc` / `fdsrc` DMA-BUF path or `vaapipostproc` pipeline (`video/x-raw(memory:DMABuf),format=RGBA` → `vaapih264enc` / `vah264enc`) using `VK_KHR_external_memory_fd` exported from the Skia/wgpu Vulkan render target.
    - **Windows (`crates/nsh-media/src/windows.rs`):** Enable `MF_SINK_WRITER_D3D_MANAGER` (`IMFDXGIDeviceManager` bound to `ID3D11Device`), open the shared DX12/Vulkan `HANDLE` via `ID3D11Device1::OpenSharedResource1`, and wrap with `MFCreateDXGISurfaceBuffer` → `IMFSample` so Media Foundation's hardware MFT encodes directly from VRAM (`NV12` conversion on GPU via `ID3D11VideoProcessor`!).
 
-### 6.4 Headless `nsh-webgpu` `<Canvas>` in `nsh-motion`
+### 6.4 Headless `nsh-webgpu` `<Canvas>` in `supermotion`
 
 1. **`nsh-scene` (`crates/nsh-scene/src/tree.rs:1094-1097` & `display.rs`):**
    - Today `MountItem::Component { id, name }` calls `self.drop_item(item)` (`tree.rs:1097`).
    - Recognize `name == "webgpu.canvas"` in `Scene::apply`:
      - Track `WebGpuView { context_id: Option<u32>, bounds }` on the node (`MountItem::ComponentProps` reads `"contextId"`).
-     - In `Scene::display_list()`, emit a `DisplayItem::Image(ImageItem { key: format!("asset:/.nsh-motion-webgpu/{context_id}"), rect, radii, fit: ImageFit::Stretch, ... })` (just like `GPU_VIEW_PREFIX` in `tree.rs` and `CARRIER` in `three.rs`) and record `(id, context_id, size, scale)` in `scene.webgpu_views()`.
-2. **Headless `nsh-webgpu` Integration (`crates/nsh-motion` + `crates/nsh-render`):**
-   - Link `nsh-webgpu = { version = "0.2.0", default-features = false }` in `nsh-motion` and `nsh-render`.
-   - Add a `webgpu_bootstrap` prelude / module alias in `compile_with` (`crates/nsh-motion/src/bundle.rs`) so `import { Canvas } from "nsh-webgpu"` inside any video composition resolves `navigator.gpu` to `nsh-webgpu` using the **shared `SharedGpuContext` device** (`nsh_webgpu::interop::register_external_device`), ensuring zero duplicate GPU adapters and deterministic device availability.
-   - Add `crates/nsh-motion/src/webgpu_views.rs` (parallel to `gpu_views.rs`):
-     - In `Stepper::step` (`crates/nsh-motion/src/render.rs:2414`), after `driver.step_at` runs the composition's `requestAnimationFrame` / WebGPU commands (`context.present()`), resolve every `asset:/.nsh-motion-webgpu/<context_id>` item **synchronously before `list.hash()`**:
+     - In `Scene::display_list()`, emit a `DisplayItem::Image(ImageItem { key: format!("asset:/.supermotion-webgpu/{context_id}"), rect, radii, fit: ImageFit::Stretch, ... })` (just like `GPU_VIEW_PREFIX` in `tree.rs` and `CARRIER` in `three.rs`) and record `(id, context_id, size, scale)` in `scene.webgpu_views()`.
+2. **Headless `nsh-webgpu` Integration (`crates/supermotion` + `crates/nsh-render`):**
+   - Link `nsh-webgpu = { version = "0.2.0", default-features = false }` in `supermotion` and `nsh-render`.
+   - Add a `webgpu_bootstrap` prelude / module alias in `compile_with` (`crates/supermotion/src/bundle.rs`) so `import { Canvas } from "nsh-webgpu"` inside any video composition resolves `navigator.gpu` to `nsh-webgpu` using the **shared `SharedGpuContext` device** (`nsh_webgpu::interop::register_external_device`), ensuring zero duplicate GPU adapters and deterministic device availability.
+   - Add `crates/supermotion/src/webgpu_views.rs` (parallel to `gpu_views.rs`):
+     - In `Stepper::step` (`crates/supermotion/src/render.rs:2414`), after `driver.step_at` runs the composition's `requestAnimationFrame` / WebGPU commands (`context.present()`), resolve every `asset:/.supermotion-webgpu/<context_id>` item **synchronously before `list.hash()`**:
        - Query `nsh_webgpu::surface::offscreen::presented_texture(context_id)` (or `read_texture_into`).
        - In `--renderer gpu` mode: attach the `wgpu::Texture` directly (`ImageItem::gpu_texture` / zero-copy `BackendTexture`) + compute a fast GPU/command-stream or readback key when `--frame-hashes` is requested.
        - In `--renderer cpu` mode: synchronously call `nsh_webgpu::surface::offscreen::read_texture_into` (using `PollType::Wait`, no thread spawn!) into `Pixels { width, height, rgba, premultiplied: true }`.
 
-### 6.5 `wgpu 30` 3D Renderer in `crates/nsh-motion-3d`
+### 6.5 `wgpu 30` 3D Renderer in `crates/supermotion-3d`
 
-Upgrade `crates/nsh-motion-3d` (`Cargo.toml` + new `src/gpu/` module) with a hardware `wgpu 30` PBR backend alongside the existing CPU rasterizer (`raster.rs` / `shade.rs` / `shadow.rs`):
+Upgrade `crates/supermotion-3d` (`Cargo.toml` + new `src/gpu/` module) with a hardware `wgpu 30` PBR backend alongside the existing CPU rasterizer (`raster.rs` / `shade.rs` / `shadow.rs`):
 
-1. **Feature & Architecture (`crates/nsh-motion-3d/Cargo.toml`):**
-   - Add `wgpu = { workspace = true, optional = true }` behind `gpu = ["dep:wgpu"]` (enabled by default in `nsh-motion`).
+1. **Feature & Architecture (`crates/supermotion-3d/Cargo.toml`):**
+   - Add `wgpu = { workspace = true, optional = true }` behind `gpu = ["dep:wgpu"]` (enabled by default in `supermotion`).
    - Add `pub fn render_gpu(device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, width: u32, height: u32) -> Result<GpuImage>` returning a `wgpu::Texture` (`Rgba8Unorm` or `Bgra8Unorm`), plus `render_with_backend(..., BackendChoice::Auto | Cpu | Gpu)`.
-2. **Render Pipeline Parity (`crates/nsh-motion-3d/src/gpu/`):**
-   - **Mesh & Text3D Upload Cache:** Keyed by mesh geometry hash + texture hash in `ThreeScenes` (`crates/nsh-motion/src/three.rs`), keeping vertex/index buffers (`WVertex`: `position`, `normal`, `uv`, `color`) and `glTF` textures (`PNG`/`JPEG`/`WebP`, `TextureWrap`, `TextureFilter`, `AlphaMode`) resident in VRAM across frames.
+2. **Render Pipeline Parity (`crates/supermotion-3d/src/gpu/`):**
+   - **Mesh & Text3D Upload Cache:** Keyed by mesh geometry hash + texture hash in `ThreeScenes` (`crates/supermotion/src/three.rs`), keeping vertex/index buffers (`WVertex`: `position`, `normal`, `uv`, `color`) and `glTF` textures (`PNG`/`JPEG`/`WebP`, `TextureWrap`, `TextureFilter`, `AlphaMode`) resident in VRAM across frames.
    - **Directional PCF Shadow Map Pass:** `Depth32Float` 2048×2048 orthographic shadow pass matching `shadow.rs` light bounds, sampled with `sampler_comparison` (3×3 PCF).
    - **Forward PBR Pass (`wgsl`):** Exact port of `shade.rs:77-119` (GGX NDF, Smith GGX geometry, Schlick Fresnel, 9-band SH environment irradiance + sky reflection, directional/point/spot lights, `AlphaMode::{Opaque, Mask, Blend}` sorted back-to-front, wireframe & double-sided variants).
    - **MSAA `1 | 2 | 4` + ACES Tone-Mapping + sRGB Encode:** Render into `Rgba16Float` multisampled target (`sample_count = scene.antialias`), resolve, and run fullscreen ACES filmic tone-map (`tone_map` in `render.rs:319-322`) + background composite + linear-to-sRGB pass into `Rgba8Unorm` (premultiplied or straight matching Skia target).
 3. **Zero-Copy Handoff into Skia Ganesh:**
-   - In `ThreeScenes::resolve_image` (`crates/nsh-motion/src/three.rs:82-102`), when `--renderer gpu` is active, resolve `asset:/.nsh-motion-3d/<hash>/<w>x<h>` to a lazy `wgpu::Texture` rendered on `SharedGpuContext` (cached in `MAX_RENDERED` VRAM LRU) and wrapped directly into Skia Ganesh without CPU readback (`100+ FPS` vs current `~50 FPS` CPU raster). Keep CPU rasterizer intact as deterministic `--renderer cpu` / no-GPU fallback.
+   - In `ThreeScenes::resolve_image` (`crates/supermotion/src/three.rs:82-102`), when `--renderer gpu` is active, resolve `asset:/.supermotion-3d/<hash>/<w>x<h>` to a lazy `wgpu::Texture` rendered on `SharedGpuContext` (cached in `MAX_RENDERED` VRAM LRU) and wrapped directly into Skia Ganesh without CPU readback (`100+ FPS` vs current `~50 FPS` CPU raster). Keep CPU rasterizer intact as deterministic `--renderer cpu` / no-GPU fallback.
 
 ---
 
@@ -573,11 +573,11 @@ flowchart TD
     A["PR 1 (SuperNSH/skia):<br/>Linux GL OnceLock/surface cache,<br/>macOS framebufferOnly + merged CB + stall fix,<br/>iOS/Android/Windows GPU views,<br/>TSX/scene/value/animated/uniforms hot paths,<br/>GPU interop & Skottie APIs"]
     B["PR 1 (SuperNSH/webgpu):<br/>wgpu 29 → 30 upgrade,<br/>default=['surfaces'] headless gating,<br/>typed slab registry, direct JsonValue parsers,<br/>staging/dummy buffer pools, pump/sync readback,<br/>Rust HAL interop + Linux DMA-BUF"]
     C["PR (SuperNSH/nsh):<br/>Bump nsh-gpu 0.9.0 → wgpu 30<br/>(or temporary Option 2 isolation in motion)"]
-    D["PR 1 (SuperNSH/motion):<br/>Align wgpu 30 + nsh-skia-safe 0.158,<br/>link nsh-webgpu default-features=false"]
-    E["PR 2 (SuperNSH/motion):<br/>SharedGpuContext + --renderer gpu|auto<br/>Ganesh GPU painter + GPU blur16 accumulation"]
-    F["PR 3 (SuperNSH/motion):<br/>Zero-copy macOS IOSurface CVPixelBuffer<br/>into AVAssetWriter + frame hash gate"]
-    G["PR 4 (SuperNSH/motion):<br/>Headless nsh-webgpu Canvas in nsh-scene/Stepper<br/>+ wgpu 30 3D backend in nsh-motion-3d"]
-    H["PR 5 (SuperNSH/motion):<br/>bench/scenes/{webgpu,three3d}.tsx +<br/>CI parity/determinism/perf verification"]
+    D["PR 1 (SuperNSH/supermotion):<br/>Align wgpu 30 + nsh-skia-safe 0.158,<br/>link nsh-webgpu default-features=false"]
+    E["PR 2 (SuperNSH/supermotion):<br/>SharedGpuContext + --renderer gpu|auto<br/>Ganesh GPU painter + GPU blur16 accumulation"]
+    F["PR 3 (SuperNSH/supermotion):<br/>Zero-copy macOS IOSurface CVPixelBuffer<br/>into AVAssetWriter + frame hash gate"]
+    G["PR 4 (SuperNSH/supermotion):<br/>Headless nsh-webgpu Canvas in nsh-scene/Stepper<br/>+ wgpu 30 3D backend in supermotion-3d"]
+    H["PR 5 (SuperNSH/supermotion):<br/>bench/scenes/{webgpu,three3d}.tsx +<br/>CI parity/determinism/perf verification"]
 
     A --> D
     B --> D
@@ -594,13 +594,13 @@ flowchart TD
 1. **Workspace & Lint Gates (All 3 Repos):**
    - `SuperNSH/skia`: `cargo test`, `cargo clippy --all-targets -- -D warnings`, platform checks on macOS (`examples/demo`), Linux (`GLArea` gallery), iOS/Android/Windows cross-check; `examples/parity/parity.test.tsx`.
    - `SuperNSH/webgpu`: `cargo test` (with and without `--no-default-features`), `cargo clippy --all-targets -- -D warnings`, `cargo clippy --no-default-features -- -D warnings`.
-   - `SuperNSH/motion`: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo +nightly fmt --all -- --check`.
-2. **Determinism & Visual Parity Verification (`nsh-motion`):**
+   - `SuperNSH/supermotion`: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo +nightly fmt --all -- --check`.
+2. **Determinism & Visual Parity Verification (`supermotion`):**
    - Every existing benchmark scene (`simple`, `kinetic`, `hold`, `blur16`, `4k`) + new scenes:
      - `--renderer cpu --concurrency 1 --frame-hashes cpu1.txt` == `--renderer cpu --concurrency 4 --frame-hashes cpu4.txt` (exact `blake3` byte match).
      - `--renderer gpu --concurrency 1 --frame-hashes gpu1.txt` == `--renderer gpu --concurrency 4 --frame-hashes gpu4.txt` (exact `blake3` byte match on same hardware).
      - Two independent `--renderer gpu` runs produce identical `blake3` hashes and identical `ffmpeg -f framemd5` decoded video streams.
-     - `nsh-motion diff gpu.mp4 cpu.mp4` enforces **PSNR ≥ 40 dB** and **SSIM ≥ 0.995** across all scenes (`ROADMAP-v2.md:54`).
+     - `supermotion diff gpu.mp4 cpu.mp4` enforces **PSNR ≥ 40 dB** and **SSIM ≥ 0.995** across all scenes (`ROADMAP-v2.md:54`).
      - Zero-copy `AppleEncoder` verification: `ffprobe` confirms `h264` / `hevc` / `hevc-alpha`, `bt709` color primaries/transfer/matrix, exact frame count & duration, and visual diff vs `--encoder ffmpeg` passes `PSNR ≥ 38 dB`.
 3. **New Benchmark Scenes (`bench/scenes/` & `bench/run.py`):**
    - `bench/scenes/webgpu.tsx`: 1920×1080, 150 frames @ 30fps rendering an instanced WGSL compute/render particle + procedural shader `<Canvas>` from `nsh-webgpu` composited under kinetic `<Text>` overlays. Target: **120+ FPS**.
@@ -611,7 +611,7 @@ flowchart TD
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| **`nsh-gpu 0.9.0` pins `wgpu 29`, blocking single-device sharing** | High (if `SuperNSH/nsh` release lags) | Medium | Use Option 2 (`wgpu29` alias scoped strictly inside `nsh-render/src/gpu_view.rs`) as a non-blocking bridge until `nsh-gpu` bumps to `wgpu 30`, while keeping `gpu.rs`, `nsh-webgpu`, and `nsh-motion-3d` on `wgpu 30`. |
+| **`nsh-gpu 0.9.0` pins `wgpu 29`, blocking single-device sharing** | High (if `SuperNSH/nsh` release lags) | Medium | Use Option 2 (`wgpu29` alias scoped strictly inside `nsh-render/src/gpu_view.rs`) as a non-blocking bridge until `nsh-gpu` bumps to `wgpu 30`, while keeping `gpu.rs`, `nsh-webgpu`, and `supermotion-3d` on `wgpu 30`. |
 | **Linux HarfBuzz / libwebp symbol collision with `skia-safe` prebuilts** | High on Linux | High (crash at text layout) | Depend on `nsh-skia-safe =0.158.0` (which runs `vendor/skia-bindings/build_support/private_symbols.rs`) instead of raw crates.io `skia-safe` on Linux (`skia/docs/architecture.md:23`). |
 | **Windows `wgpu` DX12 vs Skia Ganesh Vulkan interop mismatch** | Medium | Medium | Prefer Vulkan adapter in `SharedGpuContext` when `--renderer gpu` is requested on Windows; fall back cleanly to `DX12` shared NT `HANDLE` → `VK_KHR_external_memory_win32`, or CPU raster with `--renderer auto`. |
 | **`CAMetalLayer.nextDrawable` or `IOSurface` lifetime hazard during `AVAssetWriter` async encode** | Medium | High (corrupted frame / use-after-free) | Wait on Metal command buffer completion before calling `appendPixelBuffer_withPresentationTime` (`AVAssetWriter` retains the `CVPixelBuffer` and its `IOSurface` until encoding finishes), and only recycle via `CVPixelBufferPool`. |
@@ -629,9 +629,9 @@ Each workstream owns disjoint files and can be dispatched immediately to paralle
 | **WS-A3: `nsh-webgpu` Rust HAL Interop & Linux DMA-BUF** | `SuperNSH/webgpu` | `src/interop.rs` (new), `src/lib.rs`, `src/surface/linux.rs` | Pro | Expose `register_external_device`, `device_info`, `texture_handle`, `import_iosurface`, `import_dmabuf`, `import_dx12_shared_handle`; upgrade Linux GTK4 `<Canvas>` to `gdk::DmabufTextureBuilder`. | After WS-A1 |
 | **WS-B1: `nsh-skia` Platform GPU Views (macOS/Linux/iOS/Android/Win)** | `SuperNSH/skia` | `Cargo.toml`, `src/view/{mod.rs,macos.rs,linux.rs,apple.rs,ios.rs,android.rs,windows.rs}` | Pro | Fix Linux `dlopen` leak & `context.reset` / surface rebuild; macOS `framebufferOnly(true)`, merged CB, occlusion stall fix, surface cache; add iOS/Android/Windows GPU views & set `has_gpu_view() = true`. | None |
 | **WS-B2: `nsh-skia` Hot-Path FFI/Scene Optimization & GPU Interop** | `SuperNSH/skia` | `tsx/Canvas.tsx`, `src/scene.rs`, `src/value.rs`, `src/animated.rs`, `src/objects.rs`, `src/canvas.rs` | Pro / Flash | Remove GPU `frame` signal churn; single-pass `snapshot_rect`; `PropKey` map + `zIndex` fast path; fast `value::instance` dispatch; zero-copy `animated.rs` + pooled `uniform_data`; expose `MakeFromGPUTexture` / `MakeOffscreen` GPU / `Skottie`. | None (disjoint from `src/view/`) |
-| **WS-C1: `nsh-motion` Crate & `wgpu 30` / `skia 0.158` Alignment** | `SuperNSH/motion` | `Cargo.toml`, `crates/nsh-render/Cargo.toml`, `crates/nsh-render/src/{gpu.rs,gpu_view.rs,gpu_context.rs}` | Pro | Align `wgpu 30`, `nsh-skia-safe 0.158`, `nsh-webgpu` (`default-features = false`), coordinate `nsh-gpu`, build `SharedGpuContext` (single Metal/Vulkan device). | After WS-A1, WS-B1 |
-| **WS-C2: `nsh-motion` Ganesh GPU Painter & `blur16` GPU Accumulation** | `SuperNSH/motion` | `crates/nsh-render/src/{painter.rs,gpu_lane.rs,lib.rs}`, `crates/nsh-motion/src/{cli.rs,render.rs}` | Pro | Implement `--renderer cpu|gpu|auto`, `GpuPainter` with GPU `render_target`s, GPU `prefix_cache`, GPU `ShaderBackdrop`, GPU `RGBA16F` sub-frame motion-blur accumulation, and `GpuImageCache`. | After WS-C1 |
-| **WS-C3: `nsh-motion` Zero-Copy macOS `CVPixelBuffer` → `AVAssetWriter`** | `SuperNSH/motion` | `crates/nsh-media/src/{apple.rs,frame.rs,encoder.rs,lib.rs}` | Pro | Add `kCVPixelBufferMetalCompatibilityKey`, `FrameBacking::ApplePixelBuffer`, `CVPixelBufferPool` checkout + `IOSurface`→`MTLTexture` wrapper, zero-copy `appendPixelBuffer_withPresentationTime`, held-frame refcount reuse. | After WS-C1 |
-| **WS-C4: `nsh-motion` Headless `nsh-webgpu` `<Canvas>`** | `SuperNSH/motion` | `crates/nsh-scene/src/{tree.rs,display.rs}`, `crates/nsh-motion/src/{webgpu_views.rs,bundle.rs,render.rs}` | Flash / Pro | Recognize `webgpu.canvas` in `nsh-scene`, wire `nsh-webgpu` into `Stepper::step`, resolve presented textures synchronously (zero-copy in GPU mode, `read_texture_into` in CPU mode). | After WS-A3, WS-C1 |
-| **WS-C5: `nsh-motion-3d` `wgpu 30` PBR + Shadow Backend** | `SuperNSH/motion` | `crates/nsh-motion-3d/Cargo.toml`, `crates/nsh-motion-3d/src/{lib.rs,render.rs,gpu/*}`, `crates/nsh-motion/src/three.rs` | Pro | Implement `wgpu 30` PBR + PCF shadows + MSAA `1|2|4` + ACES tone-map backend in `nsh-motion-3d` and wire zero-copy `wgpu::Texture` into `ThreeScenes` / Skia Ganesh. | After WS-C1 |
-| **WS-D: Benchmarks, Determinism & Parity Verification** | `SuperNSH/motion` | `bench/run.py`, `bench/scenes/{webgpu.tsx,three3d.tsx}`, `crates/nsh-motion/tests/*` | Flash | Add `webgpu.tsx` and `three3d.tsx` scenes, `--renderer` support in `bench/run.py`, run full M3 Max benchmarks, verify `1T == NT` `blake3` determinism & `PSNR ≥ 40 dB` / `SSIM ≥ 0.995` parity. | After WS-C2..C5 |
+| **WS-C1: `supermotion` Crate & `wgpu 30` / `skia 0.158` Alignment** | `SuperNSH/supermotion` | `Cargo.toml`, `crates/nsh-render/Cargo.toml`, `crates/nsh-render/src/{gpu.rs,gpu_view.rs,gpu_context.rs}` | Pro | Align `wgpu 30`, `nsh-skia-safe 0.158`, `nsh-webgpu` (`default-features = false`), coordinate `nsh-gpu`, build `SharedGpuContext` (single Metal/Vulkan device). | After WS-A1, WS-B1 |
+| **WS-C2: `supermotion` Ganesh GPU Painter & `blur16` GPU Accumulation** | `SuperNSH/supermotion` | `crates/nsh-render/src/{painter.rs,gpu_lane.rs,lib.rs}`, `crates/supermotion/src/{cli.rs,render.rs}` | Pro | Implement `--renderer cpu|gpu|auto`, `GpuPainter` with GPU `render_target`s, GPU `prefix_cache`, GPU `ShaderBackdrop`, GPU `RGBA16F` sub-frame motion-blur accumulation, and `GpuImageCache`. | After WS-C1 |
+| **WS-C3: `supermotion` Zero-Copy macOS `CVPixelBuffer` → `AVAssetWriter`** | `SuperNSH/supermotion` | `crates/nsh-media/src/{apple.rs,frame.rs,encoder.rs,lib.rs}` | Pro | Add `kCVPixelBufferMetalCompatibilityKey`, `FrameBacking::ApplePixelBuffer`, `CVPixelBufferPool` checkout + `IOSurface`→`MTLTexture` wrapper, zero-copy `appendPixelBuffer_withPresentationTime`, held-frame refcount reuse. | After WS-C1 |
+| **WS-C4: `supermotion` Headless `nsh-webgpu` `<Canvas>`** | `SuperNSH/supermotion` | `crates/nsh-scene/src/{tree.rs,display.rs}`, `crates/supermotion/src/{webgpu_views.rs,bundle.rs,render.rs}` | Flash / Pro | Recognize `webgpu.canvas` in `nsh-scene`, wire `nsh-webgpu` into `Stepper::step`, resolve presented textures synchronously (zero-copy in GPU mode, `read_texture_into` in CPU mode). | After WS-A3, WS-C1 |
+| **WS-C5: `supermotion-3d` `wgpu 30` PBR + Shadow Backend** | `SuperNSH/supermotion` | `crates/supermotion-3d/Cargo.toml`, `crates/supermotion-3d/src/{lib.rs,render.rs,gpu/*}`, `crates/supermotion/src/three.rs` | Pro | Implement `wgpu 30` PBR + PCF shadows + MSAA `1|2|4` + ACES tone-map backend in `supermotion-3d` and wire zero-copy `wgpu::Texture` into `ThreeScenes` / Skia Ganesh. | After WS-C1 |
+| **WS-D: Benchmarks, Determinism & Parity Verification** | `SuperNSH/supermotion` | `bench/run.py`, `bench/scenes/{webgpu.tsx,three3d.tsx}`, `crates/supermotion/tests/*` | Flash | Add `webgpu.tsx` and `three3d.tsx` scenes, `--renderer` support in `bench/run.py`, run full M3 Max benchmarks, verify `1T == NT` `blake3` determinism & `PSNR ≥ 40 dB` / `SSIM ≥ 0.995` parity. | After WS-C2..C5 |

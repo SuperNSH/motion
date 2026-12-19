@@ -292,7 +292,7 @@ export function postClip(
   ].join("|");
   if (postedAudio.has(key)) return;
   postedAudio.add(key);
-  send("nsh-motion:audio", {
+  send("supermotion:audio", {
     src: clip.src,
     start: start / fps,
     end: end === null ? null : end / fps,

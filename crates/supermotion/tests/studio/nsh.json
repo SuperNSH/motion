@@ -1,0 +1,1 @@
+{ "nsh": ">=0.9.0", "entry": "studio.tsx", "capabilities": { "clipboard": true, "host": ["supermotion:*"], "fs": { "read": ["."], "write": ["."] }, "process": { "execute": ["supermotion"] } } }

@@ -1,5 +1,5 @@
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Audio, Composition, Easing, Schema, Sequence, interpolate } from "nsh-motion";
+import { AbsoluteFill, Audio, Composition, Easing, Schema, Sequence, interpolate } from "supermotion";
 
 const FPS = 30;
 const DURATION = 420;

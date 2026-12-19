@@ -1,5 +1,5 @@
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Composition, Light, Mesh, Scene3D, Text3D, useCurrentFrame } from "nsh-motion";
+import { AbsoluteFill, Composition, Light, Mesh, Scene3D, Text3D, useCurrentFrame } from "supermotion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
@@ -69,7 +69,7 @@ function Stage() {
         fontWeight={800}
         material={{ color: "#e2e8f0", metalness: 0.6, roughness: 0.3 }}
       >
-        NSH MOTION
+        SUPER MOTION
       </Text3D>
     </Scene3D>
   );

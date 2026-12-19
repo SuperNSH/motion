@@ -1683,7 +1683,7 @@ mod tests {
 
         let fonts = FontRegistry::new(false);
         fonts
-            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .register(include_bytes!("../../supermotion/tests/fixtures/fonts/Custom.ttf"))
             .expect("registers custom font");
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" fill="#000000"/><image href="embed:box" x="4" y="4" width="24" height="24"/><image href="box.png" x="36" y="4" width="24" height="24"/><text x="8" y="56" font-family="Custom" font-size="22" fill="#ffffff">HI</text></svg>"##;
         let png_clone = png.clone();

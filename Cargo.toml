@@ -9,7 +9,8 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 authors = ["hmziqrs"]
-repository = "https://github.com/SuperNSH/motion"
+repository = "https://github.com/SuperNSH/supermotion"
+homepage = "https://supermotion.fyi"
 
 [workspace.dependencies]
 # why: vendored until rust-skia#1405 and #1406 are released; see docs/plans/upstream-switches.md.

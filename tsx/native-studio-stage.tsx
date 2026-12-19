@@ -101,7 +101,7 @@ export async function registerStudioFonts(dir: string): Promise<FontRegistration
 }
 
 export function loadStudioFonts(): void {
-  const record = (globalThis as { __nshMotionStudioPaths?: { fontsDir?: unknown } }).__nshMotionStudioPaths;
+  const record = (globalThis as { __superMotionStudioPaths?: { fontsDir?: unknown } }).__superMotionStudioPaths;
   const dir = record?.fontsDir;
   if (typeof dir !== "string" || dir.length === 0) {
     fontsStatus.set({ ok: false, reason: "no fonts directory was published" });

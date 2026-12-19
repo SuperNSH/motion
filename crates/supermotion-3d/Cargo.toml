@@ -1,0 +1,36 @@
+[package]
+name = "supermotion-3d"
+description = "Deterministic renderer for supermotion 3D scenes on the CPU or on wgpu: meshes, physically based shading, shadows and anti-aliasing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+base64 = { workspace = true }
+bytemuck = { workspace = true, optional = true }
+blake3 = { workspace = true }
+rustc-hash = { workspace = true }
+glam = "0.30"
+gltf = { version = "1", default-features = false, features = ["utils", "import", "extensions", "names"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image-webp = "0.2"
+serde_json = { workspace = true }
+skrifa = { workspace = true }
+pollster = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+supermotion-3d = { path = ".", features = ["gpu"] }
+png = { workspace = true }
+pollster = { workspace = true }
+wgpu = { workspace = true }

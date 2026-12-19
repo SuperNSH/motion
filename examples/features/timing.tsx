@@ -1,5 +1,5 @@
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Composition, interpolate, ms, Sequence, seconds, spring, useCurrentFrame, useVideoConfig } from "nsh-motion";
+import { AbsoluteFill, Composition, interpolate, ms, Sequence, seconds, spring, useCurrentFrame, useVideoConfig } from "supermotion";
 
 const INK = "#e8eef8";
 const MUTED = "#8fa0bb";

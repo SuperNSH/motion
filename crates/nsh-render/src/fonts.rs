@@ -598,7 +598,7 @@ mod tests {
     fn font_sets_synced_to_one_registry_share_its_registered_typeface() {
         let registry = FontRegistry::new(false);
         registry
-            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .register(include_bytes!("../../supermotion/tests/fixtures/fonts/Custom.ttf"))
             .expect("Custom is a font");
         let mut first = FontSet::new(false);
         let mut second = FontSet::new(false);
@@ -611,7 +611,7 @@ mod tests {
     fn a_font_set_taken_back_to_an_earlier_version_keeps_its_system_fonts() {
         let registry = FontRegistry::new(true);
         registry
-            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .register(include_bytes!("../../supermotion/tests/fixtures/fonts/Custom.ttf"))
             .expect("Custom is a font");
         let mut set = FontSet::new(true);
         set.sync(&registry, 1);
@@ -697,7 +697,7 @@ mod tests {
         let _paragraph = paragraph_from_spec(&set, &spec);
         assert!(set.fallback.get().is_some(), "Inter draws none of it, so the fallback is built");
         registry
-            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .register(include_bytes!("../../supermotion/tests/fixtures/fonts/Custom.ttf"))
             .expect("Custom is a font");
         set.sync(&registry, 1);
         assert_eq!(set.uncovered_char("漢"), None);

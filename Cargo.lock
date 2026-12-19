@@ -2926,72 +2926,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nsh-motion"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "blake3",
- "clap",
- "ctrlc",
- "flate2",
- "glam",
- "libc",
- "libmimalloc-sys",
- "log",
- "mimalloc",
- "nsh-base",
- "nsh-bundler",
- "nsh-core",
- "nsh-engine",
- "nsh-gpu",
- "nsh-js",
- "nsh-media",
- "nsh-motion-3d",
- "nsh-render",
- "nsh-scene",
- "nsh-skia-safe",
- "nsh-webgpu",
- "objc2-io-surface",
- "png",
- "ratex-font",
- "ratex-layout",
- "ratex-parser",
- "ratex-types",
- "rustc-hash 2.1.4",
- "rustls",
- "same-file",
- "serde_json",
- "skrifa",
- "syntect",
- "tempfile",
- "toml 0.8.23",
- "two-face",
- "ureq",
- "wgpu",
- "zstd",
-]
-
-[[package]]
-name = "nsh-motion-3d"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "blake3",
- "bytemuck",
- "glam",
- "gltf",
- "image",
- "image-webp",
- "nsh-motion-3d",
- "png",
- "pollster",
- "rustc-hash 2.1.4",
- "serde_json",
- "skrifa",
- "wgpu",
-]
-
-[[package]]
 name = "nsh-package"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5803,6 +5737,72 @@ checksum = "b75b52e25042df94d848c33b7048a6726e728fa649c561c7510784ed11c1ffd2"
 dependencies = [
  "memchr",
  "smallvec",
+]
+
+[[package]]
+name = "supermotion"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "ctrlc",
+ "flate2",
+ "glam",
+ "libc",
+ "libmimalloc-sys",
+ "log",
+ "mimalloc",
+ "nsh-base",
+ "nsh-bundler",
+ "nsh-core",
+ "nsh-engine",
+ "nsh-gpu",
+ "nsh-js",
+ "nsh-media",
+ "nsh-render",
+ "nsh-scene",
+ "nsh-skia-safe",
+ "nsh-webgpu",
+ "objc2-io-surface",
+ "png",
+ "ratex-font",
+ "ratex-layout",
+ "ratex-parser",
+ "ratex-types",
+ "rustc-hash 2.1.4",
+ "rustls",
+ "same-file",
+ "serde_json",
+ "skrifa",
+ "supermotion-3d",
+ "syntect",
+ "tempfile",
+ "toml 0.8.23",
+ "two-face",
+ "ureq",
+ "wgpu",
+ "zstd",
+]
+
+[[package]]
+name = "supermotion-3d"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "bytemuck",
+ "glam",
+ "gltf",
+ "image",
+ "image-webp",
+ "png",
+ "pollster",
+ "rustc-hash 2.1.4",
+ "serde_json",
+ "skrifa",
+ "supermotion-3d",
+ "wgpu",
 ]
 
 [[package]]

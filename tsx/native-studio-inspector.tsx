@@ -846,7 +846,7 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
         </Row>
       </Section>
       <Section title="Sidecar">
-        <Text style={{ color: INK.muted, fontSize: 11, numberOfLines: 2 }}>{store.sidecarPath() ?? "No entry: this window was not opened by nsh-motion preview"}</Text>
+        <Text style={{ color: INK.muted, fontSize: 11, numberOfLines: 2 }}>{store.sidecarPath() ?? "No entry: this window was not opened by supermotion preview"}</Text>
         <Text testID="project-status" style={{ color: status().color, fontSize: 11 }}>{status().text}</Text>
         <If when={store.loadStatus() === "error"}>
           {() => <Text style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>{`Not loaded: ${store.loadError() ?? "unknown error"}. The file was left unchanged; Save and Export are off until it loads.`}</Text>}

@@ -7,21 +7,21 @@ Status: **done**. Date: 2026-12-10. Repo: `/Users/hmziq/nsh/motion`, branch `mas
 ### Workspace scaffold (root)
 
 - `Cargo.toml`: resolver 3, members `crates/*`, excludes `spikes` and `examples`; `[workspace.package]`
-  edition 2024, rust-version 1.97, MIT, authors `hmziqrs`, repository `SuperNSH/motion`;
+  edition 2024, rust-version 1.97, MIT, authors `hmziqrs`, repository `SuperNSH/supermotion`;
   `[workspace.dependencies]` pins `skia-safe = "=0.157.0"` (`textlayout`, `svg`, `webp`), the NSH crates
   that exist at 0.9.0 (`nsh-core`, `nsh-engine`, `nsh-testing`, `nsh-bundler`), plus `blake3`, `png`,
   `jpeg-encoder`, `serde_json`, `tempfile`.
 - `rustfmt.toml` (`max_width = 120`, `use_small_heuristics = "Max"`), `.gitignore`, MIT `LICENSE`,
   `CHANGELOG.md` (Unreleased), `justfile` (`fmt`, `check`, `test`), `AGENTS.md`, short `README.md`
-  (status "in development", planned `nsh-motion init` / `render`), `nsh.json`
-  (`{"nsh": ">=0.9.0", "exports": {"nsh-motion": "tsx/index.tsx"}}`), `tsx/index.tsx` placeholder.
+  (status "in development", planned `supermotion init` / `render`), `nsh.json`
+  (`{"nsh": ">=0.9.0", "exports": {"supermotion": "tsx/index.tsx"}}`), `tsx/index.tsx` placeholder.
 - `.github/workflows/ci.yml`: `format` job plus a `rust` matrix on `ubuntu-latest`/`macos-latest`.
   Clippy `--workspace --all-targets -- -D warnings`, `cargo test --workspace`, ffmpeg installed with
   `brew install ffmpeg` / `apt-get install ffmpeg`. Action SHAs and kache setup copied from
   `SuperNSH/skia`'s CI; toolchain 1.99.1.
-- Four crates with workspace-inherited manifests: `nsh-scene`, `nsh-render`, `nsh-media`, `nsh-motion`.
-  The first three lib.rs files are doc comments only; `nsh-motion` has a doc-only lib plus a
-  `[[bin]] nsh-motion` that prints usage and exits 2. Other agents fill the stubs.
+- Four crates with workspace-inherited manifests: `nsh-scene`, `nsh-render`, `nsh-media`, `supermotion`.
+  The first three lib.rs files are doc comments only; `supermotion` has a doc-only lib plus a
+  `[[bin]] supermotion` that prints usage and exits 2. Other agents fill the stubs.
 
 ### `crates/nsh-media` (A1/A2)
 
@@ -78,11 +78,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
   nsh-media unit tests:        24 passed
   nsh-media integration tests:  5 passed (0.43-0.48 s)
-  nsh-motion/nsh-scene/nsh-render: 0 tests, pass.
+  supermotion/nsh-scene/nsh-render: 0 tests, pass.
 
 just check   -> pass
 just test    -> 24 + 5 tests pass
-cargo run -q -p nsh-motion -> prints the usage text, exit 2 (placeholder by design).
+cargo run -q -p supermotion -> prints the usage text, exit 2 (placeholder by design).
 ```
 
 Integration tests (in `crates/nsh-media/tests/ffmpeg_pipeline.rs`):

@@ -986,7 +986,7 @@ mod tests {
         use nsh_core::{FontFamily, TextSpan};
         let registry = Arc::new(FontRegistry::new(false));
         registry
-            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .register(include_bytes!("../../supermotion/tests/fixtures/fonts/Custom.ttf"))
             .expect("Custom is a font");
         let engine = SkiaTextEngine::with_fonts(registry);
         let style = ResolvedTextStyle { font_family: Some(FontFamily::new(family)), ..Default::default() };

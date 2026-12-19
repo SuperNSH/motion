@@ -1297,7 +1297,7 @@ fn a_masked_overflow_clip_cuts_a_box_shadow_outside_the_box() {
     assert_eq!(pixel_at(&frame, 100, 30, 53), [255, 255, 255, 255], "the shadow outside the box is masked");
 }
 
-const CUSTOM_FONT: &[u8] = include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf");
+const CUSTOM_FONT: &[u8] = include_bytes!("../../supermotion/tests/fixtures/fonts/Custom.ttf");
 const INTER_SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.ttf");
 
 fn text_list(engine: &SkiaTextEngine, version: u32, family: Option<&str>, weight: u16, italic: bool) -> DisplayList {
@@ -1485,7 +1485,7 @@ fn red_green_pixels(key: &str, rect: Rect, fit: ImageFit, radii: Radii) -> Displ
 #[test]
 fn pixel_images_stretch_into_their_box_and_keep_the_radius() {
     let list = red_green_pixels(
-        "nsh-motion-video:stretch",
+        "supermotion-video:stretch",
         Rect::new(10.0, 10.0, 40.0, 40.0),
         ImageFit::Stretch,
         Radii::uniform(8.0),
@@ -1514,7 +1514,7 @@ fn a_fine_pixel_pattern_downscaled_averages_to_its_mean() {
     list.push(DisplayItem::Image(Box::new(ImageItem {
         rect: Rect::new(0.0, 0.0, 100.0, 100.0),
         radii: Radii::default(),
-        key: Arc::from("nsh-motion-video:checker"),
+        key: Arc::from("supermotion-video:checker"),
         data: None,
         fit: ImageFit::Stretch,
         natural_size: None,
@@ -1541,7 +1541,7 @@ fn a_fine_pixel_pattern_downscaled_averages_to_its_mean() {
 #[test]
 fn pixel_images_contain_and_letterbox_like_any_image() {
     let list = red_green_pixels(
-        "nsh-motion-video:contain",
+        "supermotion-video:contain",
         Rect::new(10.0, 10.0, 40.0, 40.0),
         ImageFit::Contain,
         Radii::default(),

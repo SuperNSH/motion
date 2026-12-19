@@ -8,7 +8,7 @@ import {
   spring,
   useCurrentFrame,
   useVideoConfig,
-} from "nsh-motion";
+} from "supermotion";
 
 const card = Schema.object({
   title: Schema.string({ maxLength: 40, default: "Quarterly signal" }),
@@ -67,7 +67,7 @@ function Header(props: { title: string }) {
   return (
     <View style={{ gap: 14 }}>
       <Text style={{ color: "#38bdf8", fontSize: 22, fontWeight: 600, letterSpacing: 6, opacity: enter() }}>
-        NSH-MOTION · DATA
+        SUPERMOTION · DATA
       </Text>
       <Text
         style={{
@@ -265,7 +265,7 @@ function Video(props: Props) {
       <View style={{ gap: 14 }}>
         <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
           <Text style={{ color: "#64748b", fontSize: 20, letterSpacing: 1, opacity: reveal(frame(), 190, 14) }}>
-            nsh-motion batch rows.jsonl -o out/{"{id}"}.mp4 --json
+            supermotion batch rows.jsonl -o out/{"{id}"}.mp4 --json
           </Text>
           <View
             style={{

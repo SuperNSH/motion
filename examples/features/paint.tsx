@@ -1,5 +1,5 @@
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Composition, Img, interpolate, spring, stagger, useCurrentFrame, useVideoConfig } from "nsh-motion";
+import { AbsoluteFill, Composition, Img, interpolate, spring, stagger, useCurrentFrame, useVideoConfig } from "supermotion";
 import orb from "./assets/orb.png";
 
 const WIDTH = 1920;
@@ -28,7 +28,7 @@ function Header() {
         transform: `translateY(${(1 - enter()) * 40}px)`,
       }}
     >
-      <Heading text="NSH-MOTION · PAINT" />
+      <Heading text="SUPERMOTION · PAINT" />
       <Text style={{ color: "#f8fafc", fontSize: 72, fontWeight: 700, lineHeight: 82, letterSpacing: -1 }}>
         Faded, glowing and rotated layers
       </Text>

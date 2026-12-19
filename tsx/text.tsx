@@ -1007,7 +1007,7 @@ function pathSampler(points: [number, number][]): { length: number; at: (distanc
 function checkOnPath(value: TextLayout, path: { length: number }, offset: number): void {
   const needed = offset + value.width;
   if (needed > path.length) {
-    host.post("nsh-motion:cancel-render", {
+    host.post("supermotion:cancel-render", {
       message: `TextPath: the text needs ${needed.toFixed(1)} points of path, but the path is ${path.length.toFixed(1)} points long`,
     });
   }
