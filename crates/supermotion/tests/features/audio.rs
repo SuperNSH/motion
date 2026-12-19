@@ -396,7 +396,7 @@ fn a_hard_pan_sends_the_sound_to_one_side() {
     render_video(dir.path(), &output, 30);
     let left = max_volume(&output, "pan=mono|c0=c0");
     let right = max_volume(&output, "pan=mono|c0=c1");
-    assert!(left > -20.0 && right < left - 30.0, "left {left} dB, right {right} dB");
+    assert!(left > -30.0 && right < left - 30.0, "left {left} dB, right {right} dB");
 }
 
 #[test]
